@@ -7,8 +7,18 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Hello github action
-        run: echo "Hello this is first workflow in github action"
+      - name: Hello github build action
+        run: echo "Hello this is build workflow in github action"
 
-      - name: Bye github action
-        run: echo "Bye github action"
+      - name: Bye github build action
+        run: echo "Bye github build action"
+  
+  release-job:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Hello github release action
+        run: echo "Hello this is release workflow in  github action"
+      
+      - name: Bye github release action
+        run: echo "Bye github release action"
