@@ -1,0 +1,182 @@
+Every remote call can fail, and the way you handle it decides whether a small problem stays small. This lesson covers timeouts (how long to wait), retries (when to try again), exponential backoff and jitter (how to space retries out) and fallbacks (what to show when retries run out), without making an outage worse.
+
+Key idea
+Give every call a timeout from its p99 and a deadline that shrinks at each hop. Retry only transient, idempotent failures, at one layer, with a cap and a budget, using exponential backoff with full jitter. And remember: a timeout means you stopped waiting, not that the work didn't happen.
+
+The hook: a widget takes the page down
+Asha, in Mumbai, opens a course page on allcsvideos.com. A small recommended courses widget sits next to the lesson. The course page server calls the recommendations service, which normally answers in 50 ms.
+Today it gets slow: 30 seconds per answer. The course page has no timeout, so each request waits, holding a thread the whole time.
+The server has 200 threads. Within seconds all 200 are stuck on the widget. New visitors find no free thread, and the whole page goes down for a widget nobody needed.
+The quick fix: retry 3 times, immediately. Now every slow call becomes 4 calls, so the struggling service gets 4 × the traffic exactly when it can handle the least.
+Waiting forever was bad. Retrying blindly made it worse.
+
+Intuition: calling a friend
+On the phone	In your system
+No answer? Hang up after 30 s, don't hold the phone for an hour	Timeout
+Call again after 1 minute, then 2, then 4, giving them room to get free	Backoff
+A whole office calls one help line at the same moment, jams it, and calls back together again. Each person adds a random extra wait	Jitter
+After a few tries, stop and send a text instead	Retry limit + fallback
+How calls fail
+A second flow: Lukas, in Frankfurt, enrolls in a course.
+
+text
+Copy
+Lukas → Enrollment → Payment service → Payment provider (external)
+Any hop can fail in four ways:
+
+1
+Crash: it stops answering.
+2
+Slow: alive, but seconds instead of milliseconds. This is a gray failure, the hardest one to spot.
+3
+Network loss: the request, or the reply, is lost.
+4
+Overloaded: too much work, so it rejects it with errors.
+Failures are partial: the payment service can be fine while the provider is down.
+As in the failure detection lesson, the caller can't tell which one happened. All it sees is: no answer yet.
+Dependencies multiply
+A page needs 5 services, each 99.9% available. It works only when all 5 work:
+
+Availability	Downtime per year
+One service	99.9%	≈ 9 h
+All five: 0.999⁵ ≈ 0.995	99.5%	≈ 44 h
+So every remote call needs a plan for failure.
+
+Timeouts
+A timeout is a limit on how long you wait for a remote call. There are two kinds:
+
+Timeout	Limits	Example
+Connect timeout	how long you wait to open a connection	server unreachable → you know in ≈ 1 s
+Request timeout (read timeout)	how long you wait for the answer, once connected	set it from the p99 (below)
+Set both, on every call. Many HTTP clients default to no timeout, or a very long one. That's how 200 threads got stuck.
+
+Choosing the value
+Start from the latency you measure. Recommendations: p50 = 50 ms, p99 = 300 ms.
+
+Timeout	Result
+500 ms (just above the p99)	healthy calls almost never hit it
+100 ms (too short)	slow but healthy calls fail: false failures
+30 s (too long)	a sick service ties up your threads again
+A deadline for the whole chain
+Lukas's enrollment request gets an overall budget of 2 s: its deadline. Each hop passes on what's left.
+
+Hop	Gets	Uses
+Enrollment	2 s	300 ms
+Payment	1.7 s	200 ms
+Provider	1.5 s	the rest
+When the deadline passes, every hop stops. Nobody keeps working on an answer the user has already given up on. In gRPC, every call can carry a deadline, and a service can pass the remaining time on to its own calls.
+
+Timed out ≠ didn't happen
+1
+The payment service sends the charge.
+2
+The provider charges Lukas.
+3
+The reply is lost, so the payment service sees a timeout.
+4
+Try again blindly and he could pay twice.
+The fix: a retried payment carries an idempotency key (API design and delivery guarantees lessons), e.g. Idempotency-Key: lukas-enroll-kafka. The provider sees the same key and returns the first result: charged once.
+
+Retries
+Many failures are brief, so trying again often works. But only for the right errors.
+
+Retry (transient)	Never retry (same request → same answer)
+a timeout (took too long)	400 bad request
+a connection reset (dropped mid-call)	401 unauthorized
+503 service unavailable	404 not found
+429 too many requests: if it carries a Retry-After header, wait at least that long	business errors, like a declined card
+And only retry operations that are idempotent, like a read, or protected by an idempotency key.
+
+Retries multiply: the retry storm
+Three layers each try up to 3 times: the course page → recommendations → ranking, which reads a database.
+
+1
+The database slows down. Ranking tries it 3 times.
+2
+Each failed ranking call makes recommendations try again 3 times: 9 database calls.
+3
+The course page tries recommendations 3 times: 3 × 3 × 3 = 27 calls to the database for one page view.
+The part that's already struggling gets 27 × the load. A retry storm turns a short slowdown into a long outage.
+
+Stopping the storm
+1
+Retry at one layer only: usually at the edge, or the layer right above the failure. The other layers fail fast.
+2
+Cap the attempts: 3 at most, counting the first one.
+3
+A retry budget: retries may add at most 10% on top of normal requests. When the budget is used up, failures go straight back to the caller.
+4
+A service that keeps failing? The next lesson stops it with circuit breakers.
+Hedged requests
+A latency trick: if a read (say, reading a profile) hasn't answered by the p95, say 120 ms, send a second copy to another replica. Use whichever answer comes first and cancel the other. It cuts the slow tail for about 5% extra load, but only for idempotent reads.
+
+Backoff and jitter
+Retrying immediately, or after a short fixed delay, keeps hammering a service that needs time to recover.
+
+Exponential backoff
+Double the wait after each failure: delay = base × 2^attempt.
+
+With a base of 100 ms: 100, 200, 400, 800, then 1,600 ms.
+Always cap it, say at 10 s, so the wait never grows without limit.
+The thundering herd
+Backoff alone has a problem. The recommendations service blips and 1,000 clients fail at the same moment. They all wait 100 ms and retry together, then all wait 200 ms and retry together. The service sees huge spikes at the same instants and silence in between: a thundering herd, and each spike can knock it over again.
+
+Full jitter
+The fix is randomness in the wait. With full jitter, each client sleeps a random time between 0 and its current backoff: random(0, min(cap, base × 2^attempt)). The 1,000 clients spread out across the whole window, and the spikes become a low, even stream.
+
+Variant	Wait
+Full jitter	random(0, backoff): the default
+Equal jitter	half the backoff fixed + half random, so it keeps a minimum wait
+Decorrelated jitter	based on the previous wait, plus randomness
+AWS Architecture Blog, 2015, "Exponential Backoff and Jitter": backoff without jitter did the worst; full and decorrelated jitter did the best.
+
+Know when to stop
+A maximum number of attempts and a total time limit: e.g. 3 attempts inside the 2 s deadline.
+After that, fail fast or fall back.
+For async work like a queue consumer, move the message to a dead letter queue (delivery guarantees lesson).
+Fallbacks
+When retries run out, what does the user see?
+
+Fallback	For recommendations
+Default value	a fixed list of popular courses
+Cached result	yesterday's list: stale, but stale beats nothing
+Hide the widget	Asha still gets her course page, without the extra box
+Watch out
+Some calls have no safe fallback. A payment must fail clearly, and never pretend it worked.
+
+Degrading gracefully, on purpose, across a whole system is part of the next lesson.
+
+The checklist for every remote call
+1
+Set a timeout, from the p99.
+2
+Retry only transient errors: timeouts, resets, overload, throttling.
+3
+Idempotent, or keyed: an idempotency key for writes.
+4
+Exponential backoff: double the wait, with a cap.
+5
+Add jitter: full jitter by default.
+6
+Cap the attempts, keep a retry budget.
+7
+Retry at one layer only: the others fail fast.
+8
+Log and count every retry: a rising retry rate is an early warning.
+Trade-offs
+Cost	Why
+Latency vs success rate	each retry can save the request, but the user waits longer
+Load amplification	every retry is extra work, landing on a service that's already struggling
+Complexity	timeouts, deadlines, keys, budgets and backoff: more code, more settings to tune
+Masking	retries hide real problems until the budget runs out, so watch the retry rate, not just errors
+In the real world
+Where	What it does
+AWS SDK	retries throttling and transient errors automatically, with exponential backoff + jitter built in
+gRPC	a deadline on every call; a retry policy per method (maximum attempts, backoff, which status codes)
+Envoy and Istio	retry policies in the proxy, with retry budgets (service mesh, module 12)
+Google SRE book	a per-client retry budget of about 10%
+HTTP	servers send 429 with a Retry-After header; well-behaved clients wait
+Our platform	recommendations: 500 ms timeout + cached fallback. Payments: 2 s deadline, at most 3 attempts with full jitter, and an idempotency key
+The interview answer
+Say it in one sentence: every call gets a timeout from its p99 and a shared deadline; we retry only transient, idempotent failures, at one layer, at most three times, with exponential backoff and full jitter, and if that fails we fall back to a cached result.
+

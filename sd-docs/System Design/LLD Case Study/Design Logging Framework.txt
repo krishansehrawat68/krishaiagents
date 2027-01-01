@@ -1,0 +1,17 @@
+Levels: TRACE < DEBUG < INFO < WARN < ERROR < FATAL; atLeast compares ordinals. Production runs at INFO; lower one logger to DEBUG when something breaks.
+Logger tree: names follow packages; a logger without a level inherits from its nearest ancestor (effective level). Root starts at INFO.
+Check the level first: a disabled call is one comparison. Use {} placeholders or a Supplier, never string concatenation (toString() runs anyway).
+The chain: the event goes to the logger's appenders, then up the parents (additivity; additive = false stops it). The level is checked only at the first logger; appender filters can still reject.
+Appender = filter + formatter + write: BaseAppender.append is final synchronized (template method). Rolling file: 10 MB limit, keep 5 files; a write failure goes to System.err, never crashes the request.
+Async is a decorator: bounded ArrayBlockingQueue (8,192), offer never waits; when full, ERROR/FATAL caller-runs, the rest are dropped and counted (21,808 in the 50,000-line burst); daemon worker, shutdown-hook flush. p99 stays at 120 ms.
+Thread safety: volatile level and additive flag, CopyOnWriteArrayList appenders, ConcurrentHashMap registry with parent-first computeIfAbsent, immutable LogEvent.
+Patterns: chain of responsibility, Strategy (formatter, appender), Factory (getLogger), Singleton with care (registry), Decorator (async), Observer, Builder (LoggerConfig), Facade (SLF4J).
+Note
+Follow-ups: correlation ids in the MDC (copy into the event for async), a JSON formatter, shipping to Elasticsearch, OpenSearch or Loki (HLD, Module 13), a token-bucket rate-limit filter, dynamic levels at runtime, and a masking formatter. Up next: Module 25, the system design cheat sheet.
+
+Interview questions
+How do you make a disabled log call almost free? Check the level as the very first step and take the message as a Supplier or a format string with {} placeholders. If the level is off, the supplier never runs, so no string, no toString() and no event are built.
+How does a logger find its level? It walks up its parents until one has a level set; that's its effective level. The root always has one, so the walk always ends.
+Where is the chain of responsibility in a logging framework? In real frameworks the chain is the logger tree: the event goes to each logger's appenders on the way up to root (additivity). The level is checked only at the starting logger, and each appender's filter decides for itself.
+What does the async appender do when its queue is full? offer returns false instead of waiting. ERROR and FATAL events are written by the calling thread (caller runs); everything else is dropped and counted, and a periodic warning reports the gap.
+Why get the parent logger before calling computeIfAbsent? The mapping function must not update the same ConcurrentHashMap; a recursive call inside it can throw IllegalStateException: recursive update. Fetching the parent first keeps the creation atomic and safe.

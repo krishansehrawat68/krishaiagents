@@ -1,0 +1,17 @@
+NoSQL is five families, each built for a shape of data and a kind of question.
+Key-value: a distributed hash map, GET/PUT/DELETE, O(1), < 1 ms in memory, easy scale-out; no queries by value, no joins. Sessions, caching, carts, feature flags. Redis, DynamoDB, etcd.
+Document: nested JSON, flexible shape, query any field with secondary indexes and aggregations; weak joins, so embed what's fetched together. Catalogs, profiles, CMS. MongoDB, Couchbase, Firestore.
+Wide-column: partition key (user_id) + clustering column (watched_at ↓), LSM-based cheap appends, hundreds of machines; one table per query (watch_by_user, viewers_by_course), duplication is normal. Events, messaging, IoT. Cassandra, HBase, ScyllaDB, Bigtable.
+Graph: nodes + edges with properties; a hop follows a link, so cost depends on edges touched (DSA ×2 recommendation), unlike SQL self-joins. Hard to shard. Social, recs, fraud. Neo4j (Cypher), Neptune (Gremlin).
+Time-series: metric + tags + timestamp + value, 86,400 points/day per course; delta compression (16 → ~1.5 bytes), downsampling (minute after 7 days, hour after 90), retention. InfluxDB, TimescaleDB, Prometheus.
+Polyglot persistence: Postgres core (source of truth), Redis sessions, Cassandra watch history, InfluxDB metrics. Costs: operations, eventual consistency between stores, no cross-store queries. Start with one database.
+Also nearby: search engines (inverted index, module 9) and vector databases (embeddings, module 21).
+Note
+Next up: choosing the right database (Module 6, Lesson 5): a step-by-step way to pick a database for any design and defend it in an interview. Event streams feeding other stores come in module 8.
+
+Interview questions
+Which NoSQL family fits watch history, and why? A wide-column store like Cassandra, partitioned by user ID and clustered by time, newest first: events arrive constantly (cheap LSM appends, scale-out across many machines) and are read as the latest slice for one user. For "viewers of a course" you add a second table partitioned by course ID.
+Why not a key-value store for everything? It only finds things by exact key. It can't answer queries by value ("which carts contain course 7?") and has no joins, so recommendations would mean fetching thousands of keys and joining them by hand.
+When is a graph database the right choice? When the questions are many-hop relationships: recommendations, social graphs, fraud rings. Each hop follows a direct link, so cost depends on the edges you touch, while in SQL each hop is another self-join over billions of rows. It's a poor fit for simple lookups or big totals, and hard to shard.
+What makes time-series databases efficient? Data is append-only and queried by time range, so they compress timestamps and values as small deltas (16 bytes → ~1.5 per point), downsample old data into per-minute and per-hour averages, and drop old detail with retention policies so disk use stays flat.
+What is polyglot persistence, and what does it cost? Using several stores, each for the access pattern it's best at (Postgres core, Redis sessions, Cassandra events, InfluxDB metrics). It costs operational complexity, eventual consistency between stores, and weaker cross-store queries, so start with one database and add others only when an access pattern clearly needs it.

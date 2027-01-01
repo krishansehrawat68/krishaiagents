@@ -1,0 +1,151 @@
+How do you save to the database and publish an event, without ever losing one of them? This lesson, the last of the module, covers the dual write problem, the vocabulary of event-driven architecture (events vs commands, thin vs fat events, choreography vs orchestration, evolving events), the transactional outbox, change data capture (CDC), and why outbox + CDC is usually the strongest choice.
+
+Key idea
+A database and a broker share no transaction, so a dual write loses an event or invents one when a failure lands between the two. The outbox writes the business row and the event row in one database transaction; a relay publishes it at least once, and consumers dedupe on the event ID. CDC reads the database's own log: point it at the outbox for clean events (atomic, low latency, no polling), or at raw tables to sync search, caches and warehouses.
+
+The hook: the dual write
+Asha enrolls in System Design on allcsvideos.com. The enrollment service saves her enrollment to its database and commits, then publishes an EnrollmentCreated event to the Kafka broker (topic: enrollments) so email, invoices and analytics can react. That's two writes to two systems: a dual write, and it has a hole in it.
+
+Order	Failure	Result
+Commit, then publish	the commit succeeds, then the service goes down just before it publishes	the enrollment is saved but the event is never sent: Asha is enrolled, yet no welcome email and no invoice arrive
+Publish, then commit	the event goes out, then the commit fails	Asha gets a welcome email for an enrollment that doesn't exist
+One transaction across both? Not an ordinary one: an ordinary transaction lives inside one database. Two-phase commit across the database and the broker is heavy, slow and fragile, and many brokers don't support it (distributed transactions: module 11).
+
+Intuition: a shop's ledger and a clerk
+Picture the shop from lesson 2 as one branch of a big chain.
+
+When a sale happens, the cashier writes it in the shop's own ledger. One book, one action: the line is either written, or it isn't.
+Head office needs every sale too, but the cashier never stops a sale to phone head office.
+Instead, a clerk goes through the ledger every few minutes, copies each new line to head office, and ticks it off.
+If the clerk is interrupted, he starts again from the first unticked line. At worst, head office gets a line twice, and spots the repeat by its sale number.
+Ledger	Your system
+ledger	database
+clerk	relay
+head office	broker
+sale number	event ID
+The source of truth first; copying later, from it. That's the whole idea of the lesson.
+
+Events and commands
+In an event-driven architecture, services talk by publishing events and reacting to other services' events.
+
+Event	Command
+What it is	a fact: something that already happened	a request: do this
+Naming	past tense: EnrollmentCreated	imperative: SendWelcomeEmail
+Who receives it	the publisher doesn't know who listens; email, invoices and analytics react, and new listeners can join any time	one specific service (the email service)
+Can it be refused?	it's a fact: listeners just react	yes, that service can refuse it
+Events say what happened. Commands say what to do. Publish events when you don't want to know who reacts.
+
+Thin or fat events
+How much data should an event carry?
+
+Event notification (thin)	Event-carried state transfer (fat)
+Carries	type: "EnrollmentCreated", enrollmentId: "enr_abc"	type, enrollmentId, student: "asha", course: "System Design", price
+Details	consumers call back: GET /enrollments/enr_abc	everything inside: no call-back needed
+Good	small	consumers can keep their own copy, like the read models in module 7
+Costs	every consumer depends on that API; the call-backs add load; the data may have changed by then	bigger payloads; every field becomes part of a contract
+Choreography or orchestration
+Choreography: each service (payment, invoice, email) reacts to events on its own. Nobody is in charge.
+Orchestration: a coordinator tells each service what to do next and tracks the progress. Easier to follow, but one more service to run.
+Long multi-step flows like these are sagas (module 11).
+Evolving events
+Events change over time.
+
+Add new fields compatibly (a new, optional couponCode on EnrollmentCreated next to eventId, studentId, courseId). Never rename or remove a field consumers rely on: either breaks them.
+Consumers ignore fields they don't know: an old consumer simply ignores couponCode.
+Many teams enforce these rules with a schema registry, which checks each new version of an event against the old one and rejects breaking changes.
+If the events themselves become the source of truth, that's event sourcing (module 7). Not covered further here.
+The transactional outbox
+Add one table to the enrollment database, inside the same database: the outbox. Each row holds an event ID, a type, a payload and a created-at time (plus whether it was sent).
+
+event_id	type	payload	created_at	sent
+evt_ax	EnrollmentCreated	{…}	now()	no
+evt_by	EnrollmentCreated	{…}	now()	no
+evt_cz	EnrollmentCreated	{…}	now()	no
+Write path:
+
+1
+BEGIN, insert Asha's enrollment row, insert an outbox row for EnrollmentCreated.
+2
+COMMIT once. Both rows, or neither (atomicity, module 6).
+3
+There's no broker call inside the request at all. The service is done.
+The relay:
+
+1
+A separate process, the relay, polls the outbox for unsent rows, say every 100 ms.
+2
+It publishes each one to Kafka, then marks the row as sent.
+Failure cases:
+
+Relay down at the worst moment (after publishing evt_by, before marking it sent): when it comes back, the row still looks unsent, so it publishes evt_by again. A duplicate, and that's fine: the outbox gives at-least-once delivery, and lesson 3's idempotent consumers dedupe on the event ID (the duplicate is ignored).
+Service down before its COMMIT: ROLLBACK, neither row exists. No enrollment and no event: nothing is out of sync.
+Three details
+Detail	What to do
+Ordering	publish rows in the order they were written, keyed by enrollment ID (e.g. enr_abc), so all events for one enrollment land in one partition, in order
+Cleanup	the outbox only grows: DELETE sent rows after a while, say older than 7 days
+Polling interval	every 100 ms → events leave within ≈ 0.1 s, but that's 10 queries / s on your main database, forever. Every 5 s → less load, but events lag. Polling trades latency against database load
+Can you see new changes without polling at all? Yes.
+
+Change data capture
+Every database already records each committed change in its log: the write-ahead log in Postgres, the binlog in MySQL. Replicas follow exactly this log (module 7).
+
+CDC reads that same log and turns each committed change into an event.
+
+An insert, an update, a delete: each lands in the log in commit order (INSERT asha, INSERT ravi, INSERT meera, UPDATE asha, DELETE ravi).
+The CDC connector tails the log, just like a replica, and publishes one change event per row:
+table	op	before	after
+enrollments	insert	null	{meera, active}
+enrollments	update	{asha, active}	{asha, completed}
+enrollments	delete	{ravi, active}	null
+No polling queries, no change to the application code. Events appear within milliseconds of the commit.
+Debezium, the best-known tool, runs on Kafka Connect and streams changes from Postgres, MySQL and others into Kafka topics.
+It saves its position in the log, like a consumer offset. After a restart it continues from there, so delivery is again at-least-once.
+Perfect for keeping copies in sync: a search index, a cache, a data warehouse, and module 7's read models.
+The catch: raw rows leak your schema
+Your table becomes an API. Rename a column in enrollments, and every consumer of the raw changes breaks. A private table has become a public API.
+A row change isn't a business event. Status "active" → "cancelled" doesn't say why: a refund? An admin fix? Expired? Consumers have to guess. They want facts like EnrollmentCancelled, not column diffs.
+Outbox + CDC
+Keep the outbox table, and point CDC at it instead of at enrollments:
+
+text
+Copy
+Service → outbox → write-ahead log → Debezium → Kafka
+The service writes clean, versioned domain events into the outbox (type "EnrollmentCreated", eventId "evt_ax", payload { student, course }).
+Debezium captures each outbox insert from the write-ahead log and publishes it to Kafka.
+You get atomicity (thanks to the outbox), low latency (thanks to CDC), and no polling queries at all.
+Old outbox rows can be deleted quickly, because the log already captured them.
+Four ways to publish
+Atomic	Latency	DB load	Schema coupling	Ops complexity
+Dual write	no	low	none	low	low
+Outbox + polling	yes	poll interval	polling queries	low	one small relay
+CDC on raw tables	yes	low	low	high	high
+Outbox + CDC	yes	low	low	low	high
+Dual write: not atomic, so events get lost or invented. Fast and simple, but wrong.
+Outbox + polling: the event shape is yours, and there's one small relay to run.
+CDC on raw tables: consumers are coupled to your schema, and Debezium and Kafka Connect are real infrastructure.
+Outbox + CDC: you pay only in operations.
+Tip
+For most services, outbox + CDC is the strongest choice. If you can't run CDC yet, an outbox with a polling relay is a fine place to start.
+
+What events buy, and what they cost
+Gains	Costs
+loose coupling: the enrollment service doesn't know who listens	eventual consistency: the invoice appears a moment after the enrollment, not instantly
+each consumer scales on its own	harder to trace: put a correlation ID in every event to follow one enrollment across services (module 13)
+add a consumer with no change to the producer	schemas must evolve carefully, because you don't control every consumer
+a natural audit trail of everything that happened	duplicates and out-of-order events are always possible (lesson 3's idempotent consumers)
+Decoupled, scalable and auditable, paid for in consistency and care.
+
+In the real world
+Tool	What it does
+Debezium	open-source CDC from Postgres, MySQL and more into Kafka, on Kafka Connect; ships an outbox event router that turns outbox rows into clean topics
+AWS DMS	the Database Migration Service: managed CDC that can stream ongoing changes out of a database
+DynamoDB Streams	every item-level change in a DynamoDB table, in order per item, kept for 24 hours
+Outbox pattern	a standard microservices building block: wherever a service must save data and publish an event together
+The interview answer
+Say it in one sentence: "To avoid the dual write, the enrollment and an outbox event are written in one transaction; Debezium tails the outbox via the write-ahead log into Kafka, and consumers dedupe on the event ID."
+
+Expect the follow-ups, all answered in this lesson:
+
+Published twice? At-least-once by design; consumers dedupe on the event ID.
+Order kept? Key by enrollment ID, so one enrollment's events stay in one partition, in order.
+Schema changes? Add fields compatibly, never rename or remove, enforce with a schema registry, and don't expose raw tables.

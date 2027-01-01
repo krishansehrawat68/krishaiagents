@@ -1,0 +1,17 @@
+Design pattern: a named, reusable solution to a recurring design problem. GoF (1994): 23 patterns in 3 families (creational, structural, behavioral); this module adds concurrency, 6 lessons.
+Singleton: private constructor, private static final INSTANCE (eager, created at class load), getInstance(). Fine for config, logging, pools, caches. Criticised as hidden global state and hard to test; prefer one instance created at startup and injected. Lazy and thread-safe versions are in lesson 6.
+Simple factory: one create(type) returning an interface, so the switch lives in one place. Registry: Map<String, Supplier<PaymentMethod>>, one register line per type, unknown types fail loudly: open for extension.
+Factory method: an abstract createNotifier() lets subclasses (EmailSender, SmsSender) decide; shared send() lives in the parent.
+Abstract factory: one kit creates a matching family (IndiaKit: UPI + SMS, EuKit: card + email).
+Builder: private constructor, final fields, static nested Builder with defaults, chained setters returning this, build() validates. Replaces an 11-argument constructor and telescoping constructors. Lombok @Builder.
+Prototype: copy an existing object then change it; prefer a copy constructor over clone().
+Costs: indirection and overuse. 2nd copy of creation code → factory; about 4 parameters → builder.
+Note
+Up next: module 23, lesson 2, structural patterns - Adapter, Decorator, Facade and Proxy: how objects fit together. Thread-safe lazy singletons (double-checked locking, holder idiom, enum) come in lesson 6.
+
+Interview questions
+Why is Singleton criticised, and what do you use instead? It's hidden global state: any class can reach it, constructors don't show the dependency, and tests can't swap in a fake. Create one instance at startup and inject it through constructors (or let the container, like Spring, do it).
+How does a registry make a factory open for extension? The factory holds a Map<String, Supplier<PaymentMethod>>, and each type registers itself with one line at startup. Adding net banking is a new class plus one register call, with no edits to the factory or callers.
+Factory method vs abstract factory? Factory method is one abstract creation method (createNotifier()) that subclasses override, while the parent keeps the shared logic. Abstract factory is an object that creates a whole family of matching products, like a RegionKit with a payment and a notifier.
+When would you use a Builder? When an object has many optional parts (around 4+ parameters) or must be valid and immutable once created. Named chained steps replace positional nulls and booleans, and build() validates required fields before calling a private constructor.
+Why prefer a copy constructor for Prototype? clone() is easy to get wrong; new Course(template) makes the copy explicit, and then you change what's different, like renaming the draft.

@@ -1,0 +1,163 @@
+Timeouts and retries handle one bad call. This lesson handles a dependency that keeps failing, and stops the failure from spreading: circuit breakers fail fast, bulkheads isolate the damage, and backpressure and load shedding slow down or drop what comes in. It ends with graceful degradation and how the layers stack around one call.
+
+Key idea
+Fail fast, isolate the damage, slow down what comes in. A circuit breaker (closed → open → half-open) stops calling a dependency that keeps failing and returns a fallback; a bulkhead gives each dependency its own pool so one sick service can't take everyone's threads; bounded queues apply backpressure, and under overload you shed low-priority work first.
+
+The hook: a cascading failure
+After the last lesson, every call from Asha's course page to the recommendations service has a 500 ms timeout and retries with backoff and jitter.
+Recommendations gets sick again, and every call times out. Each request still waits the full 500 ms, and every retry still hits the sick service while it's trying to recover.
+Inside the server: one pool of 200 threads, shared by every dependency. Each recommendations call holds a thread for half a second, until they hold 190 of the 200.
+Lukas, in Frankfurt, clicks Enroll. The payment service is perfectly healthy, but his checkout waits for a free thread, then fails.
+One sick widget is now breaking payments. The failure spreads from service to service: a cascading failure.
+
+Intuition: three pictures from everyday life
+Picture	What happens	Pattern
+The fuse box at home	a faulty heater draws too much current; the breaker trips and cuts that one circuit before the wiring overheats. The rest of the house stays lit; once the fault is fixed, you switch it back on	fail fast → circuit breaker
+A ship's bulkheads	watertight walls split the hull into compartments; if one floods, the water stays there and the ship stays afloat	isolate → bulkheads
+An on-ramp traffic light	when the motorway is busy it lets cars in one at a time; the queue waits on the ramp instead of jamming the motorway	slow the input → backpressure
+The circuit breaker
+A circuit breaker stops calling a dependency that keeps failing, and fails fast instead. It lives in the caller, wrapped around every call to one dependency.
+
+State	Behaviour
+Closed (normal)	requests flow through; the breaker counts the results in a rolling window
+Open	don't even try: every call fails immediately, with no network call, and the caller returns a fallback
+Half-open	a few trial requests go through (say 5); everything else still fails fast
+Transitions:
+
+1
+Closed → open: trips when ≥ 50% of calls fail, out of at least 20 calls in the last 10 seconds.
+2
+Open → half-open: after a cool-down, say 30 s.
+3
+Half-open → open: a trial fails → open again for another 30 s.
+4
+Half-open → closed: the trials succeed → the service has recovered, traffic flows again.
+Tip
+The minimum of 20 calls matters. Without it, 1 failure out of 2 calls at night would already be 50% and trip the breaker.
+
+Failures and fallbacks
+Counts as a failure	Doesn't count
+timeouts, 5xx errors, connection errors	4xx (a 404, a bad request): the caller's mistake, the service is fine
+While the breaker is open, Asha sees a fallback, and her course page still loads:
+
+her cached recommendations from earlier, even if a little stale;
+a default list of popular courses;
+or the widget is simply hidden.
+Breakers in practice
+One breaker per dependency: recommendations, payment and search each get their own. Sometimes one per host, so a single bad instance doesn't block the healthy ones.
+Metrics and alerts: export each breaker's state as a metric and alert when one opens. An open breaker is a symptom someone should look at.
+What you gain:
+
+Gain	Why
+Fast failure	an open breaker answers in < 1 ms instead of waiting 500 ms for the timeout
+Breathing room	apart from a few trial requests, the sick service gets no traffic, so it can recover
+No retry storm	the 27 database calls per page view from the last lesson become zero once the breaker is open
+Bulkheads: separate pools
+A breaker only reacts after failures pile up: in those first 10 seconds, slow calls can still grab every thread. A bulkhead gives each dependency its own separate pool of threads or connections.
+
+Before: one shared pool	After: a pool per dependency
+200 threads; the slowest dependency takes all 200	Payments 80, Recommendations 40, Search 40, Everything else 40 (80 + 40 + 40 + 40 = 200)
+1
+Recommendations gets sick again. Its calls hang and fill all 40 of its slots.
+2
+The 41st call doesn't wait for a thread: it's rejected at once and goes straight to the fallback.
+3
+Lukas's checkout still has all 80 payment threads. It doesn't even notice.
+Or a semaphore: you don't need separate threads. Take a permit → call → give it back; at most 40 recommendations calls in flight at once; no permit → fail fast.
+
+Bulkheads at every scale
+Queues per priority or per tenant: as in the notification system (module 8), a 5 million message campaign never delays a one-time password; OTPs have their own workers.
+Separate instances or clusters for critical and non-critical traffic: a checkout cluster (checkout, login, video) and a widget cluster (recommendations, reviews). Checkout servers never serve the recommendations widget.
+Cell-based architecture: the system is copied into independent cells, each serving a slice of the users. A bad deploy or a poison request hurts one cell, not everyone.
+Backpressure: when work arrives too fast
+Nothing is broken, but work arrives faster than a consumer can handle it.
+
+The progress service saves 1,000 watch events/s. During a big live class, 1,500/s arrive.
+With an unbounded queue, the extra 500/s pile up: 30,000 waiting after one minute.
+Latency grows with the queue. Memory keeps growing until the process runs out of memory and is killed. Everything in the queue is lost.
+Backpressure: a slow consumer signals the producer to slow down. The simplest form is a bounded queue, capped at 1,000 items. When it's full, the queue says no:
+
+the producer blocks and waits, or
+the new work is rejected with a 503, and the client backs off and tries later.
+Memory stays flat, the wait stays bounded, and the overload shows up at the edge, where you can see it, instead of hiding inside.
+
+You've met backpressure before:
+
+Where	How
+TCP flow control	the receiver advertises how much buffer it has left; the sender never sends more
+Reactive streams	the consumer requests the next N items; the producer sends no more
+Kafka consumer lag	consumers pull at their own pace; growing lag is the signal to add consumers
+Load shedding
+When the whole system is overloaded, shed load: drop some work on purpose, so the rest survives.
+
+Class	Requests	Under overload
+Critical	checkout, login, playing a video	always through
+Low priority	recommendations, reviews, analytics events	dropped first: analytics sampled or dropped, recommendations skipped
+Reject quickly with a 503, or a 429 for a client that sends too much. A fast no is much cheaper than a slow timeout.
+Shed at the edge: the load balancer or API gateway (module 4). Work rejected at the door costs almost nothing.
+Admission control: watch how long requests wait in the queue. If queue time > 100 ms, start rejecting low-priority work.
+Concurrency limit: at most N requests in flight. Adaptive concurrency limits adjust N automatically, based on measured latency.
+Deciding exactly who gets in, and how fast, is rate limiting: the next lesson.
+
+Graceful degradation
+Breakers, bulkheads and shedding all drop something. Graceful degradation means deciding in advance what the product does when parts fail.
+
+Sort the features of allcsvideos.com into tiers:
+
+Must work: playing a video, checkout, login. The most capacity and the strongest protection.
+Nice to have: recommendations, reviews, live viewer counters. They can disappear for a while.
+Plan the fallbacks:
+
+Fallback	Example
+Read-only mode	primary database down: Asha can still watch, but posting a review is paused
+Cached data	the course catalog from the cache or CDN, even if a few minutes old
+Feature flags	turn expensive features like live counters off with one switch, no deploy
+Static fallback page	the last resort, from the CDN: "We'll be right back"
+Then practice: switch features off on purpose in a game day, so you know each fallback works before you need it.
+
+Putting it together
+One call from the course page to recommendations, from the outside in:
+
+text
+Copy
+Fallback (popular courses list) wraps everything
+  └ Retry: ≤ 3 attempts, backoff + jitter
+      └ Circuit breaker: counts every attempt
+          └ Bulkhead: 40 slots
+              └ Timeout: 500 ms per call
+1
+Retry layer: at most 3 attempts, with backoff and jitter.
+2
+Circuit breaker: counts each attempt. When open, the attempt fails instantly.
+3
+Bulkhead: the attempt needs one of recommendations' 40 slots. None free → rejected at once.
+4
+Timeout: the network call itself gets at most 500 ms.
+5
+Fallback: if all of that still fails, Asha gets the popular courses list.
+Order matters:
+
+Retry outside the breaker, so the breaker sees every attempt. Once it opens, the remaining attempts fail instantly instead of hitting the sick service.
+Timeout innermost, on the call itself, so a slow call gives its bulkhead slot back within 500 ms.
+Four tools, side by side
+Tool	Protects against	Where it lives	Signal it watches
+Timeout + retry	slow calls, brief glitches	the client, on each call	one call's time and error
+Circuit breaker	a dependency that keeps failing	the caller, one per dependency	failure rate in a window
+Bulkhead	one dependency using up shared resources	the caller's pools	calls in flight
+Backpressure + shedding	more work than you can handle	queues and the edge	queue length, queue time, concurrency
+Trade-offs
+Cost	Why
+Tuning thresholds	too sensitive: the breaker flaps open and shut on normal noise. Too relaxed: it reacts after the damage is done
+Fallback correctness	stale recommendations are fine; a stale price or balance is not. Some calls have no safe fallback and must fail clearly
+Wasted capacity	fixed pools sit idle: payments' 80 threads can be quiet while recommendations starves
+Complexity	more settings, more states, and failure paths that rarely run, so test them on purpose
+In the real world
+Where	What
+Release It! (Michael Nygard, 2007)	popularized circuit breaker and bulkhead as named patterns
+Netflix Hystrix	brought them to Java services at scale: a breaker + a thread pool per dependency, with fallbacks
+Resilience4j	Hystrix is now in maintenance mode; Resilience4j is a common successor in Java
+Envoy, Istio	in the service mesh proxy: circuit breaking with connection + request limits, and outlier detection, which ejects a host that keeps returning errors
+AWS	builds many services as cells, to limit the blast radius of a failure
+allcsvideos.com	a bulkhead + breaker per dependency; recommendations fall back to popular courses; analytics is shed first
+The interview answer
+Say it in one sentence: each downstream call has its own bulkhead pool and a circuit breaker that opens at a 50 percent failure rate, so a sick recommendations service fails fast to a cached popular-courses list while checkout keeps its own capacity; queues are bounded, and under overload we shed low-priority traffic first.

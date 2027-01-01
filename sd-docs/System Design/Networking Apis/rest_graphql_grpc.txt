@@ -1,0 +1,162 @@
+Drawing Asha's profile screen takes 5 requests with REST, and the user response sends 50 fields when the screen needs 3. Too many trips and too much data: API styles handle this in very different ways. This lesson takes apart REST, GraphQL and gRPC, compares their trade-offs, and shows when to use each one.
+
+Key idea
+REST models resources as URLs with HTTP verbs, status codes and free HTTP caching, but it can over-fetch and under-fetch. GraphQL has one endpoint and the client asks for exactly the fields it needs, fetched by resolvers; watch caching, N+1 and expensive queries. gRPC calls remote functions defined in a .proto file, with compact Protocol Buffers over HTTP/2 and four streaming modes; ideal between services, but browsers need a proxy. A solid default: REST or GraphQL for clients, gRPC between services.
+
+The hook: one screen, five requests
+The profile screen in a photo app shows Asha's name, photo, short bio, and her latest three posts (Tokyo, Ramen, Sunset), each with its like count.
+
+The app asks for the user, then her posts, then each post's like count: 5 requests for one screen. On a slow mobile network, every extra round trip is more time staring at a spinner.
+Worse, the user request returns 50 fields (email, phone, settings, join date and more). The screen needs 3.
+Intuition: three ways to shop
+Supermarket	API style	Trade-off
+Fixed aisles: walk to every aisle yourself, take the whole pack even if you wanted one thing	REST: each aisle is a resource with its own address	simple, predictable. But many trips, extra stuff
+Personal shopper: hand over a list (2 eggs, 1 bread, nothing else)	GraphQL: the client writes exactly what it wants, the server fetches it from wherever it lives	one trip, exactly what's on the list
+Staff radio: short codes from a shared codebook	gRPC: services call each other with a strict shared contract and a compact binary format	fast and compact, but customers can't read it
+REST: resources and verbs
+REST stands for representational state transfer. The core idea: everything is a resource, and every resource has a URL.
+
+URL (the noun)	Resource
+/users/7	a user
+/users/7/posts	her posts
+/posts/101	one post
+Method (the verb)	Does
+GET	read it
+POST	create one
+PUT	replace it
+PATCH	change part of it
+DELETE	remove it
+Create, read, update, delete: CRUD. These five verbs cover most of what an app does.
+
+A real request
+GET /users/7 asking for JSON returns 200 OK with Asha's data in JSON (full exchange in the Code tab).
+
+The header Cache-Control: max-age=60 means the answer stays fresh for 60 s. Because it's a GET to a plain URL, the browser or a CDN can keep a copy, and the next request for that URL never reaches your server. REST gets HTTP caching for free.
+Stateless (Module 1): every request carries everything it needs, like a token saying who you are, so any server can answer.
+The profile screen with REST
+1
+GET /users/7: the user.
+2
+GET /users/7/posts?limit=3: her latest three posts. Each carries only an ID, a title and a photo; likes are a separate resource.
+3
+GET /posts/101/likes
+4
+GET /posts/102/likes
+5
+GET /posts/103/likes
+Five round trips, and the like requests can't even start until the posts come back, because the app doesn't know which posts to ask about yet.
+
+Under-fetching: each endpoint returns too little, so the client makes many calls.
+Over-fetching: the server decides the shape of every response. The user response has 50 fields, the screen uses 3 (name, avatar, bio), and 47 fields travel over a phone network for nothing.
+The usual fix is a custom endpoint per screen (/mobile/profile, /tablet/profile, /web/profile, ...). But each client wants a slightly different slice, so the endpoints keep multiplying. Many screens, different slices of the same data: exactly the problem GraphQL was designed for.
+
+GraphQL: ask for exactly what you need
+GraphQL was built at Facebook for its mobile apps and open-sourced in 2015.
+
+One endpoint: every request goes to the same URL, usually POST /graphql.
+Instead of picking a URL, the client sends a query: a description of exactly the data it wants.
+Asha's whole profile screen in one query: the user with ID 7 (name, avatar, bio), then her last 3 posts with only the title and like count. The response mirrors the query exactly: same fields, same nesting, nothing extra (Tokyo 120, Ramen 87, Sunset 342 likes).
+
+One request, one round trip, exactly the fields the screen needs. No under-fetching, no over-fetching.
+
+Schema and types
+The client knows what it may ask for from the schema, which lists every type and its fields:
+
+A User has an id, name, avatar, bio and a list of posts.
+A Post has an id, a title and a likeCount, which is an Int.
+! = never null.
+The schema is the contract. The server checks every query against it, and tools use it to autocomplete queries and catch mistakes before they run.
+
+Three kinds of operation
+Operation	Does	Example
+query	reads data	query { user(id: 7) { name } }
+mutation	changes data	mutation { likePost(id: 101) { likeCount } } → "likeCount": 121
+subscription	keeps a connection open so the server pushes changes the moment they happen	subscription { postLiked { likeCount } } (real-time connections come later in this module)
+Resolvers: one function per field
+A resolver is a small function for one field:
+
+1
+The user resolver loads Asha from the users database.
+2
+The posts resolver asks the posts service for her last three posts.
+3
+The likeCount resolver asks the likes service, once per post.
+The GraphQL server walks through the query, calls each resolver, and assembles the results into one response.
+
+text
+Copy
+Client → GraphQL server → Users database
+                        → Posts service
+                        → Likes service
+One endpoint for clients, many backends behind it. That's why GraphQL is popular as a layer in front of many services.
+
+gRPC: remote procedure calls
+gRPC was created at Google and open-sourced in 2015. RPC = remote procedure call: calling a function on another machine should feel like calling a local one. No paths, no verbs: you just call GetPosts.
+
+Local function call	Remote procedure call
+posts = getPosts(request); runs in the same program	posts = postService.getPosts(request); runs on another machine, but looks just as simple
+The .proto contract
+It all starts with a .proto file that both sides share (posts.proto, in the Code tab):
+
+syntax = "proto3"; picks proto3, the current version of the format.
+A service lists its methods: GetPosts takes a PostsRequest and returns a PostsReply.
+Each message lists typed fields: user_id is a 64-bit integer (int64), limit a 32-bit integer (int32).
+The numbers = 1 and = 2 are field tags, not values. On the wire, a field is identified by its number, not its name.
+Protocol Buffers: compact binary
+JSON (text)	Protocol Buffers (binary)
+The request (user ID 7, limit 3)	22 bytes, and the field names travel with every request	4 bytes: each field is a tiny tag, then its value
+Smaller messages mean less bandwidth, and decoding binary is much faster than parsing text, so both sides spend less CPU.
+
+Built on HTTP/2
+From Lesson 3, HTTP/2 multiplexes many streams over one connection. Each gRPC call is its own stream, so many calls share one TCP connection at the same time without waiting for each other.
+
+Four streaming modes
+Mode	Shape	Example
+Unary	one request · one response, like a normal function call	GetPosts
+Server streaming	one request · many responses	WatchLikes pushes every new like as it happens
+Client streaming	many requests · one response at the end	upload a long list of location points, get one summary back
+Bidirectional	both sides stream whenever they want, on the same stream	a chat
+Generated code
+A compiler called protoc reads the .proto file and generates client and server code in Java, Go, Python, C++, Node.js and many more. So a Go service and a Java service can call each other through one shared .proto contract. The call looks local (stub.getPosts(request)), and the generated code handles the encoding, the network and the decoding.
+
+Trade-offs
+REST: under-fetching and over-fetching (already seen). GraphQL fixes both, but brings four problems:
+
+GraphQL problem	Why	Fix
+1. Caching is harder	every query is a POST to the same URL, so browsers and CDNs can't cache by URL (same URL, which answer?)	caches inside the client, or persisted queries sent as GET
+2. The N+1 problem	a feed of 50 posts runs the likeCount resolver once per post: 1 query for posts + 50 for likes = 51 calls	batching with a tool like DataLoader: it waits a moment, collects all 50 lookups, sends one query. 2 calls instead of 51
+3. Expensive queries	deep nesting (user { followers { followers { posts { … } } } }): one small query, enormous work	a max depth (say 10 levels) and a cost limit that rejects queries that are too expensive
+4. More server complexity	schema, resolvers, batching, limits, monitoring	a lot of machinery for a simple app
+gRPC trade-offs:
+
+Problem	Detail
+No direct browser calls	web pages don't get the low-level HTTP/2 control gRPC needs, so web apps use gRPC-Web through a proxy that translates
+Not human-readable	a response is just bytes, so debugging needs special tools
+Tighter coupling	both sides need the same .proto, and changes must follow rules, like never reusing a field number, or older clients break
+All three side by side
+REST	GraphQL	gRPC
+Data format	JSON text	JSON text	binary Protocol Buffers
+Transport	HTTP · many URLs	HTTP · one POST endpoint	HTTP/2 required
+Flexibility	server fixes the response	client picks the fields	strict contract
+Caching	HTTP caching built in	harder	cache in your own code
+Browser	everywhere	everywhere	gRPC-Web + proxy
+Performance	good	fewer round trips	fastest: binary, streaming
+Best for	public APIs, simple CRUD	rich client screens	internal service calls
+When to use which
+REST: the default when outside developers use your API, and for simple CRUD services. Every language and tool already speaks it.
+GraphQL: when many client screens need different slices of the same data: mobile apps, rich web apps, and one layer combining many backends.
+gRPC: inside your system, for service-to-service calls that need low latency or streaming.
+All three, together:
+
+text
+Copy
+Mobile app / Website → GraphQL or REST API layer
+API layer ⇄ gRPC ⇄ User service, Post service, Like service
+Partners → Public REST API
+In real products:
+
+GitHub offers both a REST API and a GraphQL API, so developers pick.
+Stripe's public API is REST, with clear resources like customers and payments.
+gRPC is now a Cloud Native Computing Foundation project, widely used between internal services.
+Tip
+In an interview, a solid default is REST or GraphQL for clients, gRPC between services. And always say why: caching and simplicity for REST, exact fields for GraphQL, speed and streaming for gRPC.

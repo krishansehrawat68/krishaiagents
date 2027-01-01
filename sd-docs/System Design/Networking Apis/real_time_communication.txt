@@ -1,0 +1,17 @@
+The problem: HTTP is client-asks, server-answers. Sending to the server is a normal POST; the hard leg is server → client.
+Short polling (every 2 s): delay up to 2 s (≈ 1 s average). 30 requests/min per user → 1M users = 500,000 req/s, ≈ 97% empty. Every 30 s: 15× fewer, up to 30 s delay.
+Long polling: server holds the request until news (or ≈ 30 s timeout). ≈ 2 requests/min on a quiet chat. Costs: 1M held requests, a new request per message, send the last message ID to cover the gap.
+WebSockets: GET + Upgrade: websocket → 101 Switching Protocols. Full-duplex on one TCP connection, frames as small as 2 bytes, wss:// over TLS.
+Scaling WebSockets: stateful (1M users = 1M connections), load balancer must pass upgrades and long connections, pub/sub (Redis) between servers, reconnect with backoff (1 s, 2 s, 4 s), resume by last message ID, ping/pong.
+SSE: new EventSource('/events'), text/event-stream, events with id and data. Server → client only. Auto reconnect + Last-Event-ID. HTTP/1.1 limit of ~6 per host gone with HTTP/2. Used for feeds, scores, AI token streaming.
+Choose: rare updates → polling. One-way → SSE. Fast two-way → WebSockets. Server-to-server → webhooks.
+Cross-cutting: battery, proxies blocking long connections (start with long polling, upgrade), state ties users to servers, give every message an ID.
+Note
+That completes Module 3. Try the practice sheet: design 5 APIs, from a URL shortener to a ride-hailing app. Up next: From One Server to a Million Users (Module 4, Lesson 1), the start of scaling.
+
+Interview questions
+What is the difference between short polling and long polling? Short polling asks on a fixed timer, so it's simple but delayed by up to one interval and wastes most requests on empty answers (≈ 97% at 2 s for 1 message a minute). Long polling makes the server hold each request until there's news or a timeout, so delivery is near-instant, but each message still costs a new request.
+How does a WebSocket connection get established? The client sends a normal HTTP GET with Upgrade: websocket and Connection: Upgrade. The server replies 101 Switching Protocols, and the same TCP connection then carries full-duplex WebSocket frames.
+How do you deliver a WebSocket message when sender and receiver are connected to different servers? Add a pub/sub layer such as Redis. The receiver's server subscribes to the user's channel when they connect, and the sender's server publishes the message there, so the right server pushes it down the open connection.
+When would you choose SSE over WebSockets? When data flows only from server to client, like live scores, notification feeds or streaming an AI answer token by token. SSE is plain HTTP, works with existing load balancers and logins, and reconnects automatically with Last-Event-ID.
+How do you make sure no messages are lost when real-time connections drop? Give every message an ID. On reconnect, with backoff, the client sends the last ID it saw (Last-Event-ID in SSE, or the last message ID over WebSockets or long polling), and the server sends everything after it.

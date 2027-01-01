@@ -1,0 +1,194 @@
+How do you ship version 2 of a service with no downtime and a fast way back? This lesson covers container images and immutable infrastructure, Kubernetes (desired state, its core objects, the cluster and health probes), the four release strategies (recreate, rolling update, blue-green, canary), feature flags, safe schema changes, and the CI/CD pipeline.
+
+Key idea
+Build once, run the same everywhere, replace, never patch. Kubernetes keeps the desired state running and only sends traffic to ready pods. Release in small steps (a canary: 1% → 5% → 25% → 100%) with automatic rollback on metrics, separate deploy from release with feature flags, and change schemas with expand and contract so old and new versions can run side by side.
+
+The hook: Friday, 6 p.m.
+Rahul is shipping version 2 of the payments service to allcsvideos.com, by hand:
+
+text
+Copy
+$ ssh server-1
+$ copy payments-v2.jar
+$ restart payments
+… repeat × 20 servers
+Server 14 has a different library version installed. On Rahul's laptop it worked; on server 14 it won't even start. "Works on my machine."
+Worse, v2 has a bug. Once it's on every server, checkout breaks for everyone. Lukas can't pay.
+Meera, on call, rolls back by hand, server by server: 45 minutes of failed payments.
+Every server got the same bad change at the same moment: a correlated failure (module 11).
+Problem	Fix in this lesson
+Servers drift apart (same build, different libraries)	container images, immutable infrastructure
+A release hits everyone at once	rolling, blue-green, canary, feature flags
+A slow way back (45 minutes)	instant switches, automatic rollback, kill switches
+Intuition: four pictures
+Picture	Concept
+Shipping containers: one standard box lets any crane and any ship move any cargo	a software container
+A harbor master decides where each container goes, and replaces any that fall into the water	Kubernetes
+A restaurant tries a new dish on one table first; liked? It goes on the menu	a canary release
+A light switch: the wiring is already in the wall, you just flip it	a feature flag
+The container image
+A container image is an immutable package of an app, its dependencies and its runtime, that runs the same way everywhere.
+
+You describe it in a Dockerfile (in the Code tab). Each instruction adds a layer: a base (Linux + the Java runtime), then the libraries, then the payments code.
+Layers are cached and shared: change only the code, and only the top layer is rebuilt and shipped.
+Docker builds and tags the image (payments:v2), then pushes it to a registry, a store for images.
+Every environment pulls the exact same image: dev = test = production. Nothing can drift.
+Image = the package; container = a running copy of it.
+Containers vs virtual machines
+Virtual machines	Containers
+Stack	each runs a whole guest OS on a hypervisor	share the host's kernel; each is an isolated process with its own files
+Weight	heavy	light, many per machine
+Start time	can take minutes to boot	seconds
+Isolation	strong	weaker (shared kernel), so untrusted code often still gets its own VM
+Immutable infrastructure
+Never patch a running server. Patching in place (ssh server-14, upgrade a library, edit a config file) makes every server slowly drift. Instead, build a new image and replace the old containers with new ones. No SSH, no drift, and rollback = run the old image.
+
+Kubernetes: desired state
+Who runs hundreds of containers across dozens of machines? A container orchestrator; the most common is Kubernetes. It runs containers across a cluster of machines: you declare the desired state, and it keeps the actual state matching it.
+
+1
+Rahul declares: run 6 replicas of payments, version 2.
+2
+The control plane compares: 6 wanted, 6 running. Nothing to do.
+3
+Node 2 goes down, taking 2 pods with it. Actual 4, desired 6.
+4
+The control plane sees the gap and starts 2 new pods on healthy nodes. Back to 6, with no human involved.
+This reconciliation loop never stops: observe → compare → act.
+
+Six Kubernetes objects
+Object	What it does
+Pod	the smallest unit: one or more containers sharing a network address and storage. Usually one app, sometimes with a sidecar
+Deployment	holds the desired replicas and the image (replicas: 6, image: payments:v2), and performs rolling updates
+Service	one stable name for the pods, load balancing across the healthy ones: service discovery (module 12)
+Ingress	routes HTTP traffic from outside the cluster, by host and path, to services (/pay → payments, /courses → courses)
+ConfigMap · Secret	inject settings and credentials at runtime, not inside the image. Encrypt Secrets in etcd (lesson 3)
+HorizontalPodAutoscaler	adds or removes pods based on CPU, or custom metrics like requests per second (lesson 1)
+Inside a cluster
+Control plane (decides):
+
+API server: the front door; every change goes through it.
+etcd: stores the whole cluster state, replicated with Raft (module 10).
+Scheduler: picks a node for each new pod.
+Controllers: run the reconciliation loops.
+Worker nodes (run the pods): on every node, the kubelet starts containers through the container runtime and reports back.
+
+Health probes
+Probe	Question	On failure
+Liveness	is the container stuck?	if it keeps failing, the kubelet restarts it (a fresh container, same image)
+Readiness	can it take traffic?	until it passes, the Service sends it nothing, like the load balancer health checks from module 4
+A freshly started pod still warming its cache is alive, but not ready. Without a readiness probe, students would hit it too early.
+
+Releasing version 2: four strategies
+Blue pods run v1, green pods run v2, and students must keep paying the whole time.
+
+Strategy 1: Recreate
+Stop all 6 v1 pods, then start 6 v2 pods.
+In between, no pods are ready and every request fails: downtime.
+Simple, one step, but only acceptable for dev, or batch jobs that can wait.
+Strategy 2: Rolling update
+The default for a Kubernetes Deployment: replace pods a few at a time. Here: 6 pods, max surge 1, max unavailable 0.
+
+Max surge 1: at most 1 extra pod during the rollout. Max unavailable 0: never fewer than 6 ready pods.
+Start one v2 pod → when its readiness probe passes → stop one v1 pod → repeat.
+No downtime, and the only extra cost is one pod.
+But in the middle, v1 and v2 serve traffic together, so they must be compatible: same API, same database.
+Rolling back means rolling again, in reverse, and a bad version reaches more users with every step.
+Strategy 3: Blue-green
+1
+Build a complete v2 environment (green) right next to blue. All live traffic still goes to blue.
+2
+Rahul tests green on real infrastructure, with no students on it.
+3
+The router flips: all traffic moves to green at once.
+4
+Something wrong? Flip back. Rollback takes seconds, because blue is still running.
+The cost: double capacity during the switch. And everyone moves at once, so a bug the tests missed still hits every user.
+Strategy 4: Canary
+Like the canary in the coal mine, a small group goes first.
+
+Send 1% of traffic to v2, then 5%, then 25%, then 100%.
+At each step, compare the canary with the baseline: error rate and p99 latency (lesson 1).
+The split comes from the service mesh's traffic splitting (module 12) or load balancer weights.
+A bad canary:
+
+1
+At 1%, all looks fine.
+2
+At 5%, the canary's error rate jumps to 4%.
+3
+The SLO burn rate climbs. The automated analysis fails the step and rolls back: 100% of traffic returns to v1.
+4
+Only 5% of students saw errors, for a couple of minutes. Not everyone, for 45 minutes.
+A cousin: the shadow launch
+A shadow launch (or dark launch) mirrors copies of real traffic to v2 and throws its responses away. Students only ever see v1.
+
+It tests load and errors with zero user impact.
+Watch out
+Be careful with writes in a shadow launch: a mirrored payment must never charge Lukas twice.
+
+Feature flags
+Release strategies decide where new code runs. Feature flags decide who sees a feature.
+
+A feature flag is a runtime switch: the new code is already deployed, and you turn it on or off without redeploying (the check is in the Code tab).
+
+1
+The team builds a new checkout and ships it to production dark: the flag is off, nobody sees it.
+2
+They turn it on for 10% of users. Asha gets the new checkout; Lukas still sees the old one.
+3
+Rules can target users, a percentage, a region, or your own team first.
+Separate deploy from release: deploy = moving code to servers; release = showing it to users.
+Kill switch: the new checkout misbehaves? Flip it off in seconds. No rollback, no deploy.
+A/B tests: show two versions and measure which one converts better.
+The cost: flag debt. Every flag is another if statement. Remove a flag once it's fully on, or old flags pile up.
+Safe schema changes: expand and contract
+One thing can still break a rolling or canary deploy: the database. During the rollout, v1 and v2 run side by side on the same database.
+
+Say v2 renames the column amount to amount_cents. Rename it in one step, and every v1 pod breaks instantly ("column not found").
+The fix is expand and contract (also called parallel change), in five steps:
+
+Step	Name	What happens
+1	Expand	add the new column amount_cents; old code simply ignores it
+2	Write both	deploy code that writes both columns: 4.99 dollars → also 499 cents
+3	Backfill	copy the old rows into the new column, in small batches
+4	Switch reads	reads come from amount_cents
+5	Contract	once no running version reads amount, drop the old column
+Every step is backward compatible, and each can be undone, the same idea as evolving event schemas in the messaging module. Never make a breaking schema change in one step.
+
+The CI/CD pipeline
+text
+Copy
+commit → build image → tests → security scan → registry
+       → staging → canary → full rollout
+1
+Rahul pushes a commit. The pipeline builds the image and runs the tests.
+2
+A security scan for known vulnerabilities and leaked secrets (lesson 3).
+3
+The image is pushed to the registry and deployed to staging.
+4
+A canary in production, then the full rollout. Every stage must pass before the next.
+GitOps: the desired state lives in a git repo, and a tool like Argo CD or Flux keeps the cluster in sync with it. Every change is a reviewed commit, and rollback = git revert.
+Deploy small and often: a small change is easy to review, watch and undo.
+Roll out in stages: one cell, then one zone, then one region at a time. That's the fix for correlated failures that module 11 promised.
+Five ways to release, side by side
+Downtime	Rollback	Extra cost	Blast radius	Complexity
+Recreate	yes	redeploy, slow	none	everyone	very low
+Rolling update	none	roll again	≈ one extra pod	grows each step	built in
+Blue-green	none	instant switch	double capacity	everyone at the switch	medium
+Canary	none	fast, automatic	a little	1-5% of users	higher: needs good metrics
+Feature flags	none	kill switch, seconds	almost none	any share you pick	flag debt
+The trade-offs
+Speed vs safety: every canary step and check slows one release down, but small, safe steps are what let a team ship many times a day.
+Cost vs blast radius: blue-green buys instant rollback with double capacity; a canary buys a small blast radius with time and good metrics. Pick what the service can afford.
+Complexity: Kubernetes is a lot to run for a small team. A managed Kubernetes service, or a simpler PaaS, may be all you need.
+In the real world
+Area	What
+Containers	Docker made them popular, starting in 2013
+Kubernetes	came out of Google, inspired by its internal cluster manager Borg; maintained by the CNCF (Cloud Native Computing Foundation)
+Managed	Amazon EKS, Google GKE, Azure AKS
+Auto canaries	Argo Rollouts and Flagger: metric analysis + automatic rollback
+Feature flags	LaunchDarkly, or open-source tools, manage flags and targeting rules
+Big tech	many deploys a day, every change rolled out in stages
+allcsvideos.com	payments v2 now ships as an image, through Argo CD, as a canary with automatic rollback

@@ -1,0 +1,17 @@
+Why replicate: high availability, read scaling, lower latency, durability. One copy is a single point of failure (the 2 a.m. disk failure lost 2 hours of payments).
+Leader-follower is the default: every write goes to one leader, which ships its write-ahead log to followers in order (Postgres streaming replication, MySQL binlog). Followers serve reads; 2 followers ≈ 3 × the read capacity.
+Sync loses nothing but stalls on a slow follower; async is fast but can lose the last writes on failover; semi-sync keeps every confirmed write on ≥ 2 machines.
+New follower: snapshot at a log position (5,000) → copy → replay everything after it → serve reads.
+Failover: heartbeats (once a second), declared dead after 10 s of silence, most up-to-date follower becomes leader. Traps: lost async writes, split brain (fix: fencing with term numbers, 7 vs 8), and the timeout length.
+Lag problems: read-your-writes (read from the leader, or for 10 s after a write, or track the log position), monotonic reads (pin users by hash(user ID)), consistent prefix (keep dependent writes on the same partition).
+Multi-leader: a leader per region (avoids ≈ 150 ms cross-continent writes) but brings write conflicts: last write wins (silent loss), merge, or CRDTs.
+Leaderless: write and read several replicas, read repair + background sync, quorum when W + R > N (2 + 2 > 3). Cassandra, no failover needed.
+Note
+Next up: partitioning and sharding. When one leader can't keep up with the writes, you split the data across machines. Quorums and stronger consistency models come in module 10, CRDTs in module 16.
+
+Interview questions
+What's the difference between synchronous and asynchronous replication? Synchronous waits for a follower to confirm before replying, so a leader crash loses nothing, but a slow follower stalls every write. Asynchronous replies once the write is in the leader's log, so writes are fast, but a crash before shipping loses writes the client was told succeeded. Semi-sync (one sync follower) is the common middle ground.
+What is split brain, and how do you prevent it? After a failover, the old leader comes back still thinking it's the leader and keeps accepting writes, so two leaders let the copies drift apart. Fencing prevents it: each new leader gets a higher term number, and writes from the old term (7 when the new leader is 8) are rejected.
+A user updates their profile and sees the old value on reload. Why, and how do you fix it? The read went to an async follower that hadn't caught up (500 ms behind). Provide read-your-writes: read data the user may have changed from the leader, send their reads to the leader for a short window (10 s) after a write, or only read from a follower that has reached their last write's log position.
+When would you use multi-leader replication? When writes must be fast and local in several regions (avoiding ≈ 150 ms each way) or must survive a region outage, and in offline-first or collaborative apps. The cost is write conflicts, resolved by last write wins (which silently loses one write), merging, or CRDTs.
+How does leaderless replication stay consistent? Writes go to several replicas and succeed once W confirm; reads ask R replicas and keep the newest version. If W + R > N, every read overlaps a replica with the latest write (a quorum), and read repair plus background sync fix stale replicas.

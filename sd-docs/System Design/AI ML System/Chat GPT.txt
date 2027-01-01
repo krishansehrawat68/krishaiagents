@@ -1,0 +1,226 @@
+Design ChatGPT, an LLM chat serving system. Asha, in Mumbai, asks an AI assistant to "explain consistent hashing, with an example": the first words appear after half a second, then the answer flows in at about 40 tokens a second. In lesson 2 you called a model provider; now you are the provider. The model runs on your own GPU servers, every token costs GPU time, and there are 100 million users a day and 1 billion messages. The question is how to answer fast, fairly and safely while keeping thousands of GPU servers busy.
+
+Key idea
+GPU time is the budget you design around. Generation has two phases: prefill reads the prompt in parallel (compute-bound), decode writes one token at a time (memory-bandwidth-bound); time to first token = queue wait + prefill. GPU memory is the real limit: the KV cache grows with context × batch size, so page it, share prefixes, and batch continuously. Then schedule the scarce resource: route by model, load and prefix, give each user a token budget, and shed load early.
+
+Requirements
+The design reuses: tokens, latency math, caching and routing (lesson 2), embeddings and nearest-neighbour search (lesson 1), model serving and canary releases (lesson 3), server-sent events (module 3), load balancing (module 4), rate limiting and load shedding (module 11), and chat sync from WhatsApp (module 16).
+
+Scope: send a message → a streamed reply; history on every device; pick a fast model or a large one; file uploads; the plan sets the limits.
+
+Scope questions
+Question	Answer	What it changes
+What scale?	for our design: 100 M daily users, 1 B messages a day (plausible, not any real company's)	a huge GPU fleet
+How fast must it feel?	first token in under 1 s, then 30-50 tokens / s, faster than most people read	the first token is what users feel
+How long can a conversation get?	up to 128K tokens of context for our design: history, files and the reply must all fit	long prompts, lots of memory
+How long do we keep history?	until the user deletes it; history can be turned off, accounts deleted	a durable history store
+Images, voice, video?	text first; images and voice are follow-ups	text tokens only, for now
+Safety?	required: moderate inputs and outputs, stop abuse	checks on both sides
+Low latency, enormous scale, and a very expensive engine underneath.
+
+Functional
+1
+Chat, with the reply streamed token by token.
+2
+History: list, open, rename and delete chats, on every device.
+3
+Regenerate a reply, or stop generation halfway.
+4
+Model selection: fast and small, or large and smart.
+5
+Plans and quotas: free users get less; paid users get more, and priority.
+6
+Moderation of every message, in and out.
+Non-functional
+Low time to first token: under 1 s, most of the time.
+High throughput per GPU: GPUs are the biggest cost; idle GPU time is wasted money.
+High availability: if a model pool or a region has trouble, chat keeps working.
+Fairness: one heavy user must not slow down everyone else.
+Safety: harmful requests and harmful outputs are caught.
+Privacy: conversations are personal data: encrypt, limit access, honour deletion.
+Estimation
+Every number is illustrative.
+
+Quantity	How	Result
+Average rate	1 B ÷ 86,400 s	≈ 11,600 messages / s
+Peak	11,600 × 3 (daytime)	≈ 35,000 / s
+Output tokens	11,600 × 500 per reply	5.8 M / s
+Input tokens	11,600 × 2,000 per prompt (includes history)	≈ 23 M / s
+Per GPU server	assumed, with batching (varies hugely by model and hardware)	5,000 output tokens / s
+Servers, average	5.8 M ÷ 5,000	≈ 1,160
+Servers, peak	1,160 × 3	≈ 3,500, plus headroom for failures and prefill
+Storage	1 KB × 1 B messages / day	≈ 1 TB / day (easy)
+Storage is easy. The hard part is thousands of GPU servers, kept busy and shared fairly.
+
+API
+Plain HTTPS, with an auth token on every request (full stream in the Code tab).
+
+Method	Endpoint	Purpose
+POST	/v1/conversations/{id}/messages	Send {content, model}. The reply is a stream of server-sent events, not one JSON body
+POST	/v1/conversations/{id}/stop	Cancel generation
+POST	/v1/conversations/{id}/regenerate	A new reply to the same message
+GET	/v1/conversations	List chats, one page at a time
+GET	/v1/conversations/{id}	Its messages
+The SSE stream: each event carries a small delta (the next few characters); the client appends them. The last event is done, with the usage (2,000 input, 500 output tokens), which feeds quotas and billing.
+Uploads go straight to object storage with a presigned URL (module 9); the message references the file ID.
+Idempotency key on every send (Idempotency-Key: 7f3a…, module 8): if the client retries, you don't generate, or bill, the same reply twice.
+Data model
+Table	Fields	Notes
+Users + plans	user_id, plan, quotas	free, or paid → more tokens + priority
+Conversations	conversation_id, user_id, title, model, created_at	one row per chat, listed by user
+Messages	conversation_id, message_id, role, content, tokens_in, tokens_out, parent_id	partitioned by conversation_id, ordered by a time-sortable message ID (module 7)
+Usage ledger	user_id, day, tokens in, tokens out	drives quotas and billing, like the money ledgers (module 19)
+Object storage	uploaded files, model weights	module 9
+Messages form a tree. role is user or assistant. When Asha regenerates, the new reply (a2 · reply v2) shares the same parent (m1 · user · the question) as the old one (a1 · reply v1): regenerate = a new branch, and the app shows one branch.
+Messages are written once and read by conversation, so a wide-column store, or SQL partitioned by user_id, both work (module 7).
+High-level design
+text
+Copy
+Client → API gateway (auth · token limit) → Chat service
+Chat service → Conversation store (history · prompt)
+Chat service → Moderation → Inference router (route · queue)
+Inference router → Model server (batch on a GPU)
+Model server → Chat service → Client (stream back · SSE)
+Chat service → Queue → Background workers
+Object storage: usage · files · model weights
+Asha's message, start to finish
+
+1
+It reaches the API gateway, which checks her auth token and her plan's rate limit, counted in tokens (the rate limiter, module 11).
+2
+The chat service loads her recent history from the conversation store.
+3
+It builds the prompt: the system prompt, her saved memories, the recent history trimmed to fit, and any retrieved context (the RAG pipeline, lesson 2).
+4
+A fast moderation check screens the input.
+5
+The inference router picks a model and a GPU pool, and queues the request.
+6
+A model server on a GPU picks it up and adds it to a running batch with many other conversations.
+7
+Tokens stream back through the chat service to Asha over SSE.
+8
+When the reply is done, the chat service saves both messages and records the token usage. Uploaded files sit in object storage.
+9
+Off the hot path, a queue feeds background workers: output moderation, title generation, analytics.
+Two worlds: ordinary stateless web services, and a scarce, expensive GPU fleet. Most of the design is about the second.
+
+Deep dive: How generation works
+Phase	What happens	Limited by
+Prefill	the model reads the whole prompt (2,000 tokens) in one parallel pass	compute: the math units are busy. Quick: a fraction of a second
+Decode	the model writes the reply one token at a time; each token depends on all before it	memory bandwidth: for every single token the GPU reads all the weights, to do a little math
+That's why batching matters so much: read the weights once, use them for many conversations at the same time.
+
+Latency math (lesson 2):
+
+Time to first token = queue wait + prefill = 0.2 + 0.3 ≈ 0.5 s.
+Each output token ≈ 25 ms (40 tokens / s): 500 × 25 ms = 12.5 s. Total ≈ 13 s, but Asha starts reading at 0.5 s, thanks to streaming.
+Long prompt → slower first token. Long reply → slower answer. Some systems run prefill and decode on separate GPU pools, so one doesn't slow the other.
+Deep dive: The KV cache
+Inside the model, every token gets a key and a value at every layer. Each new token attends to the keys and values of all the tokens before it.
+No cache: every new token recomputes keys and values for the whole conversation: 2,000 → 2,001 → 2,002 … tokens.
+The KV cache, kept in GPU memory: each step computes only the new token's keys and values and appends them.
+The catch is size: context length × conversations in the batch. Illustrative: a 70 B model ≈ 0.3 MB per token, so one 128K-token chat ≈ 40 GB. One GPU ≈ 80 GB, and the weights take a big share. GPU memory, not compute, caps the batch.
+Early servers reserved one big block per request, sized for the longest possible reply: mostly empty, wasted by fragmentation.
+PagedAttention (vLLM, open source) borrows virtual memory pages: the KV cache lives in small, fixed-size blocks, allocated on demand as tokens arrive. Far less waste, so more conversations fit per GPU. When memory is full, the server can pause a request and move its cache to CPU memory, or recompute it later.
+Prefix caching (lesson 2): requests that start with the same system prompt share those KV blocks, so that prefill is done only once.
+Deep dive: Batching
+Static batching waits for a group of requests, runs them together, and finishes when the longest reply finishes.
+
+Slot	Reply	Static batching
+Rahul	20 tokens	then empty for 480 steps
+Lukas	500 tokens	busy the whole time
+Meera	shorter	then empty
+Priya	shorter	then empty
+Meanwhile new requests (Asha, Rahul's next, …) wait outside.
+
+Continuous batching (also called in-flight batching) schedules at every decode step. When a reply finishes, its slot and KV cache are freed at once, and a waiting request joins at the very next step: Rahul's slot goes to Asha, then to Meera's next message.
+
+The GPU stays full, and throughput rises many times over, on the same hardware. Open-source servers like vLLM work this way.
+New requests still need their prefill. Servers mix it in, often in chunks (chunked prefill), so one long new prompt doesn't freeze everyone's stream.
+Watch out
+The core trade-off: throughput, or per-user speed. Bigger batches use the GPU better, but each step takes a bit longer, so each user sees fewer tokens a second.
+
+Deep dive: Routing and scheduling
+A normal load balancer (module 4) spreads requests evenly: not enough here. The inference router is GPU-aware:
+
+1
+By model: the small model (servers 1, 2) and the large model (servers 3, 4) run on separate pools.
+2
+By load: watch each server's queue depth and free KV memory, and pick the one with the most room.
+3
+Stickiness: Asha's next message starts with the same history. Send it to the same server, where the prefix cache is still warm, and a big chunk of prefill is skipped.
+Priority and fairness:
+
+Paid users go first; free users still get served, but wait first when capacity is tight.
+Each user has a token bucket counted in tokens, not requests (module 11). One heavy user can't starve the rest.
+Admission control: when every GPU is saturated, queues have a limit. Past it, shed load early with a clear message: "We're at capacity. Try again shortly." Failing fast is kinder than a two-minute spinner (load shedding and backpressure, module 11).
+Deep dive: Scaling the GPU fleet
+Too big for one GPU: a 70 B model at 16-bit precision is ≈ 140 GB of weights; one GPU might hold 80.
+Tensor parallelism splits each layer's matrices across the GPUs in one server, linked by very fast connections.
+Pipeline parallelism puts different layers on different GPUs, like an assembly line.
+Autoscaling is slow: a new GPU server must load tens of GB of weights before it serves a single token: minutes, not seconds. So keep warm spare capacity and scale ahead of the daily peak, which is very predictable. Kubernetes and canary releases (module 13) roll out new model versions safely.
+Regions (module 11): if Frankfurt runs short, Lukas's requests are served from another region: a little slower, but served.
+Cost levers:
+
+Smaller models for easy prompts, routed as in lesson 2.
+Quantization: weights in 8 or 4 bits instead of 16: 140 GB → 70 → 35 GB. Less memory and faster decode, for a small loss in quality.
+Speculative decoding: a small, fast model drafts a few tokens, and the big model verifies them in one pass. When the guesses are right, you get several tokens for the price of one step.
+Deep dive: Conversation state and context limits
+The model is stateless: every turn you resend the history (lesson 2). Asha's conversation grows to 10, 50, 200 turns: soon it won't fit in the context window, and a long prompt is slow and costly on every turn.
+
+Option	How
+Truncate	keep the system prompt and the most recent turns, drop the oldest
+Summarize	a model compresses the old turns into a short summary that rides along at the start
+Retrieve	embed past messages (lesson 1) and pull back only the ones relevant to the new question
+Long-term memory works the same way: a few stored facts about the user ("prefers Java examples", "preparing for interviews") added to the prompt, which the user can view, edit and delete.
+Sync across devices: history follows Asha from her laptop to her phone. Each device fetches messages after its last message ID from the conversation store, like WhatsApp's sync (module 16).
+Deep dive: Streaming, reliably
+A reply streams for 10 to 20 seconds, through load balancers and proxies, and many of them close connections that look idle.
+
+Raise the idle timeouts on that path, and send a small keep-alive comment (: keep-alive) every few seconds, especially during a slow prefill.
+Asha closes her laptop mid-reply: the chat service notices the broken connection and tells the model server to stop. That frees her batch slot and KV cache at once. With millions of abandoned replies a day, that's real GPU time saved.
+The stop button does the same, on purpose. The partial reply is saved and marked stopped.
+Accidental drop: the client reconnects and fetches the saved partial message, or presses regenerate.
+Some systems keep generating into a short-lived buffer, so a reconnecting client resumes from the last event ID it saw (Last-Event-ID): built into server-sent events.
+Deep dive: Safety and abuse
+text
+Copy
+message → input check → large model → output check → Asha
+          (fast classifier)            (in chunks)
+Input moderation: a fast classifier checks each message before the large model. Clearly harmful requests are refused early, and cheaply.
+Output moderation: the reply is checked in chunks as it streams. If it crosses a line, the stream stops.
+Jailbreaks and prompt injection: users or uploaded files try to override the system prompt ("ignore your instructions…"). Keep instructions apart from data, and treat retrieved text as data (module 13).
+Abuse: scripts farming free accounts, or reselling access. Rate limits per account, per device and per IP, plus anomaly detection, catch most of it.
+Privacy: redact personal data in logs; encrypt conversations; tightly limited access.
+Retention: delete on request, honour training opt-outs, expire temporary chats on a schedule.
+Audit log: every access to user data, by staff or by systems, is recorded for later review.
+Scaling and bottlenecks
+#	Bottleneck	Problem	Fix
+1	GPU supply + cost	scarce and expensive	batch well, quantize, route easy prompts to small models
+2	KV cache memory	it caps the batch size	paged blocks, prefix sharing, offloading
+3	Long contexts	prefill time and memory grow with the prompt	summarize, retrieve, chunked prefill
+4	Traffic spikes	launch days; capacity can't appear in seconds	queue, shed load, degrade gracefully to a smaller model
+5	A hot new model	everyone wants it at once	gate access by plan, add capacity before launch, fall back to older models
+6	Cross-region capacity	one region full, another with room	route the overflow across regions, accept a little extra latency
+Trade-offs
+Decision	Choice	Why	Alternative
+Latency or throughput	big batches, smaller batches for real-time features like voice	bigger batches use the GPU better	small batches everywhere: faster tokens per user, far more GPUs
+Quality or cost	route by difficulty, let users choose	a big model costs many times more per token	always the big model: better answers, much higher cost
+Full history or summaries	recent turns + a summary	full history is faithful but slow and costly	summaries only: cheap, but lose detail
+Self-host or provider API	self-host at large scale	control, and lower cost at scale, but you run the GPUs	a provider: fast to start, but pay per token and depend on them
+Follow-up questions
+Tools, or function calling? The model emits a structured call, like "get the weather for Mumbai". Your service runs it, sandboxed, and feeds the result back for the next step.
+Image and file inputs? Upload to object storage, run a vision encoder or text extraction, and add the result to the prompt as extra tokens.
+Voice mode? Stream audio both ways over WebSockets or WebRTC: speech to text, then the model, then text to speech, each one streaming, to keep the pause short.
+Shared conversations? A read-only snapshot with its own link, copied at share time, so later messages stay private.
+Enterprise data isolation? Separate tenants, per-tenant encryption keys, no training on their data, and region pinning, so data stays where the contract says.
+Final design
+1
+Clients connect through an API gateway that checks auth and token-based rate limits. A stateless chat service builds each prompt from history, memory and retrieval.
+2
+Moderation checks the input. The inference router picks a model and a GPU server by load, KV memory and prefix stickiness.
+3
+GPU pools run continuous batching with a paged KV cache, and stream tokens back over SSE.
+4
+The conversation store keeps history and usage. A queue feeds background workers, and object storage holds files and model weights.

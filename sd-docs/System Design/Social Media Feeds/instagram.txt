@@ -1,0 +1,224 @@
+Design Instagram: Asha posts a sunset photo from the beach on a patchy mobile network, and seconds later it shows up, sharp and loading in a blink, in Lukas's feed in Frankfurt and Priya's in Mumbai. Meera (2 million followers) posts a Story that thousands watch within minutes and that is gone tomorrow. The feed was built in the last problem; here the hard part is the photos themselves: uploading, processing, storing and serving them, plus Stories, likes at scale and Explore.
+
+Key idea
+Instagram is a bytes problem. Separate bytes from metadata: bytes go phone → object storage (presigned URLs) and CDN → phone; your services handle only small metadata. Process asynchronously with a queue and idempotent workers that turn one upload into many right-sized, private, moderated variants. Shape each store for its job: tiered object storage for photos, a 24-hour TTL for Stories, approximate counters for likes and views.
+
+The plan and callbacks
+The same ten-part plan: scope, requirements, estimation, API, data model, high-level design, seven deep dives (media pipeline, serving, storage, feed, likes + comments, Stories, Explore), bottlenecks, trade-offs, follow-ups.
+
+From	Idea reused	Used for
+M15 · L01 + P01	hybrid fan-out feed: push most, pull celebrities	feed
+M09 · L01	object storage: durable, tiered	storage
+M09 · L02	presigned + resumable uploads: phone → storage, directly	media pipeline
+M05 · L05	CDNs: edge caches near users	serving
+M07 · L02 + L05	Snowflake IDs + sharding: time-sortable, by user	data model
+M08 · L02	Kafka + workers: queues, idempotent workers	media pipeline
+M10 · L02	eventual consistency: counts a little behind	likes
+M14 · L01 + P02	HyperLogLog + trending	Stories + Explore
+Requirements
+Scope questions
+Question	Answer	What it changes
+What can users do?	Post photos with a caption, follow, scroll a home feed, like, comment; a profile grid and Explore	photos are the product
+What scale?	500 M daily active users, 100 M new photos / day	size for 100 M uploads / day
+How big are the photos?	Originals up to ~5 MB; serve several resized versions, never the original	several sizes per photo
+Videos?	Short clips, yes; transcoding in depth is module 17	video pipeline later
+Stories?	Yes: photos that vanish after 24 hours, with a list of who viewed them	a store with a 24-hour TTL
+Direct messages?	Out of scope: a chat system, module 16	no DMs today
+Reads vs writes?	Very read-heavy: uploaded once, viewed hundreds of times	cache + CDN everything
+So: a photo-heavy, read-heavy system where the bytes, not the feed, are the hard part.
+
+Functional
+Upload a photo or a short video, with a caption.
+Home feed: photos from the people you follow.
+Engage: like and comment on posts.
+Stories: post yours, watch the Stories of people you follow.
+Profile: see anyone's grid of posts, and follow them.
+Non-functional
+Fast images anywhere in the world: that means a CDN.
+Highly available: the app always opens and always shows something.
+Durable: never lose a photo. Someone's wedding pictures can't just disappear.
+Eventual consistency is fine for like counts and feeds: a count a few seconds behind hurts no one.
+Reliable uploads on slow, flaky mobile networks. A failed upload is a frustrated user.
+Estimation
+Quantity	How	Result
+Uploads	100 M ÷ 86,400 s	≈ 1,160 / s
+Peak	× 3 (New Year's Eve)	≈ 3,500 / s
+Per photo	2 MB original + 1 MB variants	3 MB
+New storage	100 M × 3 MB	300 TB / day
+Per year	300 TB × 365	≈ 110 PB, before replication
+Image loads	500 M users × 50 views	25 B / day
+Per second	25 B ÷ 86,400 s	≈ 290,000 / s
+Origin	5% miss the CDN (95% hit)	≈ 15,000 / s
+Bandwidth	290,000 / s × 100 KB	≈ 29 GB / s, mostly from the CDN
+Metadata	1 KB × 100 M posts	100 GB / day (tiny)
+A bytes problem: storage and delivery dominate, and the CDN carries the load. With 110 PB a year, storage tiers really matter.
+
+API
+Seven endpoints in four groups.
+
+Method	Endpoint	Purpose
+POST	/v1/media/upload-url	Returns a mediaId and a presigned URL
+PUT	presigned URL (object storage)	The phone uploads the bytes straight to object storage; your servers never carry them (module 9)
+POST	/v1/posts	mediaIds + caption → 201 Created with the postId
+GET	/v1/feed?cursor=…	The next page of posts, with image URLs, not image bytes (cursor paging, as in the news feed)
+POST	/posts/{id}/like	Like a post; idempotent: liking twice = one like
+POST	/posts/{id}/comments	Comment on a post
+POST	/v1/stories	Share a Story
+GET	/v1/stories/tray	The tray: the row of circles at the top
+Bytes go direct; metadata goes through you.
+
+Data model
+Bytes and metadata live in very different places.
+
+Object storage (the bytes)
+Keyed by media/{mediaId}/: the original.jpg (~2 MB) plus resized variants 1080.webp, 640.webp, 320.webp, 150.webp (thumb).
+Big, immutable blobs, never in a database.
+Metadata (small rows)
+Store	Fields	Notes
+posts	post_id, user_id, media_keys, caption, created_at	post_id is time-sortable, like a Snowflake ID (module 7); Instagram has described generating such IDs inside sharded Postgres. Sharded by user_id, so a profile grid reads one shard
+likes	post_id, user_id	one row per (post, user), plus a separate like_count per post
+comments	post_id, created_at, text	stored by post, in time order; a wide-column store like Cassandra fits
+stories	story_id, user_id, media_key	its own store with a TTL of 24 hours
+follows	follower_id, followee_id	same as the news feed
+High-level design
+Two paths: uploading a photo and viewing one.
+
+text
+Copy
+Upload: Asha → Upload svc (presigned URL)
+        Asha → Object storage (original)
+        Object storage → Queue · Kafka (object-created)
+        Queue → Media workers → Object storage (variants)
+        Asha → Post svc → Post DB (sharded)
+        Post svc → Kafka + fan-out (hybrid) → Feed cache
+View:   Lukas → Feed svc (hydrate posts) ← Feed cache
+        Lukas → CDN edge → (miss) Object storage
+Upload path
+
+1
+Asha's phone asks the upload service for a presigned URL.
+2
+It uploads the original straight to object storage.
+3
+Object storage fires an object-created event onto a queue such as Kafka.
+4
+Media workers pick it up: resize the photo, strip EXIF data (like the GPS location), and run content moderation.
+5
+The variants go back into object storage, ready to serve.
+6
+The phone creates the post: the post service writes the metadata and publishes PostCreated.
+7
+Fan-out works exactly as in the news feed: a hybrid of push and pull, filling cached feeds.
+View path
+
+1
+Lukas opens his feed. The feed service returns post IDs, hydrated into posts with image URLs.
+2
+His phone fetches the images from the nearest CDN edge, at the right size for his screen. On a miss, the CDN pulls from object storage.
+Notice the split: metadata flows through your services, but the heavy bytes go phone → storage and CDN → phone.
+
+Deep dive: The media pipeline
+From Asha's phone to a photo that's ready to serve.
+
+1
+Shrink on the phone: a 12 MP camera shot drops to ≈ 2 MB with no visible loss.
+2
+Upload in parts: mobile networks drop, so a big upload (like a video) is split into parts, each sent (and if needed, re-sent) on its own. Part 3 failed? Only part 3 is resent.
+3
+Resume, don't restart: if the connection dies at part 6, the upload resumes from part 6, not from zero. That's the resumable upload (module 9).
+4
+Object-created event: when the original lands, object storage emits an event. Upload done, processing next.
+5
+Queue: media workers pull jobs from it, so a burst of uploads makes the queue longer, not the app slower.
+6
+Variants: a 150 px thumbnail and widths of 320, 640 and 1080 px.
+7
+Modern formats: WebP or AVIF, often 25-50% smaller than JPEG at the same quality.
+8
+Strip EXIF (like the GPS location) to protect privacy.
+9
+Content moderation catches harmful images before anyone sees them.
+Idempotent workers: output keys are fixed by media ID and size (media/{id}/640.webp), so a job that runs twice just overwrites the same files.
+Post status: processing → ready. Followers see the post only when it's ready; Asha sees her own local copy right away.
+Deep dive: Serving images fast
+290,000 image loads a second, and every one should feel instant. Images come from a CDN of edge servers close to users (module 5).
+
+Immutable URLs: each variant's URL includes a hash of its content, e.g. …/m_81f2/640.8f3a2c.webp. A new image means a new URL, so the CDN can cache it for 1 year and never check back. No invalidation at all.
+Responsive sizes: the app asks for the width that fits: a feed photo gets 1080, a profile grid 320, a tiny avatar 150.
+Blurred placeholder: a tiny preview of a few dozen bytes, sent inside the post itself, shows while the image loads.
+Prefetch: while Lukas looks at one post, the app quietly downloads the next few images.
+Origin shield: a regional cache between the edges and storage collapses many misses for the same image into one request.
+Hit-ratio math
+
+CDN hit ratio	Origin load (of 290,000 / s)
+95%	≈ 15,000 / s
+99%	≈ 2,900 / s
+Every extra point of hit ratio is a big cut in origin load.
+
+Deep dive: Storage and durability
+Never lose a photo.
+
+Method	How	Cost
+Replication	3 full copies across machines and zones	3 × the size
+Erasure coding	split a file into 10 data + 4 parity pieces; any 10 of the 14 rebuild it	1.4 × the size, not 3 × (module 9)
+Tiers by age: a photo gets most of its views in its first few days, then is rarely opened. Lifecycle rules move it: hot first → infrequent access after 30 days → cold after 1 year. The cold tier still answers in milliseconds, because anyone might open an old photo.
+With 110 PB a year, moving most of it to cheaper tiers saves a fortune.
+Dedup by content hash: if the exact same file is uploaded twice (post A and post B both hash to sha256 · 9c1e…), both posts point to one stored copy.
+Soft deletes: the post is hidden at once → the CDN copy is purged → the bytes are removed later by a background job.
+Deep dive: The feed, briefly
+Same hybrid fan-out as the news feed: normal accounts like Lukas push post IDs into followers' cached feeds; celebrities like Meera (2 M followers) are pulled and merged in at read time.
+Feeds hold post IDs; hydration fills in the caption, the author and the image URLs.
+What's different: ranked from day one. Candidates come from the people you follow plus suggested posts from accounts you don't follow yet. A ranking model scores them by how likely you are to engage, P(engage). How it works is module 21.
+The feed response is small: just metadata and links; the bytes come from the CDN. That's why a feed full of photos still loads fast.
+Deep dive: Likes and comments
+A like = two writes: a row (post_id, user_id) and an increment on the post's like_count.
+Key = (post, user): a double-tap or a retried request is still one like. Idempotent by design.
+Hot counter: Meera posts, and thousands of likes a second hit one counter: one row, locked over and over.
+Fix 1: sharded counter. Split it into, say, 16 slots; each like bumps a random slot, and a read adds up all 16.
+Fix 2: buffer the increments. Likes go onto a stream; an aggregator adds them up and writes the total every few seconds: one write, not thousands.
+Either way the count runs a few seconds behind: eventual consistency (module 10), and nobody minds. The app rounds anyway: 1,234,567 likes shows as 1.2 million.
+Comments are stored by post ID in time order and loaded with a cursor: a viral post with 50,000 comments loads 20 at a time.
+Deep dive: Stories
+Stories vanish after 24 hours.
+
+Their own store with a 24-hour TTL: Redis, or a wide-column store like Cassandra, can expire data automatically. No nightly delete job scanning millions of rows; each entry just expires.
+The photo sits in object storage with a lifecycle rule that deletes it after expiry, unless the user keeps it in an archive.
+The tray (the row of circles at the top) shows people you follow with an active story, ordered by closeness (who you interact with most) and recency. It's built like a mini feed with the same hybrid fan-out, but every entry expires at 24 hours.
+Who viewed it: the author sees an exact list of viewers, stored with the story, newest first.
+The view count: must update fast across millions of stories, so use a HyperLogLog per story (module 14): unique viewers in ≈ 12 KB, with under 1% error; repeat views count once (PFADD views:{storyId} {viewerId}).
+At 24 h, the story, its tray entry and its counters all expire together.
+Deep dive: Explore and search
+Explore shows posts from accounts you don't follow. Candidate generation first: trending posts (the top-K pipeline, module 14, problem 2) plus posts similar to ones you liked. Then a ranking model orders them (module 21).
+Search finds users, hashtags and places. Each new post's caption and hashtags go into an inverted index (module 9). Type #sunset, and the index returns the matching post IDs, ranked by popularity and recency.
+The indexers just read PostCreated events. If search falls behind, uploads and feeds don't notice.
+Scaling and bottlenecks
+#	Bottleneck	Problem	Fix
+1	Upload spikes	midnight on New Year's Eve	presigned URLs send bytes straight to storage; the queue absorbs the processing
+2	Processing backlog	jobs pile up behind a spike	autoscale media workers on queue depth (module 13); make the small sizes first so the post appears sooner
+3	CDN cost + egress	bytes leave every second	smaller formats, right-size every image, keep the hit ratio high: a few percent saved is a lot of money
+4	Hot celebrity posts	Meera's posts get hammered	sharded or buffered like counters, cached post metadata, comments paged by cursor
+5	Storage growth	110 PB a year	lifecycle tiers, erasure coding, dedup
+6	Global users	far from any one region	CDN edges everywhere, plus metadata replicated to several regions so reads stay local
+Trade-offs
+Decision	Choice	Why	Alternative
+Upload processing	Async + a queue	absorbs bursts; needs a status (processing → ready)	Sync: simpler, but the user waits and a burst stalls the upload service
+Image sizes	Pre-made variants for common sizes	every request is a simple file read; costs more storage	Image CDN resizing at the edge on demand: less storage, new sizes free, but slower first hits and compute cost. Many teams mix the two (edge for rare sizes)
+Database	Sharded SQL (Postgres) for posts and users; wide-column for comments and likes	posts and users have relations and transactions; comments and likes are huge, append-heavy lists	Sharded SQL for everything: fits posts and users, but comments and likes are huge, append-heavy lists
+Counters	Approximate, a few seconds behind	plenty for likes and views	Exact: always right, but costly on hot posts
+Follow-up questions
+Reels, short videos? Video needs transcoding into many bitrates and adaptive streaming: its own pipeline (module 17, design YouTube).
+Direct messages? A real-time chat system with delivery receipts (module 16, design WhatsApp).
+Content moderation? ML classifiers check every upload inside the media pipeline; user reports and human reviewers handle the hard cases.
+Private accounts? Check authorization before returning a post. CDN links can be shared, so private media uses signed URLs that expire (module 13).
+Notifications? Likes, comments and follows become events for the notification system (messaging module), batched: "Priya and 20 others liked your photo".
+Final design
+1
+Phones upload bytes straight to object storage with presigned URLs, in resumable parts.
+2
+Object-created events feed a queue; autoscaled media workers make the variants, strip metadata and moderate.
+3
+The post service stores metadata in sharded databases with time-sortable IDs and publishes events.
+4
+Fan-out fills the cached feeds. Likes, comments and Stories each get a store shaped for them.
+5
+Every image is served from the CDN, at the right size, from an immutable URL.

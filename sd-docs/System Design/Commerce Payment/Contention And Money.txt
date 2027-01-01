@@ -1,0 +1,156 @@
+Module 19 (BookMyShow, a payment system, a flash sale, a stock exchange) rests on two rules: never sell the same thing twice, and never lose a single rupee. This lesson gives you the tools for both: locking, optimistic concurrency, atomic conditional updates, reservations with an expiry, and the double-entry ledger.
+
+Key idea
+Contention causes lost updates: read a value, change it in the app, write it back, and anything can happen in between. Fix it on purpose: lock the row (SELECT … FOR UPDATE), check a version, or update atomically with a condition. For long checkouts, hold the item with an expiry instead of a lock. For money, never edit a balance: write append-only double-entry ledger entries in integer paise that always sum to zero.
+
+The hook: one seat, two buyers
+7 PM on allcsvideos.com. The October live cohort of System Design has 30 seats, and 29 are taken.
+Asha in Mumbai and Lukas in Frankfurt both click Book at the same millisecond. Both check the count: 1 seat left. Both write 0 back, both are charged ₹499, both get a confirmation.
+31 students, 30 seats. You sold a seat that doesn't exist.
+The second problem is money itself.
+
+Asha has ₹2,000, Priya ₹1,000, and Asha sends Priya ₹500. The server takes 500 from Asha (now ₹1,500), then goes down before adding 500 to Priya.
+Together they had ₹3,000; now they have ₹2,500. ₹500 simply vanished.
+Even when nothing fails, a balance column updated in place forgets its history. Asha asks "why is my balance ₹3,120?" and nobody can tell her.
+Intuition: four everyday pictures
+Picture	How it works	The tool
+A meeting room with one key	Whoever holds the key goes in; everyone else waits outside until it's handed back	Pessimistic locking
+A library notebook with a version stamp	Copy page 7, edit, check the stamp before handing it back. Changed? Start again from their version	Optimistic concurrency
+A hotel room held for you	15 minutes to decide; nobody else can take it. No confirmation? It goes back on sale	Reservation with an expiry
+An accountant who never erases	Every movement of money is written twice: a debit and a credit	Double-entry ledger
+The lost update
+The race from the hook, slowed down (you met it in module 6):
+
+Step	T1 (Asha)	T2 (Lukas)
+1	read seats_left → 1	
+2		read seats_left → 1
+3	1 − 1 → write 0	
+4		1 − 1 → write 0 (stale copy)
+5	COMMIT ✓	COMMIT ✓
+The row says 0, which looks right, but two people got one seat. T1's update was silently lost. It's a read-modify-write race.
+
+Isolation levels don't always save you. Read committed, the default in Postgres, allows lost updates.
+Serializable does catch it, by aborting one transaction, but then your code must run it again, and you pay in throughput.
+So fix it on purpose, with four tools: lock the row, check a version, update atomically, or hold the item for a while.
+Tool 1: Pessimistic locking
+Assume a conflict will happen, and lock first.
+
+1
+T1 runs SELECT … FOR UPDATE on cohort 42. The database fetches the row and locks it until the transaction ends.
+2
+T2 runs the same query a moment later. The row is locked, so T2 waits.
+3
+T1 sees 1 seat, sets it to 0, adds Asha's enrollment and commits. The lock is released.
+4
+T2 gets the row, sees 0 seats, and tells Lukas: sorry, this cohort is full.
+No lost update: the second transaction simply waited its turn. Upside: simple, and correct even when many users fight over the same row.
+
+The sharp edges of locks
+Deadlock. Asha books seats F7 and F8 together and locks F7 first. Rahul books the same pair and locks F8 first, then asks for F7 and waits for Asha. Asha asks for F8 and waits for Rahul. Each waits for the other, forever.
+The database spots the cycle and rolls one back as the victim.
+Fix: always lock rows in the same order (say, sorted by seat ID), and set a lock timeout.
+Never hold a database lock while you call the payment provider. A payment can take 10 seconds or more; all that time the row stays locked and every other buyer queues behind it.
+One very hot row, like a flash sale's stock count, turns every purchase into a single-file line (hot keys, module 7).
+Tool 2: Optimistic concurrency
+Assume conflicts are rare. Don't lock; check at the end. Every row gets a version number.
+
+Step	Asha	Lukas
+1	read F7: available · v7	read F7: available · v7
+2	write booked, v8, if v7 → 1 row ✓	
+3		write if v7 → 0 rows ✗ (version is now 8)
+4		read again → booked: "this seat was just taken"
+Zero rows updated means someone else won. For other edits, like a profile, the app can simply reload the row and try once more.
+Nobody waits on a lock, and there are no deadlocks. It shines when conflicts are rare.
+Tool 3: Atomic conditional update
+For counters there's an even simpler fix: UPDATE inventory SET left = left − 1 WHERE id = 42 AND left > 0. The check and the change happen in one statement, so nothing can sneak in between.
+
+Buyer (2 items in stock)	Rows updated	Left after
+Priya	1	1
+Rahul	1	0
+Meera	0	sold out, never oversold
+Key-value stores offer the same compare-and-set: DynamoDB conditional writes, Redis WATCH + MULTI or a small Lua script, and etcd transactions that compare a revision (like the lock service in module 10).
+The catch: under heavy contention, optimistic writes keep failing. In a flash sale thousands of buyers retry the same row and most of them lose. That's problem 3.
+Distributed locks
+When the thing you protect doesn't live in one database, you need a distributed lock (module 10):
+
+A lock in Redis or etcd with a lease that expires, so a dead holder can't block everyone forever.
+A fencing token that only grows, so the resource can reject a stale holder whose lease ran out.
+But it's one more moving part with its own failure modes. When the data lives in one database, prefer the database's own atomicity: a conditional update or SELECT … FOR UPDATE.
+Tool 4: Reservations with an expiry
+Booking a movie seat takes minutes: pick a seat, type card details, wait for the bank. You can't hold a database lock for minutes, so you store a hold in the row instead.
+
+1
+Asha taps F7. One conditional update: status = held, held_by = Asha, expiring in 10 minutes, only where the seat is available. One row updated: the seat is hers, and the timer starts.
+2
+Lukas taps F7 a second later. Zero rows updated. He sees: this seat is held, pick another one.
+3
+Asha pays. Confirm: status = booked, only if it's still held by Asha and the hold hasn't expired. One row updated: F7 is booked, and nobody ever waited on a lock.
+When a hold expires
+Rahul held F8 and wandered off. His 10 minutes run out, and F8 goes back to available.
+Two ways to expire: a TTL in Redis (the key simply disappears), or a sweeper job every few seconds that frees expired holds in the database.
+Either way, the booking query treats an expired hold as available, so a slow sweeper never blocks a buyer.
+The confirm carries an idempotency key (module 8): if Asha's app sends it twice, she's booked once and charged once.
+The nasty edge case: the payment succeeds after the hold expired, and Lukas already took the seat. The confirm fails, so you compensate: refund Asha automatically (the saga pattern, module 11). No seat is ever stuck forever.
+Money: the double-entry ledger
+The tempting design, one balance column per user updated in place, overwrites the past: when a number looks wrong, there's no trail.
+
+Accountants solved this centuries ago: never edit a balance; keep an append-only ledger of entries. Every transaction has at least two entries, a debit and a credit, that sum to zero.
+
+Transaction	Account	Side	Amount (₹)
+Top-up from her bank	bank clearing	debit	−3,000
+Asha's wallet	credit	+3,000
+Cohort fee	Asha's wallet	debit	−499
+allcsvideos revenue	credit	+499
+Transfer to Priya	Asha's wallet	debit	−500
+Priya's wallet	credit	+500
+Refund	allcsvideos revenue	debit	−499
+Asha's wallet	credit	+499
+Each transaction balances: −499 + 499 = 0. The transfer's two entries are written in one ACID transaction: both saved, or neither. So money can't vanish: add up every entry in the whole ledger and you always get zero.
+A balance is just the sum of an account's entries. Asha's wallet: 3,000 − 499 − 500 = 2,001.
+For speed, keep a cached balance, updated in the same transaction as the entries and checked against the ledger.
+A refund never deletes anything. It's a new transaction with reversed entries. Asha is back to 2,500, and the history stays complete.
+Rules that keep a ledger safe
+1
+Integers in the smallest unit: paise for rupees, cents for dollars. Never floating point: 0.1 + 0.2 is 0.30000000000000004, not 0.3. So ₹499 is stored as 49,900 paise, and 10 paise + 20 paise is exactly 30.
+2
+A currency code with every amount (like INR), so rupees never get added to dollars by accident.
+3
+An idempotency key on every transaction, so a repeated request is recorded only once.
+4
+Entries are immutable: insert only. No updates, no deletes.
+5
+Reconcile every day: compare your ledger with the payment provider's and the bank's statements, and investigate every mismatch (built in problem 2).
+Which tool, when
+Situation	Tool
+Conflicts are rare (editing a profile)	Optimistic concurrency, a version check
+One hot row, short transactions	Atomic conditional update, or SELECT … FOR UPDATE
+Long user think-time (a checkout)	Reservation with an expiry
+Work that spans services	Saga + idempotency keys (module 11)
+Money	Double-entry ledger, ACID inside one database; pick consistency over availability (CP, module 10)
+All five side by side
+Pessimistic lock	Optimistic	Atomic update	Reservation	Distributed lock
+Blocks?	yes · others wait	no	no	the item, not the DB	yes · others wait
+Best when	heavy contention, short transactions	conflicts are rare	simple counters	long checkouts	resources across services
+Failure mode	deadlocks · long waits	repeated conflicts	single-row conditions only	hold expires mid-payment	lease runs out mid-work
+Example	a wallet debit	a profile edit	a stock count	a movie seat	a nightly payout job
+Trade-offs
+Throughput vs correctness: more locking means fewer surprises, but fewer transactions per second. Optimistic is fast, until conflicts pile up.
+User experience: a hold feels fair to the buyer, but keeps a seat off the market while they decide. And "seat just taken", after typing a card number, is frustrating.
+Complexity: version columns, sweeper jobs, ledgers, reconciliation and idempotency are all more code to run. Use the simplest tool that's correct.
+In the real world
+Where	What they use
+Ticketing and booking sites	seat holds with a countdown timer, released when time runs out
+Payment companies	double-entry ledgers; Stripe, Square and Uber have described theirs publicly
+Banks	double-entry for centuries; Luca Pacioli described it in 1494
+Databases	SELECT … FOR UPDATE, version columns, conditional writes
+In the interview
+Say it like this: to avoid overselling, hold the seat with a conditional update (set it to held only if it's available, with a 10-minute expiry). Confirm after payment only if the hold is still yours. Record the money as a double-entry ledger in integer paise, so every transaction balances and refunds are just new entries.
+
+Expect follow-ups: what if the payment succeeds after the hold expires, how do you survive a flash sale, and how do you reconcile with the bank?
+
+Common mistakes
+Read, change in the app, write back. That's the lost update; read committed won't stop it.
+Locking rows in different orders. Two multi-seat bookings deadlock. Sort by seat ID and set a lock timeout.
+Holding a lock across the payment call. Every other buyer queues behind a 10-second payment.
+Ignoring "0 rows updated". It means someone else won; tell the user or retry.
+Floats, or editing balances in place. Use integer paise and append-only entries; refunds are new entries.

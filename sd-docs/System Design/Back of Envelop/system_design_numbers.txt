@@ -1,0 +1,17 @@
+Order of magnitude is all you need: 10 vs 10,000 req/s changes the design. 12 vs 15 doesn't.
+Units: KB 10³, MB 10⁶, GB 10⁹, TB 10¹², PB 10¹⁵, each ≈ × 1,000. 2¹⁰ = 1,024 ≈ 1,000.
+Sizes: char 1 B, int 4 B, long/timestamp 8 B, UUID 16 B. Tweet or DB row a few hundred B, photo 100s of KB to a few MB, 1 min HD video tens of MB.
+Latency ladder: L1 ~1 ns, memory ~100 ns, compress 1 KB ~2 µs, SSD random read 16-100 µs, datacenter round trip ~0.5 ms, HDD seek 2-10 ms, cross-continent round trip ~150 ms.
+Rules: memory ≫ disk (≈ 100,000 ×), avoid round trips (50 in a row = 25 ms), sequential beats random (1 MB: ~10 ms vs ~1 s), compress before sending, cache to skip slow trips.
+Time: 1 day ≈ 10⁵ s, month ≈ 2.5M s, year ≈ 30M s. 1M/day ≈ 12/s, 100M/day ≈ 1,200/s.
+Habits: round aggressively, label units, write assumptions down. Off by 2-3 × is fine.
+Worked answers: 10M views/day ≈ 120/s, peak ≈ 400/s < 1,000/s per server → one server (+1 for safety). 10M profiles × 1 KB = 10 GB → cache in memory.
+Note
+Next up: Estimating QPS, Storage and Bandwidth (Module 2, Lesson 2): using these numbers to size a real system.
+
+Interview questions
+How many requests per second is 1 million requests a day? A day is 86,400 seconds, about 10⁵, so roughly 10 to 12 per second. 100 million a day is about 1,200 per second.
+Roughly how much slower is a disk seek than a memory read? A memory read is about 100 ns and a hard drive seek about 10 ms, so about 100,000 times longer. That gap is why you cache hot data in memory.
+Why does a page that makes 50 sequential service calls feel slow? Each round trip inside a datacenter costs about 0.5 ms, so 50 calls in a row spend about 25 ms just waiting. Batch or parallelize calls, or avoid them with a cache.
+Should 10 million user profiles be cached in memory? At about 1 KB each, they total about 10 GB, which fits in one server's memory. Even a remote cache (about 0.5 ms) beats a disk seek (about 10 ms), so yes.
+How precise does an estimate need to be? Only the right order of magnitude. Round aggressively, label units and write assumptions down. Being off by 2-3 × is fine, because you're choosing a design, not writing an invoice.

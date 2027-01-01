@@ -1,0 +1,17 @@
+CDN: a network of servers around the world keeping copies of content close to users. Origin (Mumbai) + edge servers at PoPs (big CDNs run hundreds). Users reach the nearest edge via geo DNS or anycast (~10 ms vs ~200 ms, about 20 × faster).
+Hook numbers: 10 ms Mumbai vs 250 ms New York; 10,000 × 5 Mbps = 50 Gbps vs a 10 Gbps link; 50,000 viewers, 20 TB in a day.
+Edge flow: miss → fetch from origin (~250 ms) → store → serve; next request is a hit (~10 ms). 95% hit ratio → origin sees 5%: 50 Gbps → 2.5 Gbps (origin offload).
+Origin shield: a mid-tier cache so 200 cold-edge misses become 1 origin fetch. Stampede protection built in.
+Pull (fetch on first request, lazy like cache-aside, the default) vs push (uploaded ahead, first request hits, more management, for big known files). Many CDNs blend: pull + pre-warming.
+Cache key = host + path + query string (+ chosen headers or cookies). Pitfalls: tracking parameters (normalize or ignore), whole cookies (split the cache), Vary (Accept-Encoding is safe), personal pages (keep them out).
+Cache-Control: public, max-age=3600 (1 h), s-maxage=86400 (1 day, CDN only), private, no-store, stale-while-revalidate=60. Fix before TTL: purge (seconds to minutes) or versioned names (new URL = new key). Version, long TTL, purge for emergencies.
+Serves: static assets, HLS/DASH video chunks, downloads, dynamic acceleration (TLS at the edge, warm connections), DDoS/WAF, edge compute. Trade-offs: cost, stale content, slow purges, harder debugging (X-Cache), key mistakes, uncacheable content.
+Note
+That wraps up module 5's lessons. Up next: the first full system design, design a distributed cache (Module 5, Problem 1).
+
+Interview questions
+How does a CDN reduce latency and origin load? Edge servers at PoPs near users keep copies of content. Users are routed to the nearest edge by geo DNS or anycast, so hits are served in ~10 ms instead of crossing the planet, and with a 95% hit ratio the origin sees only 5% of the traffic (50 Gbps → 2.5 Gbps).
+What is an origin shield and why use one? A mid-tier cache between the edges and the origin. When a new file is cold on all edges, their misses go to the shield, which fetches from the origin once, so 200 misses become one origin request.
+Pull or push CDN? Pull fetches on the first request, like cache-aside: easy, and only requested files use space, but the first user in each region misses. Push uploads content ahead of time, so even the first request hits, at the cost of managing uploads yourself; use it for large, known files like a big release.
+What can go wrong with CDN cache keys? Tracking parameters split one file into many keys (normalize or ignore them), keying on whole cookies gives every user a private copy, and a careless key on personal pages can serve one user's page to another. Include only what truly changes the response.
+You shipped a bug fix in app.js but users still get the old file. What do you do? Purge it through the CDN's API, knowing it takes seconds to minutes to reach every PoP, or better, ship versioned file names (app.v124.js): a new URL is a new cache key, nothing needs purging, and you can keep a long TTL.

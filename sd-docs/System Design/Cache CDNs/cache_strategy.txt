@@ -1,0 +1,17 @@
+Two questions: reads → who loads on a miss? Writes → where does the data go first?
+Cache-aside (lazy loading): the most common. The app checks the cache, loads from the database on a miss and stores it with a TTL (3600 s in the example). If the cache is down, it's slower but not broken.
+Read-through: the cache loads misses through a loader. App code is simpler, but if the cache goes down, reads fail without a fallback.
+Write-through: a write succeeds only when both the cache and the database have it. The cache is always fresh, but writes are slower and unread data gets cached.
+Write-back (write-behind): cache first, flushed in batches. It is the fastest and absorbs bursts (5,000 views/s → 1 database write/s), but a crash loses confirmed writes (3,000 views). Use it for counters, likes and analytics, never payments.
+Write-around: write to the database only and delete the key. This keeps write-once data (50,000 old courses) out of the cache, but the first read after a write misses.
+Pairs: cache-aside + write-around (most common), read-through + write-through (classic), plus write-back just for counters.
+The rule: update the database first, then delete the cache key. A short TTL is the safety net.
+Note
+Next up: eviction and invalidation (Module 5, Lesson 3): what happens when the cache is full, and how to keep it from going stale. Cache failures come in lesson 4.
+
+Interview questions
+What is the difference between cache-aside and read-through? Only who loads on a miss: in cache-aside your app checks the cache, loads from the database and stores the result. In read-through the cache does it through a loader, so the app is simpler, but reads fail if the cache goes down and there is no fallback.
+When is write-back acceptable? Only when losing a few seconds of data is fine (view counts, likes, analytics), because the cache confirms a write before the database has it, and a crash before the flush loses it. Never for payments or purchase records: a replica or disk log narrows the loss window, but doesn't close it.
+Why use write-around instead of write-through for a bulk import? Write-through would push every imported row (say 50,000 rarely opened courses) into the cache and squeeze out the popular data. Write-around writes only to the database, so the cache keeps what is really read.
+Why delete the cache key on a write instead of updating it? Two racing writers can update the cache out of order (₹699 lands, then a late ₹799), leaving it stale until the key expires. Deletes in any order leave no key, so the next read loads the correct value from the database.
+Why update the database before deleting the key? If you delete first, a read can sneak in between, load the old value from the database and cache it again. Even then, rare edge cases remain, so keep a short TTL as a safety net.

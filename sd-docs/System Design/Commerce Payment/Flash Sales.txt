@@ -1,0 +1,198 @@
+Design a flash sale: at 12 noon, allcsvideos.com sells lifetime access to every class for ₹1 to the first 10,000 students. Asha, Lukas, Priya, Rahul, Meera and about a million other people tap Buy at the same instant. Only 10,000 can win; the other 990,000 must hear "sold out", quickly and politely, and unit 10,001 must never be sold, to a person or a bot. Unlike BookMyShow's specific seats, every unit is identical: one counter, under far more pressure. Xiaomi's phone launches and Amazon's Prime Day lightning deals are the well-known examples.
+
+Key idea
+Protect the counter: an atomic Lua script on Redis, split into buckets if needed, never oversells, while the database stays the source of truth. Reject early and cheaply: CDN, bot checks, rate limits, a waiting room and a sold-out flag stop 99% of requests before the counter. Reserve now, do the rest later: a queue writes purchases, payments get a 10-minute window, and unpaid units go back on sale.
+
+Requirements
+Scope questions
+Question	Answer	What it tells you
+How many units?	10,000 units of one item, on sale at 12 noon	10,000 identical units
+How much demand?	~1 M users; say 500,000 click Buy in the first second (a plausible guess)	a 1 M-person burst
+How many per person?	One unit per user	1 per user · enforced
+How long to pay?	A 10-minute window, then back on sale	reservations expire
+Must it be fair?	Roughly first come, first served; bots must not grab everything	fair · bot resistant
+How long does the sale last?	Seconds; everyone else hears "sold out" right away	sold out → reject fast
+Can you ever oversell?	Never: unit 10,001 = a refund, an apology, an angry student	an exact counter
+So: a tiny amount of stock, a gigantic burst, and almost everyone must lose, cheaply.
+
+Functional
+1
+Product page before the sale, with a countdown to 12:00.
+2
+Buy: reserve a unit → pay → confirm.
+3
+Sold out: a clear state the moment stock hits 0.
+4
+One per user.
+5
+Release unpaid reservations so someone else can buy.
+Non-functional
+No overselling: an exact counter, every single time.
+Extreme burst: ~1,000 × normal traffic, in 1 second.
+Fast rejection: losers hear "sold out" in milliseconds, not after a timeout.
+Site stays up: the sale must never take down the video player for everyone else.
+Fairness: roughly in arrival order. Bot resistance: real students, not scripts, win.
+Estimation
+Quantity	How	Result
+Requests	1 M users × ~3 (refreshing, clicking Buy)	3 M in 10 s
+Peak	3 M ÷ 10 s	≈ 300,000 / s: the wave
+Winners	10,000 ÷ 1 M	1% win, 99% rejected cheaply
+One DB row	conditional updates on a single hot row	~1,000-5,000 / s (say 3,000)
+The gap	300,000 ÷ 3,000	≈ 100 × too slow
+One Redis key	simple operations	~100,000 / s: still short, so filter and split
+Product page	static	→ CDN, never touches your servers
+Storage	10,000 reservations × 500 B	5 MB, tiny
+The data is tiny. The hard part is one counter and a wave of 300,000 requests a second from people who mostly can't buy.
+
+API
+Method	Endpoint	Purpose
+GET	/v1/sales/{id}	Item, price, start_at, status: UPCOMING, LIVE, SOLD_OUT. Cached at the CDN: a million refreshes hit the edge
+POST	/v1/sales/{id}/reserve	The important one. Body: an idempotency key. Returns 202 { reservationId, payBy }, 410 Gone (sold out) or 429 (rate limited)
+POST	/v1/reservations/{id}/pay	Hands off to the payment service (problem 2); idempotent, charge once
+GET	/v1/reservations/{id}	Status: RESERVED, PAID or EXPIRED
+Reserve doesn't create the order record. It only claims a unit; the heavy work happens later.
+
+Data model
+Two homes: a fast counter in Redis and durable records in a relational (ACID) database.
+
+Store	Contents	Notes
+sales	sale_id, item, total_units = 10,000, start_at, status	one row per sale
+Inventory counter (Redis)	stock:{sale} = 10,000	one key per sale; in memory, fast; the database stays the source of truth
+reservations	reservation_id, sale_id, user_id, status (RESERVED / PAID / EXPIRED), expires_at	UNIQUE (sale_id, user_id) enforces one per user: a second insert fails
+purchases	purchase_id, user_id, amount, payment_id	the order record, written once payment succeeds
+The invariant to keep checking: sold + reserved + left = 10,000.
+
+High-level design
+text
+Copy
+Asha → CDN (page, countdown)
+Asha → Edge (WAF, bots, limits) → Waiting room (admission gate)
+     → Reserve service → Redis stock (Lua, atomic)
+     → Kafka (reservation events) → Workers → Sales DB
+Asha → Payment service (problem 2)
+Expiry worker: +1 stock after 10 min unpaid
+Sold-out flag → Edge: turn everyone else away
+Asha's tap at 12 noon
+
+1
+Before noon her browser loads the sale page and countdown from the CDN. Your servers barely notice.
+2
+At noon she taps Buy. The request hits the edge: a WAF, bot checks, a rate limiter.
+3
+The admission gate, a waiting room like problem 1's, lets people through only as fast as you can serve them.
+4
+The reserve service runs one small Lua script on Redis: if stock > 0 and Asha hasn't bought yet, decrement the stock and record her. It answers in well under a millisecond; she gets a reservation ID and a pay-by time (202, pay by 12:10).
+5
+The reservation goes onto a Kafka topic. Workers write it to the database at a steady pace, idempotently.
+6
+Asha pays through the payment service, and her purchase is confirmed.
+7
+Unpaid after 10 minutes? The expiry worker increments the stock, and the unit goes back on sale.
+8
+When stock hits 0, a sold-out flag is published, so the edge turns everyone else away instantly (Rahul gets 410 at the edge).
+A funnel: 1,000,000 people → edge drops bots and floods → gate admits in batches → Redis says yes → 10,000 reservations. Every layer throws away as much as it can, as early as it can.
+
+Deep dive: Why the database row melts
+The simplest design: one row with the units left; every buyer runs lesson 1's conditional update, left = left − 1 WHERE left > 0 (Code tab). It's correct, never oversells. The problem is speed.
+Every update must take the row lock, so they line up single file. ~3,000/s served vs 300,000/s arriving: the line grows by almost 300,000 every second.
+Requests time out, clients retry, and retries add more load: a retry storm (module 11).
+Optimistic concurrency is even worse: almost every version check fails, so nearly all the work is wasted.
+Throughput doesn't just flatten, it collapses: the database spends its time waiting and retrying, not selling units.
+So the database alone can't face the wave. You need something faster in front of it, and you must send it far fewer requests.
+
+Deep dive: An atomic counter in Redis
+Redis keeps the stock in memory and runs commands one at a time, on a single thread, so each command is atomic.
+You need two checks in one step: is there stock, and has this user bought already? So send a Lua script; Redis runs the whole script atomically (Code tab). KEYS[1] = stock:42, KEYS[2] = buyers:42.
+User already in the buyers set → −2 (already bought).
+Stock is zero → −1 (sold out).
+Otherwise decrement the stock, add the user → 1 (reserved).
+Nothing runs between the check and the decrement, so it never oversells, in well under a millisecond.
+Request	Result
+Asha	1 · reserved
+Lukas	1 · reserved
+Priya	1 · reserved (the last of 3 units)
+Rahul	−1 · sold out
+Asha again	−2 · already bought
+If Redis crashes mid-sale:
+
+Turn on the AOF (append-only file) and keep a replica.
+Replication is asynchronous: after a failover the replica may have missed the last few decrements and think there's more stock than there is.
+So reconcile with the database, which holds every reservation. Redis decides quickly who gets a reservation; the database (UNIQUE constraint + a final count) is the authority on what's sold.
+Some teams hold back a safety margin, say 1%, and release it after reconciling: a little speed traded for certainty.
+Deep dive: Splitting the hot key
+One Redis key lives on one node, one CPU. At ~100,000 ops/s that key is the bottleneck: a hot key (module 5).
+Split the stock: 10 buckets × 1,000 units, each bucket's key on a different Redis node. Each request picks a random bucket and decrements there: salting a hot key (module 7). 10 keys share the load → ~10 × the throughput.
+The catch: a bucket can run dry while others still have stock. Rahul lands on bucket 3, empty, but bucket 8 still has units. An empty bucket doesn't mean sold out: try another bucket, and say sold out only when all 10 are empty.
+You can also rebalance: move leftover units from quiet buckets to busy ones.
+The one-per-user check moves out of the buckets into one buyers set, checked first. The database's UNIQUE constraint stays the backstop.
+Deep dive: Admission control
+Let fewer people reach the counter in the first place.
+
+1
+At 11:55 a virtual waiting room opens. Everyone who arrives before noon gets a signed token.
+2
+At 12:00 the tokens are put in order: strictly first come, first served, or shuffled at random among everyone already waiting (deep dive 7).
+3
+Admit in batches that match the remaining stock: for 10,000 units, let in about 20,000 tokens first, since some won't finish paying. Then more batches, as units remain.
+4
+Everyone else sees their place in line, and the moment stock hits 0 they're told sold out: no pointless waiting.
+Behind the gate: a token bucket per user and per IP (module 11) stops one person firing a thousand requests → 429.
+After sell-out: the CDN caches the sold-out response (410) for a few seconds, so most late requests never reach your servers.
+Deep dive: Create purchases asynchronously
+Answer now, write later.
+
+When Redis says yes, Asha needs an answer right away, but writing records, calling payment and sending emails is heavy.
+The reserve service does only two things: the Redis decrement, and publishing a reservation event to Kafka. Then it replies 202 Accepted.
+Burst in, steady out: 10,000 events land in a few seconds; the queue absorbs them (module 8), and workers drain them at a pace the database is happy with.
+Delivery is at least once, so the same event can arrive twice (event r-7781, key k-7f3a). Each reservation carries an idempotency key, and UNIQUE (sale, user) rejects the duplicate: at least once → exactly one row.
+Meanwhile Asha's app checks the reservation, and moves to payment as soon as it's saved.
+Deep dive: The payment window and putting units back
+Every reservation has a pay-by time: 10 minutes after it was made.
+
+Buyer	What happens
+Asha	pays at 2:00 → PAID, purchase recorded
+Rahul	unpaid at 10:00 → EXPIRED, +1 stock in Redis; the unit is back on sale
+Meera	payment succeeds at 10:05, just after expiry → too late
+Exactly once: the status moves RESERVED → EXPIRED with a conditional update (Code tab). 1 row → INCR stock:42; 0 rows → skip. A unit can never be returned twice.
+If people are still waiting, the next person in line gets the released unit.
+Meera's late payment: her unit may already be gone, so compensate: refund her automatically through problem 2's refund flow (a saga, module 11).
+Deep dive: Bots and fairness
+A ₹1 deal is a magnet for bots: a script can fire thousands of requests in the first millisecond, from many accounts.
+
+1
+A CAPTCHA or challenge before the sale, at 11:55, not at noon, so it doesn't slow the race.
+2
+Device fingerprinting, and limits per account, per device and per payment card.
+3
+Only verified accounts, created before the sale was announced.
+Fairness:
+
+Strict first come, first served sounds fair, but it rewards the lowest latency: bots on servers next to your data center always win.
+Randomized admission, a lottery among everyone who arrived before noon, removes the speed advantage. Asha on her phone in Mumbai gets the same chance as a bot.
+Many big sales mix: random order for the early crowd, then first come, first served for everyone after.
+Deep dive: Preparation
+A flash sale's big advantage: you know exactly when it starts.
+
+Pre-warm caches, connection pools and autoscaling: scale up at 11:30, not 12:01 (module 13).
+Put the sale behind a feature flag, so you can pause or kill it with one switch.
+Load test with replayed traffic from the last sale, at more than the expected peak.
+Isolate it: the sale runs on its own servers and its own Redis, behind a bulkhead (module 11). If the sale melts, the rest of allcsvideos keeps working; students mid-lesson never notice.
+Scaling and bottlenecks
+Bottleneck	Problem	Fix
+The hot counter	One key takes every decrement	Lua for atomicity, buckets to spread the load, the gate to cut traffic
+The edge	Connections spike at 12 noon	CDN, scale up early, cheap rejections at the edge
+The payment provider	10,000 people pay within minutes; providers have rate limits too	Queue the payment calls; keep a second provider ready (problem 2)
+DB write burst	Every reservation, all at once	The queue smooths it into a steady stream
+Redis failover	In the middle of the sale	AOF, replica, reconcile with the DB, safety margin
+Trade-offs
+Decision	Choice	Why	Alternative
+Where the counter lives	Redis; add buckets if one key isn't enough	One key is fast (~100,000/s)	DB alone: simple and correct, but too slow. Buckets scale further but run dry unevenly
+Create purchases now or later	Later, through a queue	Smooths the burst, at the cost of a short delay	Synchronous writes: simpler, but the DB takes the full burst
+Admission order	Lottery for the early crowd, then FCFS	A lottery is fairer	Strict FCFS: feels fair but favours low-latency bots; a lottery is less predictable
+Payment window	10 minutes	Fewer missed payments	Shorter windows recycle units faster
+Follow-up questions
+Item has variants (colours, sizes)? One counter per SKU: each variant is its own small flash sale.
+Stock per region? A counter per region or per warehouse; route each buyer to their region's counter.
+Preorders with a lottery? Collect registrations for days, draw winners at random, then give each winner a payment window.
+Dynamic pricing? Price by demand, but lock the price into the reservation so it can't change while you pay.
+Refunds and returns? A refund returns the money (problem 2). A return can increment the stock if the sale is still on.

@@ -1,0 +1,146 @@
+A consistency model is a rule about which values a read may return when data has many copies. Between "acts like one copy" (linearizable) and "replicas converge someday" (eventual) sit sequential, causal and the session guarantees. This lesson climbs that ladder, maps three real bugs to the exact rule that fixes each, and shows how to choose a model per type of data.
+
+Key idea
+Stronger models need more coordination, so they cost latency and availability during partitions. Most bugs don't need full linearizability, just one specific rule: read-your-writes, monotonic reads, or causal order. Choose per type of data: strong only where a wrong answer hurts (seats, payments), weaker and cheaper models everywhere else.
+
+The hook: three bugs, nothing broken
+Monday morning, three reports land in the support queue:
+
+1
+Asha: "I changed my name to Asha Rao, refreshed the page, and my old name came back."
+2
+Priya: "In a lesson's discussion, I saw an answer before the question it was answering."
+3
+Rahul: "The like count on a lesson went 10, then 12, then back to 11."
+Nothing went down, no data was lost, and every replica ended up with the right value. The database is eventually consistent, and under eventual consistency all three behaviors are allowed. The question isn't who broke it, but which guarantee would have prevented each bug, and what it costs.
+
+Intuition: a whiteboard vs letters by post
+Study group	How it works	Model
+One shared whiteboard	everyone sees each change instantly; one copy, so nobody can disagree	strong consistency
+Letters by post	each friend keeps a notebook and mails changes; letters arrive late and out of order, but if everyone stops writing, every notebook ends up the same	eventual consistency
+In between sit models that add ordering rules, e.g. never deliver a reply before the letter it replies to. Stronger rules need more coordination, and coordination costs time and availability.
+
+Reading the diagrams
+Each lane is a client; time flows to the right.
+A bar is one operation: it starts when the request is sent and ends when the reply comes back.
+Asha writes "Asha Rao"; later Lukas reads her profile. A consistency model decides which values that read may return.
+Behind the scenes the data lives on replicas in Mumbai and Frankfurt (the CAP lesson), and Frankfurt can lag.
+A history that follows the rule is allowed; one that breaks it is forbidden.
+Linearizability (strong consistency)
+Rule: once a write completes, every read that starts after it, by any client, sees that write or a newer one. Equivalently, each operation seems to take effect at a single instant between its start and its end, so the system behaves as if there were one copy of the data. This is CAP's C.
+
+History	Verdict
+Asha's write completes; afterwards Lukas reads and gets "Asha Rao"	allowed
+Asha's write completes; Lukas's read hits Frankfurt (not caught up) and gets the old name	forbidden: the write had already finished
+A read overlaps the write and returns either the old or the new value	allowed: the write's instant could fall on either side
+Priya's read returns "Asha Rao"; Lukas starts a read after hers and gets the old name	forbidden, even though the write is still in progress
+The extra rule: once any read has returned the new value, every read that starts later must return it too.
+
+How to build it:
+
+Send every read and write for that data to one leader, and replicate before you reply.
+Or use a consensus protocol (lesson 6), or quorum reads and writes (lesson 3).
+The cost:
+
+Every operation waits for coordination: across regions, a round trip of ≈ 150 ms.
+During a partition, the side that can't coordinate must refuse: that's CP.
+Sequential consistency
+One step weaker, kept brief.
+
+Everyone sees all operations in one single order, and each client's own operations keep the order it issued them. But that order doesn't have to match real time.
+Example: Asha's comment post completes, then Lukas reads the thread and doesn't see it yet.
+Linearizability forbids it: the post had already finished.
+Sequential allows it, as long as everyone agrees Lukas's read comes first in the single order, and nobody ever sees it the other way round.
+You meet it mostly in CPU memory models and theory; in system design it's rarely picked by name. One rung on the ladder.
+Causal consistency
+This one fixes bug 2.
+
+Asha asks "When is the exam?". Lukas reads it and answers "Friday". His answer depends on her question: the question happens before the answer.
+Rule: if one write depends on another, every client sees them in that order: cause first, then effect.
+Writes that don't depend on each other are concurrent; different clients may see them in different orders.
+History	Verdict
+Priya sees the question, then the answer	allowed
+Priya sees the answer with no question above it	forbidden
+Rahul likes a different lesson; Priya sees that like before or after the answer	both allowed: it's unrelated
+How a replica knows the dependencies: each write carries them ("I depend on question 1"). Frankfurt receives the answer early, holds it back until the question arrives, then shows both in order. Tracking dependencies efficiently uses version vectors and vector clocks (lesson 5).
+
+Tip
+Causal consistency is known to be achievable while staying available during a partition. It's often called the strongest model that stays available.
+
+Session guarantees (client-centric consistency)
+These promise nothing about everyone: they give each user a sensible view of their own session.
+
+Guarantee	Promise	Example
+Read-your-writes	after you write, your own reads always see it	Bug 1: Asha's new name goes to Mumbai; her refresh reads Frankfurt, 500 ms behind, and gets the old name. Forbidden. (Lukas may still see the old name for a moment: the promise is only to Asha)
+Monotonic reads	once you've seen a value, you never see an older one	Bug 3: Rahul reads 10, then 12 from an up-to-date replica, then 11 from a lagging one. Time went backwards
+Monotonic writes	your writes apply in your order, everywhere	edit a comment twice, and the second edit wins on every replica
+Writes follow reads	a write you make after reading is ordered after what you read	Lukas's answer always lands after the question he saw
+Three standard techniques
+You met these problems in the replication lesson.
+
+1
+Sticky sessions: pin each user to one replica, so their view only moves forward. Simple, but if that replica dies, the guarantee goes with it.
+2
+Read from the leader after a write: e.g. for 10 seconds after Asha edits her profile, her reads go to Mumbai.
+3
+A client token (most precise): the client carries the log position of its last write, say 42. A replica serves the read only if it has caught up to that position. Frankfurt is at 40, so it waits, or forwards the read to Mumbai.
+Eventual consistency
+The weakest model.
+
+Rule: if no new writes arrive, eventually all replicas converge to the same value. Until then, a read may return any recent value, in any order.
+It doesn't promise how long "eventually" is, or anything about order. That's why all three bugs were legal.
+How replicas converge:
+
+Anti-entropy: a background process compares replicas and copies over whatever is missing.
+Read repair: a read that notices a stale replica fixes it on the spot. (Both return in lessons 3 and 4.)
+When two writes conflict, something picks a winner:
+
+Last writer wins keeps the newest timestamp and silently drops the other.
+CRDTs: data types that merge automatically; a like counter just adds up both sides (module 16).
+You've already used it: CQRS read models and async event pipelines, where the read side catches up a little later.
+
+The ladder
+Model	Promise
+Linearizable	one copy, real time
+Sequential	one agreed order, not real time
+Causal	cause before effect: only dependent writes are ordered
+Session	each user's own view makes sense (causal already includes all four)
+Eventual	replicas converge, someday
+Going up means more coordination: more latency, less availability during partitions. Going down is faster and more available, with more surprises.
+
+The three bugs, fixed
+Bug	Fix
+Name reverted after refresh	read-your-writes
+Answer before question	causal consistency (consistent prefix reads from the replication lesson also fix it)
+Like count going backwards	monotonic reads
+None needed full linearizability. Each bug needed one specific rule.
+
+Choosing per type of data
+Data on allcsvideos.com	Model	Why	How
+Seat inventory, payments	strong	never sell the last seat twice	reads and writes via the leader
+Comments, threads	causal	answers never appear before questions; unrelated posts in any order	writes carry dependencies
+Profile edits	read-your-writes	see your own name at once; others half a second later	your reads → leader, for a few seconds
+Like and view counts	eventual	briefly off by one hurts nobody	any replica serves it
+One app, four models. Pay for strong consistency only where a wrong answer really hurts.
+
+Consistency models vs isolation levels
+Isolation levels (module 6)	Consistency models
+About	concurrent transactions	copies (replicas)
+Question	how do transactions running at the same time see each other's changes?	which value can a read return when data lives on many replicas?
+Examples	read committed, serializable	linearizable, causal, eventual
+They're two different axes: a system can be serializable but not linearizable, or the other way round. The strongest combination is strict serializability = serializable + linearizable: transactions run as if one at a time, in an order that respects real time.
+
+Trade-offs
+Latency: strong models wait for coordination, often a cross-region round trip on every operation.
+Availability: during a partition, linearizable data must refuse on one side; causal and weaker models can keep serving.
+Complexity: weaker models push work onto the application: tokens, dependency tracking, conflict resolution.
+Developer surprise: with eventual consistency every engineer must remember that reads can be stale. That's how bugs like these three reach production.
+In the real world
+Details evolve, so always check the docs.
+
+System	What it offers
+Amazon S3	strong read-after-write consistency since 2020
+DynamoDB	eventually consistent reads by default; strongly consistent reads on request, at a higher cost
+Cassandra	tunable per query: ONE, QUORUM, ALL (quorums: next lesson)
+MongoDB	causally consistent sessions: read your writes, monotonic reads, causal order within a session
+Google Spanner	external consistency = strict serializability, across the globe

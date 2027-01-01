@@ -1,0 +1,237 @@
+Design WhatsApp: Asha in Mumbai types "Landed safely!" and taps send; less than a second later Lukas's phone buzzes in Frankfurt. One grey tick becomes two grey ticks, and they turn blue when Lukas opens the chat. Now multiply by about 2 billion people sending on the order of 100 billion messages a day: some phones offline, some in a tunnel, some messages going to a group of 256, and the server must never read a single one.
+
+Key idea
+Three ideas carry the design. One live connection per phone: WebSockets, heartbeats, and a registry that knows which chat server holds whom. Never lose, never duplicate: ack after a durable write, retry at-least-once, de-duplicate by message ID; the ticks come straight from the acks. Store and forward, encrypted: order per conversation, sync by sequence number, delete after delivery, and let the server see only ciphertext.
+
+The plan and callbacks
+The same ten-part plan, with eight deep dives: connections, ticks, ordering, offline, groups, presence, media, end-to-end encryption.
+
+From	Idea reused	Used for
+M03 · L06	WebSockets, long polling: the live connection	connections
+M04 · L03	L4 load balancers: long-lived TCP	connections
+M05 · L04	Redis: session registry	data model
+M06 · L04	wide-column stores: messages by conversation	data model
+M07 · P01	Snowflake-style IDs: time-sorted message IDs	ordering
+M08 · L03	at-least-once + de-dup: no loss, no doubles	ticks
+M08 · P02	push notifications: wake offline phones	offline
+M09 · L02	presigned uploads: media straight to storage	media
+Requirements
+Scope questions
+Question	Answer	What it changes
+Which features?	1:1 and group chats, delivery ticks, online / last seen, media (photos, videos, voice notes)	five features to cover
+How big can a group be?	Up to 256 members for this design (WhatsApp's real limit has changed over time)	fan-out to ≤ 256
+What scale?	~2 B users, ~100 B messages / day	billions of connections
+How big is a message?	Text ≈ 100 bytes; media sent separately	tiny text, media apart
+Keep messages forever?	No: store until delivered, then delete (WhatsApp is known for not keeping delivered messages)	store-and-forward
+How fast?	Real time: < ~200 ms when both are online	push over a live connection
+Security? Multi-device?	End-to-end encryption is a must; multi-device is a follow-up	server sees ciphertext only
+So: real-time, store-and-forward and encrypted, at a global scale.
+
+Functional
+Messaging: send and receive, one-to-one and in groups.
+Ticks: one grey tick = the server has it; two grey ticks = it reached the phone; two blue ticks = read.
+Presence: online status, last seen, typing indicators.
+Media: photos, videos, voice notes.
+Offline delivery: if Lukas's phone is off, his messages wait and a push notification tells him they're there.
+Non-functional
+Low latency: messages feel instant (< ~200 ms).
+Highly available: people rely on it at any hour.
+Reliable: no message is ever lost, and none appears twice, even when the network retries.
+Ordered: within one conversation, everyone sees messages in the same order.
+Secure: end-to-end encrypted, so only the phones in the conversation can read the text.
+Scalable: to hundreds of millions of open connections at once.
+Estimation
+Quantity	How	Result
+Messages (average)	100 B ÷ 86,400 s	≈ 1.16 M / s
+Peak	× 3	≈ 3.5 M / s
+Online at peak	1 connection each	500 M connections
+Per server	with tuning	~1 M (WhatsApp reported ~2 M per server on Erlang in 2012)
+Chat servers	500 M ÷ 1 M	≈ 500; plan 1,000 for headroom and failures
+Text	100 B × 100 bytes	10 TB / day, kept only until delivery (most within seconds)
+Media	100 B × 5% × 200 KB	5 B files, 1 PB / day
+Uploads	1 PB ÷ 86,400 s	≈ 12 GB / s → object storage + CDN, never through chat servers
+The hard part isn't storage. It's half a billion open connections and over a million messages a second to route.
+
+API
+Messaging isn't request and response: messages must be pushed the moment they arrive. So each phone keeps one persistent WebSocket (module 3). WhatsApp historically used a customised protocol based on XMPP; MQTT is another option.
+
+Frames over the socket
+
+Direction	Frame	Fields
+phone → server	send	{ clientMsgId, convId, payload } (payload encrypted)
+server → phone	ack	{ clientMsgId, msgId, seq }: the server's message ID and a sequence number
+server → phone	deliver	{ msgId, seq, from, payload } (payload encrypted)
+phone → server	ack	{ msgId }
+both ways	receipt	{ msgId, status: delivered | read }
+both ways	presence · typing	tiny, short-lived, not stored
+Plain REST for everything else
+
+Method	Endpoint	Purpose
+POST	/v1/login	verify the phone number
+POST	/v1/contacts/sync	who of my contacts is here
+POST	/v1/media	returns a presigned upload URL (module 9)
+The socket carries messages; REST carries the rest.
+
+Data model
+Messages (wide-column store: Cassandra / HBase, module 6)
+Column	Role
+conversation_id	partition key: a conversation's messages sit together
+message_id	clustering key, Snowflake-style, so rows are stored in time order (conv asha-lukas → msg 41, 42, 43)
+sender_id, payload (encrypted), media_ref?, created_at	the rest
+Other stores
+Store	Fields	Notes
+inbox (per user, pending)	user_id (partition), seq, message_id, payload (encrypted)	messages waiting for this user; row deleted once the phone acks
+groups	group_id, name; group_members: user_id, role (admin · member)	who is in which group, with what role
+receipts	message_id, user_id, status	delivered or seen, per message per recipient
+session registry (Redis)	session:lukas → chat server 7	short TTL, refreshed by heartbeats
+Shard by conversation_id (module 7): one conversation → one partition (asha-lukas, study-group, priya-rahul each on their own).
+
+High-level design
+text
+Copy
+Asha → L4 LB → Chat server 1 → Message svc → Chat server 7 → Lukas
+                                 ├→ Message store (wide-column)
+                                 ├→ Registry (Redis: user → server)
+                                 ├→ Group svc (members)
+                                 └→ Inbox (pending) → Push service
+Asha → Media svc (upload URL) → Object storage → CDN → Lukas
+Path 1: Lukas is online
+
+1
+Asha's phone holds a WebSocket, through an L4 load balancer (long-lived connections need L4, module 4), to chat server 1.
+2
+She sends. Chat server 1 passes the frame to the message service, which writes it to the message store, then acks: one grey tick.
+3
+Where is Lukas? The message service asks the session registry in Redis: chat server 7.
+4
+It forwards the message to chat server 7 (direct RPC or internal pub-sub), which pushes it down Lukas's WebSocket.
+5
+Lukas's phone acks: two grey ticks, all in well under 200 ms.
+Path 2: Lukas is offline
+
+1
+The registry has no entry for Lukas.
+2
+The message waits in his inbox, and the push service wakes his phone through Apple's or Google's push service (APNs, FCM; module 8).
+3
+When he reconnects, his phone pulls everything waiting, acks it, and the inbox is cleared.
+Path 3: a group: the group service returns the members, and the message service fans out one delivery per member.
+
+Media takes its own road: the phone uploads to object storage through the media service, and recipients download from a CDN.
+
+Deep dive: Connections at scale
+Half a billion phones, each with a socket open for hours.
+
+WebSocket: starts as an HTTP request (GET /ws, Upgrade: websocket → 101 Switching Protocols), then stays open, so the server can push any time.
+Heartbeats: mobile networks quietly drop idle connections, so the phone sends a tiny heartbeat every ~30 s (module 10). Miss a few, and the server closes the socket and clears the registry entry.
+Layer 4 load balancer: passes the TCP connection through, so one socket stays on one chat server for its whole life.
+Stateful chat servers: each owns its sockets; the registry knows which server holds whom (lukas → chat server 7).
+Memory sets the fleet size: 20-50 KB per connection × 1 M sockets ≈ 20-50 GB of memory.
+Reconnect storm: when a chat server goes down, a million phones reconnect at once. They must back off with jitter (module 11) or they stampede the other servers.
+Graceful drain on deploy (module 13): stop taking new connections, then ask phones to reconnect elsewhere a few at a time; once empty, upgrade the server.
+Deep dive: Delivery and the ticks
+1
+Before sending, Asha's phone creates a client message ID (random, unique, e.g. c-7f3a). If the send times out, it resends with the same ID.
+2
+The server writes the message durably first, and only then acks. Asha sees one grey tick: the server has it.
+3
+The server delivers to Lukas's phone; his phone stores it and acks. That flows back to Asha as a delivered receipt: two grey ticks.
+4
+When Lukas opens the conversation, his phone sends a seen event: Asha's ticks turn blue.
+Ticks = acks, made visible.
+Networks fail at every step, so delivery is at-least-once (module 8): the server retries until it gets the ack.
+So Lukas's phone may receive the same message twice (m42 again). It remembers the message IDs it has seen and drops duplicates. At-least-once + de-dup = shown exactly once.
+In a group, receipts are per member: the ticks turn blue only once every member has seen the message.
+Deep dive: Ordering
+Asha sends "On my way", then "Here!". They must never show up the other way round.
+
+Phone clocks drift (module 10), so don't trust them. The server gives each message a sequence number per conversation: 41, 42, 43.
+One conversation lives on one partition, so one place hands out the next number. Snowflake-style IDs (module 7) also sort roughly by time.
+The phone orders by seq, not arrival. If 43 ("See you inside") arrives before 42 ("Here!"), it waits briefly and slots 42 in when it lands.
+A gap that doesn't fill tells the phone to sync: "send me everything after 41".
+Two people sending at the same moment? The server's order wins, so both phones show the same order.
+Tip
+Unlike collaborative editing (lesson 1), messages are append-only, never edited in place, so one order per conversation is enough. No OT or CRDT is needed for the text.
+
+Deep dive: Offline delivery and sync
+1
+Lukas is on a flight. Messages for him pile up in his inbox, in order, as pending rows keyed by user_id = lukas.
+2
+A push notification (module 8) goes out. It contains no text, it just wakes the app; the phone then fetches and decrypts the messages itself, because the server can't read them.
+3
+When Lukas lands and reconnects, his phone says: my last seq = 41. The server sends everything after 41, in order.
+4
+The phone acks each batch, and only then does the server delete those rows.
+That's store-and-forward: the server is a post office, not an archive.
+Messages never collected expire after a while (say 30 days), so an inbox can't grow forever.
+The same sync for every reconnect: a tunnel, a flat battery, or a new chat server after a deploy.
+Deep dive: Groups
+Asha writes to her study group: Lukas, Priya, Rahul and Meera.
+
+Option	How	Pro	Con
+Fan-out on write (module 15)	copy the message into every member's inbox; each phone pulls only its own	simple, fast for small groups	a 256-member group = 256 copies of every message
+Shared log per group	one log + a cursor per member; write once, each phone pulls what's after its cursor	saves storage for big groups	-
+Use both, by group size: fan-out on write for small groups; for large ones, store the message once and send online members just a small new-message signal.
+
+Encryption cost: encrypting separately for each member (pairwise) means 255 encryptions per message. The Signal Protocol's sender keys fix this: Asha encrypts once, with a sender key each member received earlier.
+After that, delivery is just like 1:1: online members through their chat servers, offline ones through the inbox and push.
+Deep dive: Presence and typing
+Presence rides on the heartbeat: each heartbeat refreshes a Redis key for the user with a TTL ≈ 1 minute. Key expires → offline; last seen = the last heartbeat.
+Avoid presence storms: don't broadcast every change to every contact. Publish only to people who have the conversation open right now.
+Typing indicators are fire-and-forget: over the socket, never stored, dropped if the other person is offline.
+Presence at real scale is its own problem: problem 2 of this module.
+Deep dive: Photos, videos and voice notes
+1
+Asha's phone encrypts the photo with a fresh random key, then asks the media service for an upload URL.
+2
+It uploads the ciphertext straight to object storage with a presigned URL (module 9). The chat servers never touch the bytes.
+3
+The chat message itself stays tiny: a media reference (m/9f2c…), the decryption key, a sha256 hash, and a small thumbnail, all inside the end-to-end encrypted payload.
+4
+Lukas's phone downloads the encrypted file from a CDN near him and decrypts it with the key from the message.
+Thumbnails and compression happen on the phone, because the server can't see the content.
+Forwarding reuses the same encrypted file and key, so nothing is uploaded twice.
+Deep dive: End-to-end encryption
+WhatsApp adopted the Signal Protocol in 2016.
+
+1
+Keys live on devices: each device creates its own key pair. Private keys never leave the phone; public keys go to a key directory on the server.
+2
+First message: Asha's phone fetches Lukas's public keys and sets up a shared secret with his phone.
+3
+Then fresh keys: every message gets a fresh key, so a leaked key can't unlock the past.
+What the server sees: only ciphertext (8f3a 91c2 e7d0 44b1 …). It knows who → whom and when, but not what was said.
+Consequences: no server-side search, no link previews by the server, no moderation by reading content.
+Multi-device is harder: every device has its own keys, so a message is encrypted once per device.
+TLS (transport encryption, module 13) still sits underneath, but end-to-end means even the operator can't read the messages.
+Scaling and bottlenecks
+#	Bottleneck	Problem	Fix
+1	Connection servers	memory and file descriptors cap each one	tune the limits, keep per-socket state tiny, add servers
+2	Hot groups	a busy group of 256 multiplies every message	the shared log, rate-limit senders
+3	Presence storms	millions of status changes at once (e.g. after an outage)	publish only to open conversations, batch updates
+4	Push limits	Apple's and Google's push services throttle senders	collapse notifications, send through a queue
+5	Multi-region	users everywhere, servers in regions	phones connect to the nearest region; a message to another region crosses between regions (module 11)
+6	Message store writes	over a million writes a second	spread across many partitions; short-lived rows keep the store small
+Trade-offs
+Decision	Choice	Why	Alternative
+Connection	WebSocket or an MQTT-style protocol, long polling as a fallback	WebSockets: full-duplex, instant (but stateful servers). MQTT: tiny frames, built for flaky mobile networks (but a broker to run)	Long polling: simple, works through any proxy, but wasteful and slower
+History	Store-and-forward	keeps servers small and private	Server-side history (Telegram, Slack): search and instant sync to new devices, but you store everything
+Groups	Both, by group size	fan-out on write: simple, fast pulls for small groups; shared log saves storage for large groups	Fan-out on write for every group: a copy per member, 256 copies of each message in the biggest groups
+Encryption	End-to-end	privacy: the server holds ciphertext only. For WhatsApp, privacy wins	Server-side keys: search, previews and moderation on the server, but the operator can read it
+Follow-up questions
+Multi-device? Each device is its own endpoint with its own keys. The sender encrypts for every device, and a new device gets history from the phone, not the server.
+Edit or delete for everyone? A new control message pointing at the original message ID; phones apply it if it arrives within a time window.
+Disappearing messages? A timer stored with the conversation; each phone deletes the message on expiry, and the server already deletes on delivery.
+Voice and video calls? A separate media path with WebRTC. The chat socket only carries the signalling; audio flows peer to peer or through a relay.
+Spam and abuse without reading messages? Use metadata and behaviour (new accounts messaging many strangers), rate limits (module 11), and messages users report.
+Final design
+1
+Phones keep one WebSocket each, through L4 load balancers, to stateful chat servers, with heartbeats.
+2
+A Redis session registry maps every online user to their chat server.
+3
+The message service orders, stores and routes each message: wide-column storage, per-user inboxes, group fan-out, and receipts.
+4
+Offline phones are woken by push notifications and sync from their last sequence number; inbox rows are deleted after the ack.
+5
+Media goes around the chat path, to object storage and a CDN. Everything is end-to-end encrypted.

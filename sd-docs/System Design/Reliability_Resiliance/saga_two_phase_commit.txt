@@ -1,0 +1,185 @@
+How do you get all or nothing when the data lives in different services, each with its own database? There are two classic answers: two-phase commit (2PC), where every participant votes and a coordinator commits only if all say yes, and sagas, a chain of local transactions where each step has a compensation that undoes it.
+
+Key idea
+2PC gives strong consistency, but it blocks if the coordinator fails (so real systems replicate the coordinator with consensus), holds locks across the network and needs every participant up. A saga stays available and loosely coupled, but is only eventually consistent with no isolation. Make sagas safe with outbox events, idempotent steps, retries, a clear pivot and pending states, and prefer one local transaction whenever the data can live together.
+
+The hook: one click, three databases
+Lukas, in Frankfurt, wants a seat in the October cohort of System Design: ₹499, only 30 seats left.
+One click on Enroll touches three services, each with its own database:
+Seat service: reserve a seat in the cohort.
+Payment service: charge ₹499.
+Enrollment service: create his enrollment.
+All three must happen, or none of them.
+Payment succeeds but the enrollment service is down → Lukas is charged and not enrolled.
+The seat is reserved, then payment fails → nobody releases the seat. It's stuck forever.
+In one database this is easy: wrap all three writes in one transaction (BEGIN … COMMIT) and ACID makes them all or nothing (module 6). But here there are three databases owned by three services, and no single transaction can span them.
+Intuition: a wedding and a trip
+Picture	How it works	Pattern
+A wedding	the priest asks each partner "do you?"; only if both say yes are they pronounced married; one no → no wedding at all. Once you've said yes you wait: you can't walk out until the decision is announced	all vote yes, then one decision → two-phase commit
+A trip	book a flight, then a hotel, then a car, each with a different company. The car fails: you can't make the bookings un-happen, but you can cancel them, first the hotel, then the flight	step by step, undo in reverse → saga
+Two-phase commit
+Two roles: a coordinator, which runs the transaction and makes the decision, and the participants, which do the work (here the Seat DB, Payment DB and Enrollment DB).
+
+Phase 1: prepare and vote
+
+1
+The coordinator sends prepare to every participant.
+2
+Each participant does the work, writes it durably to disk and keeps its rows locked, but doesn't commit yet.
+3
+Each one votes. Yes is a promise: "I can commit, even if I go down and restart." No: "I can't."
+4
+All three vote yes, so the coordinator writes its decision, commit, to its own log. That's the point of no return.
+Phase 2: commit or abort
+
+1
+The coordinator tells every participant to commit.
+2
+Each one commits, unlocks its rows and sends an ack. Lukas gets his seat, his charge and his enrollment, all together.
+With a no: the payment DB can't charge the card, so it votes no. A single no is enough: the coordinator decides abort and tells everyone to roll back. A vote that never arrives (a timeout) counts as a no too.
+
+Nothing is ever half done: every participant commits, or every participant rolls back.
+
+The blocking problem
+1
+All three participants have voted yes.
+2
+Before sending the decision, the coordinator goes down.
+3
+The participants are in doubt: they promised to commit, so they can't abort on their own, but they don't know the decision, so they can't commit either.
+4
+So they wait, and their rows stay locked.
+5
+Meanwhile Asha, in Mumbai, tries to book a seat in the same cohort. The seat row is locked, so her request waits too, on a lock held by a dead transaction.
+That's why 2PC is called a blocking protocol: one failed coordinator can freeze every participant.
+
+Recovery comes from the coordinator's log: on restart it reads its log. Commit found → it sends it again. Nothing logged → abort.
+
+Fixing the blocking
+Three-phase commit adds an extra round to avoid blocking, but it assumes a well-behaved network, so it's rarely used in practice.
+The modern fix: make the coordinator survive failures. Replicate its log with consensus, Raft or Paxos (module 10). If the coordinator's leader goes down, another replica takes over with the same log and finishes the transaction.
+Google Spanner does exactly this: two-phase commit where every coordinator and participant is a Paxos group.
+The price of two-phase commit
+Even when nothing fails:
+
+Cost	Why
+Round trips	a prepare and a commit for every participant (prepare → vote, commit → ack), with disk writes on the way, before Lukas hears yes
+Locks	rows stay locked across the network for the whole protocol; other transactions wait, throughput drops
+Availability	every participant must be up; one down → nothing commits. In CAP terms 2PC is CP (module 10)
+Where it's used
+Inside one distributed database, across its own shards: Spanner and CockroachDB use it for cross-shard transactions, with every shard replicated by consensus.
+Across different databases and message brokers: the standard is XA transactions (JTA in Java). But XA is heavy and often unsupported by modern databases and brokers, so microservices usually avoid it.
+That's why module 8 used the outbox instead of 2PC between the database and Kafka.
+Sagas
+Across microservices, the usual answer is a saga: a sequence of local transactions, where each step has a compensating transaction that undoes it. Each step commits in its own service right away, and nothing stays locked across services.
+
+Step	Action	Compensation
+1	Reserve a seat	Release the seat
+2	Charge ₹499	Refund the charge
+3	Create enrollment	Cancel enrollment
+A compensation doesn't erase history. The charge still happened; the refund is a new transaction that undoes it in business terms.
+Running it: all steps succeed → done. One fails → run the compensations for the steps that already happened, in reverse order.
+Where it comes from: Hector Garcia-Molina and Kenneth Salem, 1987, for long-running database transactions.
+The catch: a saga gives up isolation, the I in ACID. Other users can see the steps in between.
+Orchestration
+A saga orchestrator is a state machine. It calls each step in order and saves the saga's state after every step (STARTED → SEAT_RESERVED → PAID → ENROLLED, or COMPENSATING → ABORTED).
+
+Run 1, the happy path: reserve the seat (done) → charge the card (done) → create the enrollment (done). The saga is complete; Lukas is enrolled.
+
+Run 2, step 3 fails: the enrollment service rejects it because the cohort was just closed.
+
+1
+The orchestrator starts compensating, newest first: refund the charge (step 2).
+2
+Then release the seat (step 1).
+3
+Lukas gets his ₹499 back, the seat goes back to the cohort, and the saga ends as aborted.
+Every state change is saved, so if the orchestrator itself restarts, it reads where it was and carries on.
+
+Choreography
+No orchestrator: each service listens for events (through an event broker) and does its part.
+
+text
+Copy
+Seat service      reserves a seat     → SeatReserved
+Payment service   charges the card    → PaymentCompleted
+Enrollment svc    creates enrollment  → EnrollmentCreated
+Failures are events too: the enrollment fails → EnrollmentFailed → the payment service refunds Lukas → PaymentRefunded → the seat service releases the seat → SeatReleased.
+
+Choreography	Orchestration
+Good	loosely coupled, no central service	the whole flow in one place: easy to follow, test and change
+Bad	the flow is scattered across services: hard to see, hard to change	one more service, and it knows every step
+Use for	short, simple flows	more than a few steps
+It's the same choreography vs orchestration choice from module 8.
+
+Making sagas reliable
+A saga is only as reliable as its steps. Five rules:
+
+1
+Local transaction + outbox (module 8): the change (charge ₹499) and the message (PaymentCompleted) are saved together, or not at all; a relay or CDC sends it to the next step. No lost step, no invented step.
+2
+Idempotent steps and compensations: messages arrive at least once. The charge uses the saga ID as its idempotency key, so a repeated ChargeCard never charges twice. Refunds and releases are idempotent too.
+3
+Retries with backoff, and timeouts (lesson 1): exponential backoff + jitter, and a timeout on every step so a saga never waits forever.
+4
+Compensations must succeed: a refund can't just give up (say the provider is down). Keep trying until it works; if it still can't, alert a human.
+5
+Know your pivot: the pivot transaction is the saga's point of no return.
+The pivot transaction
+Step	Kind
+check the cohort is open	compensatable
+reserve a seat	compensatable
+capture ₹499	PIVOT
+create enrollment	retriable
+send welcome email	retriable
+Steps before the pivot can be compensated. Steps after it must be retriable: tried again until they succeed, never undone.
+So check everything that can fail before the pivot (is the cohort open, is there a seat). After the money moves, creating the enrollment only has to keep trying.
+The missing isolation
+While Lukas's saga runs, Asha opens the cohort page. She sees his seat as taken and his name in the class list, even though his saga may still give the seat back. Or another saga reads a value this saga is about to compensate. These are the dirty reads (seeing work that may be undone) and lost updates (a compensation overwrites a change) from module 6, back again.
+
+Countermeasures:
+
+Countermeasure	How
+Semantic lock	the enrollment is created with status PENDING and only becomes ACTIVE when the saga finishes. Everyone else treats pending with care: Lukas can't watch lessons yet, and the class list doesn't show him
+Commutative updates	changes whose order doesn't matter, like seats − 1 / seats + 1, instead of "set seats = 29"
+Reorder the steps	put the step most likely to fail first: a seat reservation fails whenever the cohort fills up, so do it before the charge
+Watch out
+Some actions can't be undone at all: once the welcome email is sent, it's sent. Put them last, after the saga has succeeded.
+
+Three options, side by side
+Local ACID	Two-phase commit	Saga
+Atomicity	yes, rollback	yes, all vote then commit	yes, via compensations
+Isolation	yes	yes, locks held	none: in-between states visible
+Consistency	immediate	immediate	eventual
+Availability	one database	every participant must be up	tolerates failures, catches up
+Latency	lowest	round trips + lock waits	quick steps; whole saga: seconds or longer
+Complexity	built in	hard to operate	you write and test the compensations
+Typical use	one database	shards of one distributed DB	workflows across microservices
+How to choose
+1
+All the data in one database? A normal local ACID transaction: the simplest and the strongest.
+2
+One distributed SQL database, across shards? Its built-in transactions; it runs 2PC inside for you.
+3
+Across microservices, or a third-party API like a payment provider? A saga. The provider won't join your 2PC, but it does support refunds.
+4
+Best of all: can the data live together? If data always changes together, keep it in one service and one database. If seats and enrollments always change together, one enrollment service could own both tables and use one local transaction.
+Trade-offs
+Option	Buys	Pays with
+Two-phase commit	strong consistency	latency, locks, availability
+Sagas	availability, loose coupling	eventual consistency, no isolation
+Compensations aren't free	they are business logic	a refund may cost a fee, a cancelled enrollment needs an apology email; someone designs and tests each one
+Tip
+Every distributed transaction adds complexity. The cheapest distributed transaction is the one you designed away.
+
+In the real world
+Where	What
+Spanner, CockroachDB	2PC inside the database for cross-shard transactions, every participant replicated by consensus
+XA, JTA	still exist for databases + message brokers, but rare in microservices
+Workflow engines	Temporal, AWS Step Functions, Camunda: save every step's state durably for sagas
+Payment APIs	refunds, and voids for payments that were only authorized: ready-made compensations
+allcsvideos.com	enrollment is an orchestrated saga: seat → payment → enrollment
+The interview answer
+Say it in one sentence: enrollment spans payment, seats and enrollment services, so I'll use an orchestrated saga: reserve the seat, charge the card, then confirm the enrollment; each step is a local transaction with an outbox event and an idempotent compensation - release the seat, refund the charge - and the enrollment stays pending until the saga finishes.
+
+Expect follow-ups: what if the refund fails? Why not two-phase commit? And what do other users see while the saga runs?

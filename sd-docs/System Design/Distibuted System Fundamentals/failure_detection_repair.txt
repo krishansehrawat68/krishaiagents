@@ -1,0 +1,161 @@
+When a node goes quiet, the cluster must detect it (without a central monitor or a flood of messages) and repair what it missed. This lesson covers heartbeats and timeouts, gossip, smarter detectors (phi accrual, SWIM), and three repair tools: hinted handoff, read repair and Merkle-tree anti-entropy, plus replacing a node that's gone for good.
+
+Key idea
+You can't tell a slow node from a dead one, so every failure detector is a guess. Gossip spreads heartbeats and membership in about O(log N) rounds with no central monitor. Repair in layers: hinted handoff for short outages, read repair for hot keys, and Merkle-tree anti-entropy for everything else, finding the few differing ranges by comparing hashes top down.
+
+The hook: node C goes quiet
+Asha's watch progress is saved every few seconds to a key-value store on 8 nodes, A to H, on a consistent hash ring. Each key lives on 3 of them (N = 3): her key on A, B and C, the first 3 clockwise.
+Node C stops answering; requests to it just hang. Is C dead, frozen in a long GC pause, or fine with a broken network between you? From outside, all three look the same: silence.
+Declare it dead too fast, and you move its data for nothing; it might be back in 2 seconds.
+Wait too long, and requests keep timing out on a node that really is gone.
+While C is away it misses writes (Asha's newest progress never reached it). Something has to repair that.
+Intuition: hiking in fog
+Hikers in fog	Distributed system
+Every few minutes each friend calls out "I'm here"	heartbeat
+You can't hear the back, but your neighbour says "I haven't heard from Chirag in a while", and it spreads like a rumour	gossip
+Chirag only stopped to tie his shoe; Divya wrote down the directions he missed and hands him her notes	hinted handoff
+At camp, everyone compares notebooks page by page to find anything missing	anti-entropy with Merkle trees
+Heartbeats and timeouts
+1
+Every second, node C sends a tiny message to a monitor: "I'm alive", just its name and a counter.
+2
+The monitor remembers when it last heard from each node. The timeout is 5 seconds.
+3
+C goes quiet: 1, 2, 3, 4, 5 seconds, no heartbeat. C is marked suspect, not dead. The monitor only knows it stopped hearing from C.
+Picking the timeout is a trade-off:
+
+Timeout	Pro	Con
+Short (1 s)	real failures noticed fast	a 2-second GC pause or network hiccup looks like a death: a false positive. The cluster starts moving C's data, then C comes right back
+Long (30 s)	false positives are rare	a node that really failed keeps getting requests for 30 seconds
+Watch out
+The fundamental truth: in an asynchronous network, where a message can be delayed for any amount of time, you cannot tell a slow node from a dead one. Every failure detector is making a guess; the only question is how good the guess is.
+
+Who collects the heartbeats?
+Option	Pro	Con
+One central monitor	simple	a single point of failure: if it goes down, nobody detects anything. Worse, if it's cut off from healthy nodes, it declares them all dead
+All-to-all	no single point of failure	each of N nodes sends to N − 1 others: O(N²). 8 nodes → 8 × 7 = 56 messages/s (fine); 100 nodes → 100 × 99 = 9,900 messages/s, growing with the square
+You want no central monitor and far fewer messages. That's gossip.
+
+Gossip
+The membership table: every node keeps one row per node: its heartbeat counter and the local time that counter last went up.
+
+1
+Each node bumps its own counter every second (A: 41 → 42).
+2
+Every second, each node picks a few random peers (1 to 3) and sends them its whole table.
+3
+The receiver merges row by row: the higher counter wins, because it's newer news. B's table says C's counter is 37; A only had 35, so A takes 37 and resets C's last-updated time.
+How fast news spreads (16 nodes):
+
+Round	Nodes that know
+start	1
+1	2
+2	4
+3	8
+4	16
+The informed group roughly doubles each round, so news reaches everyone in about O(log N) rounds: log₂ 16 = 4. Random picks sometimes hit nodes that already know, so in practice it takes a few more.
+Even with 1,000 nodes, that's only around 10 rounds, and each node still sends just a few messages per second.
+Detection with gossip:
+
+C has failed, so its counter stops at 37. Every table still says 37, and the last-updated time keeps getting older.
+After a timeout with no increase, a node marks C suspect; after a longer one, dead. That verdict spreads by gossip too.
+No central monitor to lose and only a few messages per node per second: that's why gossip scales to thousands of nodes.
+
+Smarter detectors
+A fixed timeout treats every network the same.
+
+Phi accrual failure detector
+Outputs a suspicion level, phi, instead of yes or no.
+It learns from history: if C's heartbeats usually arrive every 1 second, give or take a little, a 2-second gap is unusual and a 10-second gap is extremely unusual.
+Phi rises the longer the silence lasts compared with what's normal. Cross a threshold, say 8, and the node is treated as down.
+On a jittery network, normal gaps vary more, so phi grows more slowly: it adapts. Cassandra uses this detector.
+SWIM
+1
+Node A pings C directly. No reply? A doesn't give up yet.
+2
+A asks 2 other nodes (E and G) to ping C on its behalf. If either reaches C, the problem was only the path between A and C.
+3
+Only if no node gets an answer is C marked suspect.
+Indirect pings cut false positives, and the verdict spreads by gossip.
+
+Repair 1: hinted handoff
+Detection says C is down, but writes keep coming. Asha saves her progress: lesson 7, minute 12. The key's home replicas are A, B and C, and C is unreachable.
+
+1
+With a sloppy quorum (last lesson), the write goes to the next healthy node clockwise: D.
+2
+D stores it with a hint: "this belongs to C". The write succeeds and Asha sees "saved".
+3
+D keeps hints apart from its own data. More writes for C pile up the same way: D now holds 3 hints.
+4
+A few minutes later C comes back. D learns it through gossip: C's heartbeat counter is rising again.
+5
+D sends the hinted writes to C, one by one. C applies them and catches up.
+6
+Once C confirms, D deletes the hints. Nothing was lost, and C never needed a full copy of anything.
+Limits:
+
+Hints can't pile up forever. By default, Cassandra stops collecting hints for a node once it has been down for 3 hours; after that, something else must repair it.
+A hint lives on one node. If D fails before handing it off, that hint is gone. Hinted handoff is a fast path, not a guarantee.
+Repair 2: read repair
+Say one of C's hints was lost, so C still has minute 9. Asha opens the app on her laptop, and the coordinator asks B and C.
+B answers minute 12; C answers minute 9 with an older version.
+The coordinator returns minute 12 to Asha and writes it back to C on the spot.
+Cheap, because the read was happening anyway. But it only fixes keys someone reads: a cold key, like a lesson Asha finished last year, can stay stale for months.
+
+Repair 3: anti-entropy with Merkle trees
+A background job that compares two replicas and fixes every difference.
+
+The problem is size: B and C share millions of keys. Sending them all just to compare would be enormous, and most already match. You need to find the few that don't while sending as little as possible.
+Building a Merkle tree (a tree of hashes)
+1
+Split the key range into buckets: here 8 buckets, 0 to 7.
+2
+Each leaf is the hash of all the keys in its bucket.
+3
+Each parent is the hash of its 2 children, and so on up to the root: one hash that summarizes every key.
+Change one key anywhere, and its leaf hash changes, and so does every hash above it, up to the root.
+
+Comparing two trees, top down
+B and C each build a tree over the same ranges.
+
+1
+Compare the roots. Equal → in sync, one comparison, done. Here they differ.
+2
+Compare the 2 children. The left matches, so skip that whole half. The right differs.
+3
+Go down the right side. Again one child matches and one differs.
+4
+At the bottom: only bucket 5 differs. Only its keys are sent, and C is repaired.
+You went down 3 levels instead of checking all 8 buckets: log₂ 8. With a million buckets, it would be about 20 levels.
+
+Costs:
+
+Building the trees: each node reads and hashes its data, using disk and CPU. In Cassandra that's what nodetool repair does, and operators run it regularly.
+Trees go stale: build them too rarely and differences linger; too often and repair competes with real traffic.
+The three repair tools together
+Tool	Fixes	When	Cost
+Hinted handoff	short outages	the moment the node returns	low: only the missed writes move
+Read repair	hot keys	at read time	almost free, but cold keys are missed
+Anti-entropy	everything	periodically, in the background	high: hashes all the data on every run (the safety net)
+Together: fast fixes for the common case, and a full sweep for whatever slips through.
+
+Replacing a node for good
+Sometimes C isn't coming back: its disk has failed for good. A new node takes C's old place on the ring.
+It starts empty, and the other replicas of C's key ranges stream their copies to it: bootstrapping.
+When streaming finishes, gossip spreads the new ownership (the consistent hashing lesson), and the new node starts serving.
+The hard part is telling temporary from permanent. Moving a node's data is a lot of work: do it for a 2-minute reboot, and you've wasted hours of network traffic.
+So many systems don't move data automatically: gossip marks the node down, hints cover the gap, and an operator decides when it's really gone.
+Trade-offs
+Trade-off	One side	Other side
+Detection speed vs false positives	short timeout: failures caught fast, slow nodes look dead	long timeout: fewer mistakes, dead nodes linger
+Repair bandwidth vs staleness	repair often: spends disk and network	repair rarely: stale copies linger
+Complexity	four moving parts (gossip, hints, read repair, Merkle trees) to tune and debug	one small cluster with one leader may not need any of them
+In the real world
+Amazon Dynamo (2007) combined them: gossip-based membership, hinted handoff, Merkle-tree anti-entropy.
+Cassandra: gossip, phi accrual, hinted handoff, read repair, Merkle-tree repair.
+HashiCorp Consul and Serf: track cluster members with a gossip protocol based on SWIM.
+Kubernetes liveness probes: heartbeat-style checks; a container that stops answering its probe is restarted.
+Your platform: the watch-progress store on 8 nodes, gossip every second, hints for short outages, a weekly Merkle-tree repair.
+Tip
+The interview answer in one sentence: nodes gossip heartbeats every second so membership spreads without a central monitor; if a replica is unreachable, a neighbour stores hinted writes and hands them back when it returns, read repair fixes hot keys, and a periodic Merkle-tree anti-entropy job reconciles everything else. Expect follow-ups: avoiding false positives, how long to keep hints, and who decides a node is gone for good.

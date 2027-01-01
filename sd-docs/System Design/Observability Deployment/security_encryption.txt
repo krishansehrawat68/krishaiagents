@@ -1,0 +1,209 @@
+hree incidents in one week at allcsvideos.com - a leaked secret, data readable at rest, and a flood of traffic - each need their own defense. This lesson covers the security mindset, encryption in transit and at rest (with envelope encryption), secrets management, DDoS protection in layers, and four other common risks.
+
+Key idea
+Lock the data, guard the keys, absorb the flood. Use TLS in transit and mutual TLS inside; encrypt at rest with envelope encryption, so master keys never leave the KMS; keep secrets out of code, git and logs by using a secrets manager with short-lived credentials (and if one leaks: revoke first, then rotate); and stop floods in layers at the edge, before they reach a hidden origin.
+
+The hook: one bad week
+The site holds student emails, payment tokens and private course videos.
+
+Day	Incident	What went wrong
+Monday	Priya, a backend engineer, pushes a config file to a public GitHub repo with the production database password inside	bots scan public repos around the clock; a leaked password is often found within minutes, and someone logs in
+Wednesday	an old backup disk goes missing from a data center	every student's data on it, in plain text: anyone who plugs it in reads every email and address
+Friday	launch day: a botnet floods the site with 2 million requests per second	the servers drown; real students can't even load the page
+A leaked secret, data readable at rest, and a flood: each one needs its own defense.
+
+Intuition: how a bank protects money
+In the bank	Defense
+Cash between branches travels in an armored truck: nobody can grab it on the road	encryption in transit
+Money sits in a locked safe: steal the whole safe and you still can't open it	encryption at rest
+The safe's key isn't taped to the door; the manager keeps it in a separate key vault, with a log of who took it	secrets and key management
+On match day, a stadium puts crowd barriers at the gates, so a stampede never reaches the seats	DDoS protection
+A security mindset
+Defense in depth: no single lock is perfect, so stack layers. If one fails, the next still holds.
+Least privilege: every person and service gets only the access it needs. The video service can read videos; it can't touch payments.
+Zero trust: never trust a request just because it comes from inside your network. Every call proves who it is, like mutual TLS (module 12).
+Threat modeling: before building defenses, ask what are we protecting, and from whom? For allcsvideos.com: student data, payment tokens and paid videos, from leaked credentials, stolen disks, attackers on the network and floods of traffic.
+The STRIDE checklist
+A popular checklist of threats: Spoofing, Tampering, Repudiation, Information disclosure, Denial of service, Elevation of privilege. The week fits right in:
+
+Incident	STRIDE threat
+Monday's leaked password	Spoofing: attackers can pose as your app
+Wednesday's stolen disk	Information disclosure
+Friday's flood	Denial of service
+Defense one: encryption in transit
+Every byte that crosses a network should be encrypted.
+
+For browsers and apps, that's HTTPS = HTTP over TLS (module 3): confidentiality (nobody can read it), integrity (nobody can change it), and proof of the server's identity (it really is allcsvideos.com).
+The gap: when Asha types allcsvideos.com, the very first request can go out as plain http:// before the redirect. On café Wi-Fi, an attacker can hijack it.
+HSTS closes it: the server sends a Strict-Transport-Security header with max-age=31536000 seconds (one year). Until then, the browser uses only HTTPS for this site.
+Sites can also join the browsers' preload list, so even the very first visit is HTTPS.
+Inside the network: TLS usually ends at the load balancer. Service-to-service traffic behind it needs encryption too: mutual TLS, where both sides show certificates, so every call is encrypted and every service knows exactly who is calling.
+
+Certificates expire:
+
+Let's Encrypt certificates last 90 days, and they're getting shorter. A missed renewal means a full-page browser warning for students.
+Never renew by hand. Clients like certbot, or AWS Certificate Manager, renew automatically. Inside the mesh, certificates often rotate every 24 hours.
+Defense two: encryption at rest
+Data sitting on a disk should be useless without a key (remember Wednesday's backup disk).
+
+Layer	What it encrypts	Notes
+Disk / volume encryption	the whole disk under the database	like an encrypted laptop
+Transparent database encryption (TDE)	the database's own files and backups	the app doesn't change a line
+Server-side encryption (SSE) in object storage	every video in the bucket as it's stored	module 9
+Application-level encryption	the most sensitive fields, like an instructor's tax_id	the app encrypts before saving; the database only sees ciphertext (kQpZrT…wXe=)
+The first three stop stolen disks and lost backups, but anyone who can query the database still sees plain values. Application-level encryption keeps tax_id ciphertext even to a query.
+The data itself is encrypted with AES-256: a fast, symmetric cipher with one 256-bit key.
+The hard question: where do you keep that key?
+
+Envelope encryption
+Two bad answers:
+
+Key next to the data: a thief takes both.
+One master key for everything: rotating it means re-encrypting terabytes.
+The answer is envelope encryption, with two keys:
+
+Key	Role	Where it lives
+DEK (data key)	encrypts the data itself; each record can have its own	stored encrypted, right next to the record
+KEK (key encryption key, master key)	encrypts the data keys	in a key management service (KMS), often inside a hardware security module (HSM). It never leaves
+Write:
+
+1
+The app asks KMS for a new data key. KMS returns it twice: once plain, once encrypted under the master key.
+2
+The app encrypts Asha's record with the plain data key.
+3
+It throws the plain key away.
+4
+It stores the encrypted data key next to the encrypted record: the record is the letter, and the locked key is sealed in the envelope with it.
+Read:
+
+1
+The app sends the locked data key to KMS.
+2
+KMS checks the app's identity, decrypts the data key, and sends it back.
+3
+The app decrypts the record in memory.
+4
+It drops the plain key again.
+Why bother?
+
+The master key never leaves the KMS and its HSM. A stolen disk holds only locked keys.
+Rotation is cheap: a new master key only means re-wrapping the small data keys. The terabytes of data stay as they are.
+Every decrypt is a KMS call, so it's logged: you see exactly which service read which data, and when.
+Some data should never be reversible
+Passwords: hash them, don't encrypt them (bcrypt or Argon2, lesson 2). Anyone with the key can undo encryption; a slow hash can't be undone.
+Card numbers: don't store them at all. The payment provider keeps Lukas's card and gives you a token. A stolen token is useless anywhere else. That shrinks your PCI DSS scope (the strict security standard for anyone who stores or handles card data).
+Rotate keys on a schedule (say once a year), and right away if one might be exposed.
+Crypto-shredding: give each student their own data key. When Asha deletes her account, delete her key: every copy of her data, even in old backups, becomes unreadable noise. No backup hunting.
+Defense three: secrets management
+A secret is anything that grants access: database passwords, API keys, JWT signing keys, TLS private keys.
+
+The classic mistakes
+Mistake	Example	Why it hurts
+Hard-coded in source	password = "purple-falcon"	in every copy of the code
+Committed to git	git rm config.yml later	still in the history, and in every clone
+Plain .env files	DB_PASSWORD=purple-falcon	copied onto laptops, pasted into chat
+Printed in logs	INFO connect db pass=purple-falcon	never log secrets; mask them before they're written (lesson 1)
+Each one spreads the secret to places you can't control, and can't clean up.
+
+A secrets manager
+HashiCorp Vault, AWS Secrets Manager or GCP Secret Manager:
+
+One central, encrypted store. Secrets live there and nowhere else.
+Access by identity: the payments service proves who it is and reads only its own secrets (payments/db). The video service asking for them is denied. That's least privilege.
+An audit log of every read: which service, which secret, when.
+Scheduled rotation: changes the database password and the stored value together.
+Dynamic credentials: Vault creates a brand-new database user just for payments (payments_app), valid for 1 hour. When the hour is up, Vault deletes it. A leaked credential simply expires.
+Inject at runtime, never baked into the image: the platform mounts secrets as a file, or sets environment variables when the container starts.
+
+Watch out
+A Kubernetes Secret is by default only base64-encoded, not encrypted: anyone who can read etcd can decode it. Turn on encryption at rest for Secrets with a KMS key, limit who can read them, or sync them in from Vault.
+
+Cleaning up Monday's leak
+1
+Revoke: disable the leaked password right now. Deleting the commit doesn't help; it's already been copied.
+2
+Rotate: create a new password and roll it out to the services that need it.
+3
+Check the audit logs: did anyone use the old password while it was exposed? (One unknown login.)
+4
+Move it into Vault: payments now gets short-lived credentials; no password sits in the repo.
+5
+Secret scanning: GitHub push protection plus a scanner in the CI pipeline check every push for anything that looks like a key. A month later, someone tries to push a cloud access key: the push is blocked and the key never reaches the repo.
+Revoke first, then rotate, then make the same leak impossible to repeat.
+
+Defense four: DDoS protection
+A distributed denial of service attack uses thousands of machines, often a botnet of hacked devices, to bury you in traffic.
+
+Kind	Layer	How it works
+Volumetric	L3 / L4	fills your pipe, like UDP floods; measured in gigabits, even terabits per second
+Reflection and amplification	(volumetric)	small queries to open servers like DNS, with your address forged as the sender; each server sends a much bigger reply to you
+Protocol	L4	exhausts connection state: a SYN flood starts millions of TCP handshakes and never finishes them, so half-open connections pile up
+Application	L7	looks like real HTTP requests hitting expensive endpoints like GET /search?q=…: cheap to send, costly to answer
+Friday's flood was layer 7: 2 million requests per second, many of them hitting search.
+
+Filter the flood in layers
+No single server can stop that, so you filter from the outside in.
+
+text
+Copy
+Botnet + real students
+  → 1 Anycast edge → 2 DDoS scrubbing → 3 WAF
+  → 4 Rate limits → 5 Origin (only accepts CDN traffic)
+1
+Anycast edge: every point of presence announces the same IP address, so the flood spreads across hundreds of PoPs, like the CDN in module 5.
+2
+DDoS scrubbing: Cloudflare, AWS Shield, Akamai drop the volumetric junk (UDP and SYN floods) before it reaches you.
+3
+WAF (web application firewall): rules block bad patterns (the OWASP attacks) and known bad bots. Suspicious clients get a challenge, like a CAPTCHA: real browsers pass, simple bots don't.
+4
+Rate limits per IP address and per API key, at the edge and the gateway (module 11).
+5
+Origin: load shedding and autoscaling (module 11). Whatever still gets through is served, or politely turned away.
+Hide the origin: it accepts traffic only from the CDN's addresses, so attackers can't go around the edge.
+Cache everything you can, so most requests end at the edge.
+Expensive endpoints require login, or get much stricter limits.
+Friday, replayed: 2,000,000 requests/s hit the edge; about 4,000/s reach your servers, and they're mostly real students.
+
+Four more common risks
+Risk	The attack	The fix
+SQL injection	user input glued into a query rewrites it	parameterized queries: input is always data, never code
+Cross-site scripting (XSS)	a script hidden in a course review runs in other students' browsers	escape all output, add a Content Security Policy
+Server-side request forgery (SSRF)	your server fetches a URL the attacker chose: an internal admin page, or the cloud metadata service	allow-list the destinations
+Vulnerable dependencies	most of your code is open-source libraries	scan them, patch fast, pin versions: supply-chain security
+The OWASP Top 10 is the standard checklist for risks like these: walk through it before every launch.
+
+Security for allcsvideos.com
+text
+Copy
+Asha's phone → TLS + HSTS → CDN (WAF, DDoS) → Gateway → Services
+Gateway: token + rate limit    Services: mutual TLS between them
+Storage: encrypted at rest, envelope keys from KMS
+Vault: short-lived credentials    Audit logs → alerts
+1
+Edge: a CDN with a WAF and DDoS protection. Floods and bad patterns stop here.
+2
+Every connection from Asha's phone is TLS, with HSTS.
+3
+The gateway checks her token and her rate limit.
+4
+Between services: mutual TLS.
+5
+Databases and video storage are encrypted at rest, with envelope keys from KMS.
+6
+Services fetch short-lived credentials from Vault. No secrets in code.
+7
+Audit logs record every key use and secret access, feeding the alerts from lesson 1.
+Every layer assumes the one before it can fail.
+
+The trade-offs
+Latency: TLS handshakes add round trips, and a KMS call on every read would add milliseconds. Reuse connections, and cache data keys for a few minutes.
+Cost: edge protection, WAF rules and KMS calls cost money. A launch-day outage costs far more.
+Developer friction: Vault, scanning and reviews slow the team a little. Good defaults and automation keep that small.
+Nothing is 100% secure: assume something gets through. Detection and response matter: audit logs, alerts and a practiced plan (lesson 1).
+In the real world
+Area	What
+DDoS at the edge	the largest reported attacks, in terabits per second, were absorbed by big edge networks: Cloudflare, AWS Shield, Google Cloud Armor, Akamai
+Cloud KMS	AWS KMS, Google Cloud KMS, Azure Key Vault all use envelope encryption
+Leaked credentials	including keys pushed to public repos: one of the most common ways breaches begin
+GitHub secret scanning	scans public repos for known key formats and aler

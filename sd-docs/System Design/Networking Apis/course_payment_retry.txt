@@ -1,0 +1,181 @@
+What to build
+Every response has x-request-id. Every error is {"error": {code, message, requestId}}.
+POST /v1/payments needs a token and an Idempotency-Key. A good payment is 201 with one gateway.charge.
+The same key and body replays the saved response. A different body is 422. A call still running is 409.
+GatewayDown gives 503 with Retry-After and frees the key. Keys expire after 24 hours.
+GET /v1/courses/<id>/reviews pages with an opaque cursor over (time, id). A bad cursor is 400.
+Reviews can be posted (201) and deleted (204).
+
+1. handle makes a request id and dispatches by path. 2. A payment checks (student, key) first: expired, different body, in progress, or replay. 3. It saves an in-progress record, calls the gateway once, and deletes the record on GatewayDown. 4. Reviews are filtered below the decoded cursor.
+
+Payments: O(1) per request. Reviews: O(n log n) here because the list is sorted in memory; with an index on (course_id, time, id) the database jumps to the cursor, so every page costs O(log n + limit)
+api.py
+Python
+Copy
+
+"""The course store API, v1: honest status codes, one error shape,
+idempotent payments and cursor pagination."""
+import base64
+import binascii
+import json
+ 
+from store import Store
+from web import FakeClock, FakeGateway, GatewayDown, Response
+ 
+KEY_TTL = 24 * 3600  # keep idempotency keys for a day
+MAX_LIMIT = 50
+ 
+ 
+class CourseStoreAPI:
+    def __init__(self, store: Store, gateway: FakeGateway, clock: FakeClock) -> None:
+        self.store, self.gateway, self.clock = store, gateway, clock
+ 
+    # ---- helpers -------------------------------------------------------
+    def _reply(self, status: int, body: dict | None, rid: str, headers: dict | None = None) -> Response:
+        return Response(status, {"x-request-id": rid, **(headers or {})}, body)
+ 
+    def _error(self, status: int, code: str, message: str, rid: str,
+               details: list | None = None, headers: dict | None = None) -> Response:
+        err = {"code": code, "message": message, "requestId": rid}
+        if details:
+            err["details"] = details
+        return self._reply(status, {"error": err}, rid, headers)
+ 
+    def _user(self, headers: dict) -> str | None:
+        scheme, _, token = headers.get("authorization", "").partition(" ")
+        return self.store.tokens.get(token) if scheme == "Bearer" else None
+ 
+    # ---- routing -------------------------------------------------------
+    def handle(self, method: str, path: str, headers: dict | None = None,
+               body: dict | None = None, query: dict | None = None) -> Response:
+        headers = {k.lower(): v for k, v in (headers or {}).items()}
+        query = query or {}
+        rid = self.store.new_id("req")
+        parts = path.strip("/").split("/")
+        if parts[:1] != ["v1"]:
+            return self._error(404, "NOT_FOUND", "No such endpoint.", rid)
+        parts = parts[1:]
+        if parts == ["payments"] and method == "POST":
+            return self._pay(headers, body, rid)
+        if len(parts) == 2 and parts[0] == "payments" and method == "GET":
+            return self._get_payment(headers, parts[1], rid)
+        if len(parts) == 3 and parts[0] == "courses" and parts[2] == "reviews" and parts[1].isdigit():
+            if method == "GET":
+                return self._list_reviews(int(parts[1]), query, rid)
+            if method == "POST":
+                return self._add_review(headers, int(parts[1]), body, rid)
+        if len(parts) == 2 and parts[0] == "reviews" and parts[1].isdigit() and method == "DELETE":
+            if int(parts[1]) not in self.store.reviews:
+                return self._error(404, "REVIEW_NOT_FOUND", "There is no such review.", rid)
+            self.store.delete_review(int(parts[1]))
+            return self._reply(204, None, rid)
+        return self._error(404, "NOT_FOUND", "No such endpoint.", rid)
+
+ 
+    # ---- payments ------------------------------------------------------
+    def _pay(self, headers: dict, body: dict | None, rid: str) -> Response:
+        user = self._user(headers)
+        if user is None:
+            return self._error(401, "UNAUTHORIZED", "Send a valid Bearer token.", rid)
+        key = headers.get("idempotency-key")
+        if not key:
+            return self._error(400, "IDEMPOTENCY_KEY_REQUIRED", "Send an Idempotency-Key header.", rid)
+        fingerprint = json.dumps(body, sort_keys=True)
+        slot = (user, key)
+        entry = self.store.idempotency.get(slot)
+        if entry and self.clock() - entry["at"] >= KEY_TTL:
+            del self.store.idempotency[slot]  # expired: the key is free again
+            entry = None
+        if entry:
+            if entry["fingerprint"] != fingerprint:
+                return self._error(422, "IDEMPOTENCY_KEY_REUSED", "This key was used with a different body.", rid)
+            if entry["response"] is None:
+                return self._error(409, "REQUEST_IN_PROGRESS", "The first request with this key is still running.", rid)
+            return entry["response"]  # replay: no second charge
+ 
+        problems = self._check_payment(body)
+        if problems:
+            return self._error(422, "VALIDATION_FAILED", "The payment is not valid.", rid, problems)
+        self.store.idempotency[slot] = {"fingerprint": fingerprint, "at": self.clock(), "response": None}
+        try:
+            charge_id = self.gateway.charge(user, body["courseId"], body["amount"])
+        except GatewayDown:
+            del self.store.idempotency[slot]  # nothing was charged, so a retry may try again
+            return self._error(503, "GATEWAY_UNAVAILABLE", "Payments are down. Try again soon.", rid,
+                               headers={"retry-after": "2"})
+        payment_id = self.store.new_id("pay")
+        payment = {"paymentId": payment_id, "courseId": body["courseId"], "amount": body["amount"],
+                   "status": "paid", "chargeId": charge_id}
+        self.store.payments[payment_id] = {**payment, "student": user}
+        response = self._reply(201, payment, rid, {"location": f"/v1/payments/{payment_id}"})
+        self.store.idempotency[slot]["response"] = response
+        return response
+ 
+    def _check_payment(self, body: dict | None) -> list[dict]:
+        if not isinstance(body, dict):
+            return [{"field": "body", "issue": "must be a JSON object"}]
+        course = self.store.courses.get(body.get("courseId")) if type(body.get("courseId")) is int else None
+        if course is None:
+            return [{"field": "courseId", "issue": "no such course"}]
+        if body.get("amount") != course["price"] or type(body.get("amount")) is not int:
+            return [{"field": "amount", "issue": f"must be {course['price']}"}]
+        return []
+ 
+    def _get_payment(self, headers: dict, payment_id: str, rid: str) -> Response:
+        user = self._user(headers)
+        if user is None:
+            return self._error(401, "UNAUTHORIZED", "Send a valid Bearer token.", rid)
+        payment = self.store.payments.get(payment_id)
+        if payment is None or payment["student"] != user:
+            return self._error(404, "PAYMENT_NOT_FOUND", "There is no such payment.", rid)
+        return self._reply(200, {k: v for k, v in payment.items() if k != "student"}, rid)
+ 
+    # ---- reviews -------------------------------------------------------
+    def _list_reviews(self, course_id: int, query: dict, rid: str) -> Response:
+        if course_id not in self.store.courses:
+            return self._error(404, "COURSE_NOT_FOUND", "There is no such course.", rid)
+        raw_limit = query.get("limit", "20")
+        if not str(raw_limit).isdigit() or not 1 <= int(raw_limit) <= MAX_LIMIT:
+            return self._error(422, "VALIDATION_FAILED", "limit is out of range.", rid,
+                               [{"field": "limit", "issue": f"must be 1 to {MAX_LIMIT}"}])
+        limit = int(raw_limit)
+        after = None
+        if query.get("cursor"):
+            after = decode_cursor(query["cursor"])
+            if after is None:
+                return self._error(400, "INVALID_CURSOR", "Send back the nextCursor you were given.", rid)
+        rows = sorted((r for r in self.store.reviews.values() if r.course_id == course_id),
+                      key=lambda r: (r.time, r.id), reverse=True)
+        if after is not None:
+            rows = [r for r in rows if (r.time, r.id) < after]  # strictly after the last one seen
+        page = rows[:limit]
+        next_cursor = encode_cursor(page[-1].time, page[-1].id) if len(rows) > limit else None
+        items = [{"id": r.id, "text": r.text, "time": r.time} for r in page]
+        return self._reply(200, {"items": items, "nextCursor": next_cursor}, rid)
+ 
+    def _add_review(self, headers: dict, course_id: int, body: dict | None, rid: str) -> Response:
+        if self._user(headers) is None:
+            return self._error(401, "UNAUTHORIZED", "Send a valid Bearer token.", rid)
+        if course_id not in self.store.courses:
+            return self._error(404, "COURSE_NOT_FOUND", "There is no such course.", rid)
+        text = body.get("text") if isinstance(body, dict) else None
+        if not isinstance(text, str) or not text.strip():
+            return self._error(422, "VALIDATION_FAILED", "A review needs text.", rid,
+                               [{"field": "text", "issue": "must not be empty"}])
+        review = self.store.add_review(course_id, self.clock(), text.strip())
+        return self._reply(201, {"id": review.id, "text": review.text, "time": review.time}, rid,
+                           {"location": f"/v1/reviews/{review.id}"})
+ 
+ 
+def encode_cursor(time: float, review_id: int) -> str:
+    return base64.urlsafe_b64encode(json.dumps([time, review_id]).encode()).decode()
+ 
+ 
+def decode_cursor(cursor: str) -> tuple[float, int] | None:
+    try:
+        time, review_id = json.loads(base64.urlsafe_b64decode(cursor.encode()))
+    except (ValueError, TypeError, binascii.Error):
+        return None
+    if not isinstance(time, (int, float)) or type(review_id) is not int:
+        return None
+    return (time, review_id)

@@ -1,0 +1,175 @@
+Bugs that appear only under load, and never in your tests, come from threads that share memory. This lesson covers threads, race conditions, locks (synchronized, ReentrantLock), atomics, deadlock and how to test for all of it, in Java.
+
+Key idea
+Threads share the heap, so shared mutable state like seatsLeft races in two ways: read, modify, write and check, then act. Make the check and the update one atomic step (a lock or a compare-and-set loop), keep critical sections tiny with no I/O inside, take multiple locks in one fixed order, and across servers let the database guard the count.
+
+The hook: an oversold cohort
+7 p.m. at allcsvideos.com: the live System Design cohort opens with 30 seats.
+1,000 students click Enroll in the same second. Each request runs on its own thread, and every thread runs the same code: if seatsLeft > 0, then seatsLeft--.
+In testing (one student at a time) it was perfect: 30 enrolled, 0 left.
+Tonight the cohort ends with 33 students and seatsLeft says −2. Lukas reruns the load test: 31 students. A different wrong answer on every run.
+Intuition: three everyday pictures
+Picture	What happens	Concept
+One whiteboard, two editors	Asha and Lukas both read 5 seats, each writes 4. Two seats were taken, the board went down by one	Race condition: an update is lost
+One bathroom key	Priya holds the key and goes in. Rahul and Meera wait until she hands it back	Lock: one at a time, the rest wait
+A one-lane bridge	Two drivers meet in the middle, each waits for the other to back up	Deadlock: each waits for the other, forever
+Processes and threads
+A running program is a process. The OS gives each process its own memory, and one process can't see into another's.
+Inside a process you run many threads. Each thread has its own stack (local variables, method calls).
+All threads share the same heap, where the objects live (the Course object and its seatsLeft). Sharing makes handing data between threads fast and simple, and it is where every bug in this lesson comes from.
+Why threads at all?
+
+1
+A machine has several CPU cores, and threads keep them all busy at once.
+2
+A server spends most of its time waiting on I/O (the database, the network). While one thread waits, the others keep serving students.
+In Java: the work goes in a Runnable, usually a lambda (Runnable is the command pattern from lesson 3). Wrap it in a Thread. t1.start() launches it alongside the main thread, and t1.join() makes the caller wait until it finishes.
+
+The scheduler decides which thread runs. With more threads than cores, it gives each one a short time slice, then switches: a context switch, which can happen between any two steps.
+Java 21 virtual threads are very cheap threads managed by the JVM, so you can run millions of them for I/O-heavy work. The sharing rules in this lesson still apply.
+Race conditions
+A race condition means the result depends on timing: on how the steps of two threads happen to interleave.
+
+Race 1: read, modify, write
+seatsLeft-- looks like one step, but the CPU does three:
+
+1
+read: tmp = seatsLeft
+2
+modify: tmp = tmp - 1
+3
+write: seatsLeft = tmp
+With 1 seat left:
+
+Step	T1 · Asha	T2 · Rahul	seatsLeft
+1	read → 1		1
+2		read → 1 (the scheduler switched)	1
+3	write 0		0
+4		write 0	0
+Two students got the last seat, but the count went down once. One update is lost. It is the lost update from Module 19 (two transactions in a database), but here it is two threads in one JVM's memory.
+
+Race 2: check, then act
+Even if the decrement were atomic, the check and the decrement are still two steps:
+
+Step	T1 · Asha	T2 · Rahul	seatsLeft
+1	check 1 > 0 ✓		1
+2		check 1 > 0 ✓	1
+3	seatsLeft-- → 0		0
+4		seatsLeft-- → −1	−1
+Both students are in. The check and the act must be one atomic step, with nothing in between.
+
+Problem 3: visibility
+Each core has its own cache, so one thread's write can sit there while another thread keeps reading an old value. Lukas closes enrollment by setting open = false. Without volatile, a worker thread may never see the change and keep enrolling students.
+
+Mark the field volatile and every write becomes visible to every thread that reads it next.
+But volatile fixes visibility only, not atomicity. A volatile counter's count-- is still three steps, and it still races.
+Fixing it with locks
+A lock gives mutual exclusion: while one thread holds it, every other thread that wants it must wait.
+
+synchronized
+Add synchronized to reserveSeat() and the whole method becomes a critical section.
+
+Every Java object has a built-in lock: its intrinsic lock, or monitor (one per object).
+A synchronized method takes this course's lock on entry and releases it on exit, even if it throws.
+Replay the race: T1 (Asha) takes the lock, checks, decrements 1 → 0 and unlocks. T2 (Rahul) arrived meanwhile, so it was blocked, waiting. When it gets the lock it sees 0 and returns false. No oversell. With 1,000 threads, they queue for the lock and go through one at a time: exactly 30 enrolled, 0 seats left.
+
+A synchronized block on a private lock object protects only the lines inside it. Why not lock on this? Any caller holding the course could lock it too, and stall you. A private lock means outside code can't grab it.
+
+synchronized also fixes visibility: T1 writes inside the block → T1 releases the lock → T2 takes the same lock → T2 sees every write.
+
+ReentrantLock
+For more control, java.util.concurrent has ReentrantLock.
+
+Call lock(), then always unlock() in a try / finally. Forget the finally and let an exception escape, and the lock is never released: every other thread waits forever.
+Re-entrant: the thread that holds it can take it again, for example when one locked method calls another. synchronized is re-entrant too.
+tryLock with a timeout is the big extra: wait at most 100 milliseconds, and if there's no lock, give up and ask the student to try again.
+It can also be fair (the longest waiter gets it first), and a waiting thread can be interrupted (lockInterruptibly()).
+Atomics and small critical sections
+For a single counter, AtomicInteger is lighter than a lock. It is built on the CPU's compare-and-set (CAS) instruction: if the value is still what I read, swap in the new one. If someone changed it, fail and tell me.
+
+The loop: read the current value v. If it is 0, the cohort is full, return false. Otherwise compareAndSet(v, v - 1). If another thread changed it first, the call fails, and you loop and read again.
+
+Step	T1 · Asha	T2 · Rahul
+1	read 1	read 1
+2	CAS 1 → 0 ✓	
+3		CAS 1 → 0 ✗
+4		read 0 → false
+No thread ever blocks. It is optimistic, exactly like the version check from Module 19, but on one variable in memory.
+The tempting shortcut if (seatsLeft.decrementAndGet() < 0) ... changes the count first and checks after, so it can dip below 0. The loop never does.
+Shared maps: use ConcurrentHashMap. Many threads can read and write it at once, and methods like merge (add 1 to a count) and computeIfAbsent are atomic. A plain HashMap can lose entries under concurrent writes.
+
+Keep critical sections small: hold the lock for the check and the decrement, nothing more. Never hold a lock during slow I/O. If the payment call takes 2 seconds inside synchronized, Priya, Rahul and Meera each wait behind Asha, 2 seconds each, one at a time. Reserve inside the lock, charge outside it, and give the seat back if the payment fails. Same rule as Module 19: never hold a lock across a payment call.
+
+Deadlock
+Locking fixes races, but as soon as you need two locks, there's a new trap. Rahul and Meera want to swap seats. swap locks the first seat, then the second, then moves the student.
+
+Step	T1 · Rahul · swap(A, B)	T2 · Meera · swap(B, A)
+1	holds A	holds B
+2	wants B · waiting	wants A · waiting
+T1 waits for B, which T2 holds. T2 waits for A, which T1 holds. Neither lets go. A deadlock is a cycle of threads, each waiting for a lock the next one holds. It is the same wait-for graph as the database deadlock in Module 19, but a database detects it and aborts one; with JVM locks, nobody breaks it.
+
+The Coffman conditions (all four at once)
+#	Condition	Meaning	In the swap
+1	Mutual exclusion	a lock is held by one thread at a time	seat A: only T1
+2	Hold and wait	a thread holds one lock while it waits for another	T1 holds A, wants B
+3	No preemption	nobody can take a lock away; only the holder releases it	T2 can't take A
+4	Circular wait	a cycle of threads, each waiting on the next	T1 → T2 → T1
+Break any one condition and deadlock can't happen.
+
+Three fixes
+1
+A global lock order: always lock the lower seat ID first. Both threads now go for seat A first (T1: A, then B; T2: A, then B), so no cycle can form. Breaks circular wait.
+2
+tryLock with a timeout: can't get the second lock? Release the first, back off for a random moment, try again. Breaks hold and wait.
+3
+Fewer locks: one coarser lock for the whole seat map can't deadlock with itself, at the cost of less parallel work. Also avoid nested locking, and calling unknown code while you hold a lock.
+Two cousins
+Livelock: threads keep reacting to each other, backing off and retrying in step. Busy, but no progress. That is why the back-off is random.
+Starvation: one thread never gets the lock because others keep winning it. A fair lock helps.
+Thread-safety strategies, best first
+#	Strategy	Idea	Example
+1	Immutability	nothing changes, so nothing can race	final class Money with final fields (Module 22)
+2	Confinement	don't share: per-request objects, or a thread-local copy	new EnrollmentRequest(s), ThreadLocal
+3	Synchronization	shared and changing? One lock guards it	synchronized
+4	Atomics	single counters and flags	AtomicInteger
+5	Concurrent structures	maps and queues built for threads	ConcurrentHashMap, BlockingQueue
+Prefer higher-level tools to raw threads: executors run tasks on a pool of threads for you, and queues pass work between them safely. That's the next lesson.
+
+Four tools, side by side
+Tool	Atomic	Visible	Blocks?	Extras	Use it for
+synchronized	✓	✓	yes	simple · releases automatically	most shared state
+ReentrantLock	✓	✓	yes	tryLock · timeouts · fairness	when you need those (always unlock in finally)
+AtomicInteger	✓ (one variable)	✓	no	compare-and-set loop	counters and flags
+volatile	✗	✓	no	visibility only	a flag: one writer, many readers
+Finding the bugs
+Race conditions are nondeterministic: a test can pass 1,000 times, then fail in production.
+Stress test: submit 10,000 reserveSeat calls to a pool of 64 threads, wait for all of them, then check the invariant: 0 seats left and exactly 30 enrolled.
+When the app hangs, take a thread dump with jstack. It lists every thread, the lock it holds and the lock it's waiting for, and reports Java-level deadlocks for you.
+Static analysis and code review (tools like SpotBugs) catch the rest: a shared field read without its lock, or two locks taken in different order.
+One JVM is not enough
+Everything so far protects memory inside one JVM. Run 3 app servers and each has its own Course object and its own lock, so together they can still oversell. Across servers, the shared state lives in the database:
+
+a conditional update: subtract 1 only where seats_left > 0 (Module 19)
+a row lock (Module 19)
+a distributed lock (Module 10)
+In-process locks guard one JVM. The database guards them all.
+
+Trade-offs
+Cost	Why	Mitigation
+Correctness vs throughput	a lock makes threads wait; on one hot lock, 1,000 threads run one at a time (lock contention)	hold a lock briefly, and share fewer fields
+Complexity	every shared field needs a rule about which lock guards it, and everyone must follow it	share less: immutable and confined state needs no rule
+Deadlock risk	grows with every lock you add	fewer locks, always taken in one fixed order
+Share as little as you can, and hold a lock as briefly as you can.
+
+In the real world
+Web servers: Tomcat runs each request on a thread from its pool, so your controller code runs on many threads at once. A field in a singleton Spring service is shared mutable state. Separate pools per dependency are the bulkheads from Module 11 (lesson 6 builds a thread pool).
+Caches: an in-process cache is often a ConcurrentHashMap, where computeIfAbsent runs the loader at most once per key, even when many threads ask at the same time.
+The Java Memory Model defines happens-before: releasing a lock (or writing a volatile) is visible to the next thread that takes that lock (or reads that volatile). These are the rules behind every guarantee in this lesson.
+Common mistakes
+Treating seatsLeft-- as one step. It is read, modify, write.
+Checking and acting in two steps (if (seatsLeft > 0) then seatsLeft--) without one lock around both.
+Using volatile for a counter. It fixes visibility, not atomicity.
+lock() without unlock() in finally: one exception and every other thread waits forever.
+decrementAndGet() then checking the result: the count dips below 0.
+Holding a lock during a 2-second payment call.
+Taking two locks in different orders in different places.

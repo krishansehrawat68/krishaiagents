@@ -1,0 +1,17 @@
+The problem: per-shard auto-increment hands out 1001 twice; merges overwrite, refunds hit the wrong student, receipt links leak purchases.
+Checklist: unique, 64 bits, roughly time-sortable (k-sortable: sequential keys append at the B-tree's right edge), fast, no single point of failure, optionally not guessable.
+Auto-increment: perfectly ordered, but a bottleneck, a single point of failure, and guessable. Multi-master with a step: 2 × throughput, but changing the step (2 → 3) is painful and order breaks across servers (101 vs 40 → 42).
+UUID v4: 128 bits, 122 random, no coordination; 1 billion/s for 85 years for a 50% chance of one duplicate. Costs size, time order and B-tree page splits. UUID v7 / ULID add a 48-bit timestamp so they sort.
+Ticket server (Flickr): two servers, odd/even, app servers grab blocks of 1,000. Gaps are fine: unique, not gap-free.
+Snowflake: 1 sign + 41 timestamp + 10 machine (5 data center + 5 worker) + 12 sequence. ≈ 69 years from the epoch (2026 → 2095), 1,024 machines, 4,096 IDs/ms (≈ 4 million/s) per machine.
+Snowflake pitfalls: clock going backwards (remember the last timestamp, wait or reuse it, alert on a big jump), duplicate machine IDs (config or a ZooKeeper lease), and only rough ordering across machines.
+Don't expose sequential IDs: they leak sales volume. Use a separate random or encoded public ID.
+Note
+Next up: module 7, problem 1: design a unique ID generator, from requirements to deep dives. Clock skew gets its own lesson in module 10.
+
+Interview questions
+Why not just use auto-increment IDs after sharding? Each shard's counter runs independently, so two shards both hand out 1001. A single central auto-increment database fixes uniqueness but makes every insert wait on one machine, which is a bottleneck and a single point of failure.
+What's wrong with UUID v4 as a primary key? It's 128 bits, twice a 64-bit integer, so every index and foreign key grows, and it's random, so inserts land on random B-tree pages causing page splits and poor locality, and there's no time order. UUID v7 or ULID fix the ordering with a 48-bit timestamp prefix, but stay 128 bits.
+Explain the Snowflake ID layout. 1 sign bit (always 0), 41 bits of milliseconds since a custom epoch (≈ 69 years), 10 bits of machine ID (1,024 machines) and 12 bits of sequence (4,096 IDs per millisecond per machine). Each machine generates IDs alone by reading its clock and bumping a counter.
+What happens if a Snowflake machine's clock moves backwards? It could reuse timestamps and create duplicates. A careful generator remembers the last timestamp it used and waits until the clock catches up (or keeps using the last timestamp), and for a big jump it refuses to generate and raises an alert.
+How does a ticket server avoid a round trip per ID? Each app server grabs a block of 1,000 IDs at once and hands them out from memory, so the ticket server sees one request per 1,000 IDs. Run two servers (odd and even) to avoid a single point of failure; a crashed app server just leaves a gap.

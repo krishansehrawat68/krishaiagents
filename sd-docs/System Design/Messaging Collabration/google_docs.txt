@@ -1,0 +1,224 @@
+Design Google Docs: the night before the exam, Asha (Mumbai), Lukas (Frankfurt), Priya, Rahul and Meera open the same lecture notes on allcsvideos.com. Five people, one document, all typing at once, each cursor moving with a name and a colour. Asha's keystrokes appear instantly on her screen and a fraction of a second later on Lukas's; Meera comments on a paragraph; Rahul edits offline on a train and his changes merge when he's back. Lesson 1 showed how two concurrent edits merge; this problem builds the whole system around it: servers, storage, history and sharing.
+
+Key idea
+One owner per document: route every editor to the same session server, which puts every operation in one order, by revision (OT on a central server). Never lose an edit: ack only after the operation is durable in the log, resend unacknowledged operations with their client ID and sequence number, and rebuild from a snapshot plus the log tail. Pick the merge for the product: OT on a server for live editing, a CRDT when offline-first or peer-to-peer matters.
+
+The plan and callbacks
+The same ten-part plan, with eight deep dives: OT server, ownership, durability, cursors, offline, history, comments, permissions.
+
+From	Idea reused	Used for
+M16 · L01	OT vs CRDTs: transform each edit	OT server
+M03 · L06	WebSockets: a live session per doc	API
+M07 · L02-03	sharding, consistent hashing: one doc → one server	high-level design
+M08 · L02	a Kafka-style log: the operation log	durability
+M09 · L01	object storage: snapshots	durability
+M10 · M11	leases, fencing, failover: one owner, safely	ownership
+M13 · L02	authorization: owner, editor, viewer	permissions
+M16 · P02	presence, heartbeats: live cursors	cursors
+Requirements
+Scope questions
+Question	Answer	What it changes
+What exactly are we building?	Rich-text documents edited by many at once, with live cursors, comments, version history and sharing	many writers, one document
+How many people per document?	About 100 editing at once, many more viewing (Google Docs has had a documented limit around a hundred simultaneous editors)	editors and viewers differ
+How fast?	My typing: instant. Others' edits: 100-300 ms	apply edits locally first
+How big is a document?	Usually a few KB; very long ones a few MB	one document fits in memory
+What scale?	50 M daily users, 10 M documents open at peak	many documents, each small
+Offline editing?	Yes: edit on a train, sync on reconnect	merge after long gaps
+Version history?	Yes: past versions, named, restore	keep every edit
+So: real time, many writers, never lose a keystroke, and every copy ends up the same.
+
+Functional
+Edit together: create, open, co-edit, with every copy converging.
+Presence: live cursors, selections, names.
+Comments on a range of text, and suggested edits.
+History: browse and restore old versions.
+Sharing with people or by link, as owner, editor, commenter or viewer.
+Offline: edit offline, then sync.
+Non-functional
+Low latency: local edits instant, remote ones within a few hundred ms.
+Strong eventual consistency: everyone who has seen the same edits sees exactly the same document.
+Durable: an acknowledged edit is never lost.
+Highly available: when a server goes down, editors are back within seconds.
+Scalable: millions of open documents, each one small.
+Estimation
+Assumptions: 10 M open documents, ~3 ops/s per typist (the editor batches keystrokes), ~100 B per op, ~100 KB per open doc.
+
+Quantity	How	Result
+Typing now	of 10 M open documents	2 M people
+All ops	2 M × 3 ops / s	6 M ops / s
+Per doc	10 typists × 3 ops / s	~30 ops / s: tiny
+Op stream	6 M × 100 B	600 MB / s
+Per day	600 MB / s × 86,400 s	≈ 50 TB / day → compact into snapshots
+Sockets	10 M docs × 2 people	20 M WebSockets
+Memory	10 M × 100 KB	≈ 1 TB across the fleet
+Per server	÷ 200 session servers	5 GB and 100,000 sockets each: very doable
+Big in total, tiny per document. That tells you how to scale: partition by document.
+
+API
+Two kinds of traffic: ordinary requests and a live editing session.
+
+REST (ordinary requests)
+
+Method	Endpoint	Purpose
+POST	/v1/docs	create a document
+GET	/v1/docs/{id}	metadata, permissions
+GET	/v1/docs/{id}/history	versions
+GET	/v1/docs/{id}/snapshot	load: → { content, rev: 41 }
+WebSocket: one per open document (wss://…/docs/{id}/session, module 3), open while the document is open; edits and presence flow both ways.
+
+Direction	Frame	Notes
+client → server	operation { op, baseRevision, clientId, seq }	baseRevision = the version I saw; clientId + seq make every op unique, so a resend is never applied twice
+server → client	ack { revision: 42 }	to Asha: her op is in
+server → clients	op { revision, op, author }	the transformed op, broadcast to every other editor
+both ways	presence { user, cursor, selection }	tiny, frequent, never stored, not in the log
+Data model
+A document is stored as snapshots plus a log of operations. Everything is partitioned by doc_id.
+
+Store	Fields	Notes
+documents (relational DB, module 6)	doc_id (key), owner_id, title, head_revision, created_at	small metadata, one row per document
+operation log (append only)	doc_id, revision, op, author, ts	the heart of it: like the Kafka log; revisions only go up (41 → 42 → 43), nothing edited in place
+snapshots (object storage, module 9)	doc_id, revision, blob_url	the full document at one revision, as a blob; a small table points to each
+comments + versions	comment_id, anchor, text; revision → "Final draft"	the anchor moves with the text; a named version is a label on a revision
+permissions (module 13)	doc_id, user_id, role	owner, editor, commenter, viewer
+Load revision 43 = the latest snapshot before it (say @ 40) + ops 41-43.
+
+High-level design
+text
+Copy
+Load path (REST):
+  Asha → API gateway → Doc service (load, access) → Metadata DB
+                                                   → Object storage
+Live path (WebSocket):
+  Asha → Load balancer (by document ID) → Session server (owner)
+    Session server → Operation log → Snapshotter → Object storage
+    Session server → Lukas (broadcast)
+  Cursors → Presence service (Redis, TTL)
+One keystroke from Asha
+
+1
+Her browser loads the document over REST: the doc service checks her access and returns snapshot 41 from object storage.
+2
+It opens a WebSocket. The load balancer routes by document ID (consistent hashing, module 7), so every editor of these notes reaches the same session server.
+3
+The session server holds the document in memory: the one place that decides the order of edits.
+4
+Asha types H. Her browser shows it instantly and sends the operation, based on revision 41.
+5
+The session server transforms it if needed, assigns revision 42, and appends it to the operation log.
+6
+Once the log confirms the write, the server acks Asha and broadcasts revision 42 to Lukas and everyone else.
+7
+In the background, a snapshotter reads the log and writes a fresh snapshot to object storage every so often.
+8
+Cursors go through a presence service backed by Redis (problem 2): live, but never logged.
+Two paths: REST for loading and metadata, the WebSocket session for every keystroke.
+
+Deep dive: OT on a central server
+The pick, and what Google Docs does: the Jupiter model from lesson 1, run as a system. The line says CAT; the server is at rev 41.
+
+Step	Asha	Server	Lukas
+1	insert H at 1, base 41 → sees CHAT (pending)	rev 41	delete 2, base 41 → sees CA (pending)
+2		Asha's op arrives first: base 41 = server 41, nothing to transform → rev 42, appended, ack Asha, send 42 to Lukas	
+3		Lukas's delete arrives: base 41, server at 42 → transform against 42 (the edit he hadn't seen): delete 2 → delete 3 → rev 43	
+4			receives 42 while his delete is pending; transforms it against his delete: insert at 1 stays at 1 → CHA
+5	receives 43 as delete 3 → CHA		ack: revision 43
+Both copies are at revision 43, both say CHA: converged.
+
+One operation in flight per client: anything typed while waiting is buffered, combined, and sent after the ack. That's how the clients stay simple.
+Why one server per document? It gives one total order. Each client transforms only against the server's history, never against every other client. That keeps OT simple and correct.
+Deep dive: One owner per document
+Every open document has exactly one owner: the session server that decides the order of its edits. A leader per document (module 10).
+Finding the owner: hash the document ID onto a consistent hashing ring (module 7), or look it up in a registry. Either way: exam notes → server B.
+Lease + fencing token: the owner holds a lease in a coordination service (ZooKeeper / etcd), renewed every few seconds.
+Failover
+
+1
+Server B goes down; its lease expires, and server C takes over with a higher fencing token: 8 instead of 7.
+2
+C loads the latest snapshot, then applies the logged operations after it → revision 43, exactly where B stopped.
+3
+B wasn't dead, just paused, and wakes up? It tries to append with token 7; the log rejects it, because it has already seen token 8. That's fencing (module 10).
+4
+Clients notice their socket closed and reconnect with backoff and jitter, landing on server C.
+5
+They resend every unacknowledged operation with the same clientId + seq. Already in the log? C just acks it without applying it twice: idempotent (messaging module).
+A failover costs a few seconds of delay and loses no acknowledged edits.
+
+Deep dive: Durability and snapshots
+The rule: ack only after the operation is durably in the log, written to 3 replicas (like Kafka with full acknowledgement).
+Server down after the ack → the edit is safe in the log.
+Server down before the ack → the client still has the edit and resends it.
+Compaction: a log of every keystroke grows forever, and opening a document by applying a million operations is far too slow. A snapshotter writes the full document to object storage every 1,000 operations or every few minutes.
+Loading = latest snapshot + the short tail after it, e.g. snapshot 3,000 + 412 ops.
+Snapshots are built from the log, not from a server's memory, so the log stays the single source of truth.
+Old operations move to cheaper storage: kept for version history, off the hot path.
+Deep dive: Cursors and presence
+Each cursor shows in its own colour with the person's name; selections are highlighted the same way.
+Ephemeral: cursor positions travel as presence frames over the same WebSocket and are never written to the log.
+Throttled to ≤ ~10 updates / s per user: only the latest position matters, older ones are dropped.
+Cursors move with the text: Priya's cursor is at 12; Asha inserts 5 characters before it, so Priya's cursor must move to 17. Each client shifts the cursors it shows with the same transform as the operations, so cursors never jump to the wrong word.
+Who's online: heartbeats + a Redis key with a TTL (problem 2). Close the tab, and your avatar disappears within seconds.
+100 editors: cursor traffic can outweigh the edits, so the server batches presence, and big audiences get it less often.
+Deep dive: Offline editing and CRDTs
+1
+Rahul is on a train with no signal. His client keeps editing its local copy and saves every operation in a queue in the browser.
+2
+His last known revision is 43; meanwhile the others take the document to revision 300.
+3
+On reconnect he sends his queue, based on 43. The server must transform all of it against 257 newer operations.
+That works, but a long queue against a long history is expensive, and big overlapping edits can merge in surprising ways. OT is happiest with short delays.
+CRDTs shine here (lesson 1): every character has a unique ID, so edits merge in any order, however long you were away. Yjs and Automerge are used for offline-first editors; Figma has described a CRDT-inspired multiplayer system with a server still in charge.
+The cost: metadata, an ID for every character, plus tombstones to clean up.
+The pick: OT on a central server, like Google Docs, with offline edits merged on reconnect. If offline-first or peer-to-peer became a core requirement, switch to a CRDT like Yjs and keep the servers as relays and storage.
+
+Deep dive: Version history
+Every revision already exists in the log. To view 2,450, take the snapshot at 2,000 and apply operations up to 2,450.
+The history panel groups revisions by time and author, so you see editing sessions ("this afternoon", Meera, Rahul), not single keystrokes.
+A named version like "Final draft" is just a label pointing at a revision.
+Restoring never rewrites history. Today is revision 3,412. Restoring 2,450 computes the operations that turn today's text back into it and appends them as revision 3,413.
+History stays append-only: even a restore can be undone.
+Deep dive: Comments and suggestions
+Meera comments on the words "consistent hashing". The comment is stored separately, anchored to that range.
+Fixed positions would point at the wrong words after a line is added above, so anchors are transformed with every operation, just like cursors. With a CRDT, you'd anchor to character IDs instead.
+Range deleted? The comment isn't lost: it's kept and shown as detached, with the text it was on.
+Suggestion mode uses the same pipeline: Priya's edits are stored as operations marked as proposals, shown in colour. Accept turns them into normal text; reject appends operations that remove them. Either way, it's just more operations in the log.
+Deep dive: Permissions and sharing
+Role	Can
+owner	edit, comment, view, share, delete
+editor	edit, comment, view
+commenter	comment, view
+viewer	view
+An ACL per document (authorization, module 13), checked twice: on open (doc service) and on every operation (session server). A viewer's socket receives edits, but any operation it sends is rejected.
+Share links carry a role too ("anyone with the link can view / can comment"); the link holds an unguessable token, and the role is stored on the server.
+No DB call per keystroke: the session server caches each connection's role, and the doc service pushes role changes to it.
+Revoking access: when the owner removes Rahul, his live session is closed at once, or downgraded to view-only.
+Scaling and bottlenecks
+#	Bottleneck	Problem	Fix
+1	Hot documents	lecture notes opened by 1,000 students	split viewers from editors: viewers get the stream through edge relays (problem 2), so the owner only talks to a few relays
+2	Session server memory	many open documents per server	unload idle documents after a snapshot; balance documents by load, not only by hash
+3	Log growth	every keystroke becomes a row	snapshots and compaction keep the hot log short; old ops to cheap cold storage
+4	Cross-region editing	Mumbai ↔ a document in Frankfurt	home each document in one region: Asha pays a round trip, but her own typing stays instant (the PACELC latency trade-off, module 10)
+5	Huge documents	a 500-page document	load lazily, in chunks, the part on screen first
+Trade-offs
+Decision	Choice	Why	Alternative
+How edits merge	OT + a central server	compact and proven	CRDT: handles offline and peer-to-peer, but heavier metadata; OT needs the server
+Who accepts edits	One owner per document	simple, one order; cost: a short failover pause	Edit anywhere (multi-leader): needs a CRDT to merge
+What to store	Log + snapshots	the log gives history and small writes (but needs compaction)	Full versions only: simple loads, but every save is big and history is coarse
+Transport	WebSockets	two-way, low latency	Long polling: the fallback behind strict proxies, slower and heavier
+Follow-up questions
+Spreadsheets or slides? Different data models: a sheet is a grid of cells, a slide is a tree of shapes. Operations target cells or shapes, not character positions.
+Large tables? Split them into chunks, load only the rows on screen, recompute formulas on the server.
+Export to PDF? A background job renders a snapshot at a revision and stores the file in object storage.
+Real-time spell-check or AI suggestions? Just another client: it watches the operations and proposes edits as suggestions, never forced changes.
+Audit logs? The operation log already says who changed what and when. Add access events and keep it in tamper-evident storage.
+Final design
+1
+Browsers load a snapshot over REST, then keep one WebSocket per open document.
+2
+The load balancer routes by document ID, so every editor reaches the one session server that owns it, with a lease and fencing.
+3
+That server transforms each operation, assigns the next revision, and appends it to a replicated log before it acks and broadcasts.
+4
+A snapshotter compacts the log into object storage. Metadata, comments and permissions (ACL) live in the metadata database.
+5
+Presence flows on the side with heartbeats and a TTL, and big audiences watch through edge relays.

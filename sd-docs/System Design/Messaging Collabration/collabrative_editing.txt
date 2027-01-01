@@ -1,0 +1,135 @@
+When many people edit the same text at once, edits that refer to positions break: copies diverge and intentions get lost. This lesson covers the two ways to fix it: operational transformation (OT) shifts incoming edits past concurrent ones, and CRDTs stop using positions at all. Module 16 then designs WhatsApp, live comments and presence, and Google Docs, which all keep shared state in sync across many people in real time.
+
+Key idea
+Two ways to solve one problem: shift the positions, or stop using positions. OT transforms each remote operation against the concurrent ones you already applied, with a central server putting every edit into one history by revision: compact and mature, but the transforms are tricky. A CRDT gives every element a unique, permanent ID, so updates merge in any order and always converge: great for offline and peer-to-peer, at the cost of metadata and tombstones.
+
+The hook: CAT becomes two different words
+Asha (Mumbai) and Lukas (Frankfurt) are writing shared lecture notes on allcsvideos.com. Each has a copy open, and one line holds C A T (positions from zero: C = 0, A = 1, T = 2).
+
+Step	Asha's copy	Lukas's copy
+Start	CAT	CAT
+Local edit (same moment)	insert H at 1 → CHAT	delete position 2 (the T) → CA
+Remote edit arrives	delete position 2: in CHAT that's the A → CHT	insert H at 1 → CHA (happened to work)
+The copies disagree (CHT ≠ CHA), and on Asha's side the text they both wanted is lost.
+
+Lock the notes so one person edits at a time? Lukas waits while Asha types. That's not collaboration.
+Last write wins (module 10)? One person's edit silently disappears.
+Intuition: one phone call, two ideas
+Two people edit the same paper document, each with their own copy, talking on the phone. The document's lines: Kafka basics, Topics and partitions, Consumer groups, Offsets and commits.
+
+Transformation: Lukas says "I just added a line at the top". Asha was about to fix line 3; it's now line 4, so she shifts her edit down by one. When an edit arrives, adjust positions for what has already changed.
+Name tags: stick a permanent, unique tag on every line (apple, kiwi, mango, plum). Now Lukas says "fix the line tagged mango". No position numbers, so nothing ever needs shifting. That's the idea behind a CRDT.
+What a collaborative editor needs
+Goal	Meaning	In the hook
+Convergence	once everyone has seen the same edits, every copy is identical	broken: CHT ≠ CHA
+Intention preservation	each edit does what its author meant	Lukas meant to delete the T, not the A
+Causality	if one edit depends on another, every copy applies them in that order	causal consistency, module 10
+Low latency	your keystrokes appear instantly: edits apply locally first, optimistically, and sync in the background	usually over a WebSocket, module 3
+Locking breaks low latency. Last write wins breaks intention. You need something smarter.
+
+Operational transformation (OT)
+Every edit is an operation: insert a character at a position, or delete the character at a position. When a remote operation arrives that was concurrent with your own, you don't apply it as it is: you first transform it against the operations you already applied.
+
+Side	Has	Receives	Transform	Result
+Asha	CHAT (after her insert(1, H))	delete(2)	her insert was before position 2, so everything after shifted right by one → delete(3)	position 3 is the T → CHA
+Lukas	CA (after his delete(2))	insert(1, H)	his delete came after the insert's position, so nothing shifts → insert(1, H)	CHA
+Both copies converge on CHA, and both intentions survive.
+
+Transform rules
+Every pair of operation types needs a transform rule. The main three:
+
+Pair	Rule	Example
+Insert vs insert	earlier insert → shift right by 1. Same position → tie-break by site ID: the lower site goes first	X from site 1 and Y from site 2, both at position 1 → every copy says C X Y A T
+Insert vs delete	a character deleted before you → shift left by 1; an insert before a delete → shift the delete right by 1	delete(2) became delete(3)
+Delete vs delete	same position → the second delete is a no-op	both delete position 2 → CA, not just C
+It looks simple. But real editors also have multi-character edits, formatting and undo. Every pair needs a rule, and all the rules must agree with each other.
+
+OT with a central server
+In practice OT almost always runs with a central server. The design goes back to the Jupiter collaboration system from Xerox PARC in the 1990s, and Google Docs uses the same idea. The server keeps one official history, and every operation in it gets a revision number. The notes are at revision 5.
+
+Step	What happens	Result
+1	Asha sends insert(1, H), based on rev 5. Lukas sends delete(2), also based on rev 5	-
+2	Asha's arrives first; the server applies it as it is	rev 6, sent to everyone
+3	Lukas's arrives, based on rev 5, but the server is at 6. Transform it against rev 6 (insert(1, H), which Lukas hadn't seen): delete(2) → delete(3)	rev 7
+4	Asha receives rev 7 and applies delete(3)	Asha: CHA
+5	Lukas receives rev 6. His own delete is still pending, so his client transforms the insert against it: insert at 1 stays at 1	Lukas: CA → CHA
+6	The server confirms Lukas's delete as rev 7	both at rev 7, both CHA
+The server's history is the single source of truth. Each client only transforms against the server, never against every other client.
+
+OT trade-offs
+Pros	Cons
+Compact operations: an insert is just a position and a character; very little metadata	Tricky transforms: notoriously hard to get right; several published OT algorithms were later found to have bugs in edge cases nobody had tested
+Mature: decades of research, production editors used by millions every day	Hard without a server: peer-to-peer OT needs extra properties that are very tricky to guarantee
+Fits a server: you probably need one anyway, for storage, permissions and version history	One ordering point: you can type offline, but your edits only merge once you reach the server again
+CRDTs
+A CRDT (conflict-free replicated data type) is a data structure designed so that concurrent updates merge automatically, and all replicas converge, in any order, without coordination.
+
+This is strong eventual consistency: eventual consistency (module 10) plus a promise: replicas that have seen the same updates are already identical.
+The secret is the merge: it gives the same result in any order, and merging the same thing twice changes nothing.
+Simple CRDTs
+G-Counter (grow-only counter): count likes on Asha's notes in Mumbai and Frankfurt. Each replica keeps one entry per replica and only increments its own: Mumbai 3, Frankfurt 2. Merge = max of each entry (Mumbai 3, Frankfurt 2); value = sum = 5.
+Why max, not add? If the same state arrives twice, max changes nothing, but adding would count those likes again. Still 5.
+PN-Counter: allows decrements. Two G-Counters, one for increments (P) and one for decrements (N); value = P − N (likes minus unlikes).
+LWW-Register: one value with a timestamp. Merge keeps the newest, ties broken by replica ID. That's last write wins from module 10, skewed clocks included.
+OR-Set: tags every add with a unique ID; a remove only removes the tags it has seen. If Asha adds an item to a cart while Lukas removes it, the add wins. Like Dynamo's carts, with no siblings to merge by hand.
+Sequence CRDTs: text
+Counters and sets are the easy part. Text is harder because order matters; that's what a sequence CRDT handles.
+
+The key idea: every character gets a unique, permanent ID, for example a Lamport counter plus a site ID (module 10). Asha is site 1 (s1), Lukas is site 2 (s2). Asha typed C, A, T, so their IDs are (1, s1), (2, s1), (3, s1).
+
+Asha inserts H: it gets a fresh ID (4, s1), and the operation doesn't say "position 1". It says: put H right after (1, s1), the C.
+Lukas deletes T: his operation says delete (3, s1). No index anywhere.
+Tombstones: the deleted T isn't really removed. It stays as a hidden tombstone, because another edit might still say "insert after T".
+Run the hook again:
+
+Side	Has	Receives	Result
+Asha	C, H, A, T	delete (3, s1) → hides the T	CHA
+Lukas	C, A, T (tombstone)	H after (1, s1) → goes right after C	CHA
+No index confusion, and the order of arrival didn't matter. If both insert right after C at the same moment, compare the two IDs: the larger goes first, on every copy, so they still converge.
+
+Sequence CRDT designs
+RGA: links each character to the one before it (what you just did).
+Logoot and LSEQ: give each character a position between its neighbours, like 1.5 between 1 and 2.
+YATA: the algorithm inside the popular Yjs library.
+Automerge: another widely used CRDT library, built for local-first apps.
+CRDT trade-offs
+Pros	Cons
+No central server: sync peer to peer, or through any relay	Metadata: an ID per character, so a document can take far more memory than its plain text (Yjs works hard to compress it)
+Offline-first: edit on a plane for hours, merge when you land; the heart of local-first apps	Tombstones pile up: deleted characters stay; garbage collection is only safe once every replica has seen the delete
+Guaranteed by math: convergence is proven, not tested pair of transforms by pair	Complex data model: not a string anymore, but IDs, links and tombstones
+Interleaving: if two people type words at the same spot at once, some algorithms may mix their letters; newer designs work to avoid it
+Side by side
+Operational transformation	CRDT
+Central server?	usually yes: it orders every edit	not needed
+Offline, peer-to-peer	hard	built for it
+Metadata	tiny operations	an ID per character + tombstones
+Complexity lives in	the transform functions	the data structure
+Maturity	decades in production editors	newer, growing fast
+Examples	Google Docs	Yjs, Automerge, active-active databases
+In the real world
+What companies and projects have described publicly:
+
+Who	What
+Google Docs	operational transformation, with a central server that puts every edit in order
+Figma	a multiplayer system inspired by CRDTs, but with a central server as the final authority, which keeps it simpler
+Yjs, Automerge	open-source CRDT libraries for collaborative and local-first apps
+Redis Enterprise	CRDT-based active-active databases: writes accepted in several regions, merged automatically
+Riak	CRDT data types: counters, sets, maps
+Beyond text
+Cursors and presence (who's online, where they're typing) are short-lived. No CRDT needed: broadcast them over the WebSocket and drop stale ones (problem 2, live comments and presence).
+Comments are anchored to character IDs or transformed positions, so they stay attached as the text moves.
+Rich text is harder: bold or a link covers a range, and concurrent inserts at its edges are tricky.
+Undo should undo only your own edits, adjusted for everything others did since: per user, not the last edit in the document.
+Chat (WhatsApp): messages are mostly appended, but things edited offline, like reactions or group membership, merge neatly as CRDT sets.
+How to choose
+Situation	Use
+Central server + real-time text editor	operational transformation: a solid, proven fit
+Offline-first, peer-to-peer, or active-active across regions	a sequence CRDT
+Simple counters and sets across regions (likes, carts)	CRDT counters and sets: cheap and easy
+The trade-offs underneath:
+
+Server dependency (OT) vs metadata cost: IDs and tombstones (CRDT).
+Complexity in the algorithms (OT) vs complexity in the data (CRDT).
+Latency: both apply local edits instantly. OT waits for the server to fix the final order; a CRDT can merge with any peer it reaches.
+Tip
+Say it like this: "For real-time co-editing I'd apply edits locally first and sync over WebSockets. With a central server, operational transformation orders and transforms concurrent edits so every copy converges, while a CRDT like Yjs gives each character a unique ID so edits merge in any order - better if we need offline editing or no single server." Expect follow-ups: how offline edits merge, how tombstones are cleaned up, and how to share live cursors.

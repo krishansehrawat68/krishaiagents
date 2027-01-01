@@ -1,0 +1,221 @@
+Design a URL shortener like TinyURL or bit.ly: a 126-character lesson link full of tracking parameters (most of a 160-character text message, 3 wrapped lines in a chat app, unreadable out loud) becomes allcs.io/aZ3kQ9x, just 7 characters, landing on the same page. It looks like a two-column table, but at internet scale almost every detail is a design decision, and the design reuses almost everything from modules 2 to 7.
+
+Key idea
+A URL shortener is a read-heavy (100 : 1) key-value lookup at huge scale. Make the codes unique by construction (counter ranges → scramble → base 62), then spend your effort on the redirect path: edge, cache, 302 redirects, and clicks counted asynchronously through a queue.
+
+Requirements
+Scope questions
+Don't skip scoping just because the product sounds obvious. Every answer changes the design.
+
+Question	Answer	What it changes
+Custom aliases?	Yes, optional, e.g. allcs.io/sysdesign	uniqueness check + reserved words
+Do links expire?	Optional expiry date; default: never	store expires_at, clean up later
+Analytics?	Basic: a click count per link	count clicks without slowing the redirect
+Edit or delete links?	Delete: yes. Edit: no	a code always points to the same URL → easy caching
+Scale?	100 million new links per day	billions of rows → one database won't do, shard
+Reads vs writes?	≈ 100 : 1	a link is created once, clicked many times → optimize the redirect path
+How short?	As short as possible	work out the minimum length in estimation
+Functional
+Shorten: long URL → short URL.
+Redirect: opening the short URL sends you on to the long one.
+Custom alias (optional, user-chosen) and expiry (optional, expires_at).
+Analytics: a click count per link.
+Delete: the owner can remove a link.
+Non-functional
+Low latency: redirect p99 < 50 ms. A click should feel instant.
+High availability, redirects first. If creating links fails for a minute, that's annoying. If redirects fail, every link ever shared is broken. Reads matter more than writes.
+Unique and unguessable codes: no collisions, and nobody can walk through all links by counting.
+Durable: a link printed on a poster must still work in 10 years.
+Scalable: grow by adding machines.
+Out of scope for now: accounts and billing, editing links, detailed analytics (countries, devices).
+
+Estimation
+Assumptions: 100 million new links a day, 100 reads per write, ≈ 500 bytes per record, kept for 10 years, peak ≈ 3 × average.
+
+Quantity	How	Result
+Writes / s	100,000,000 ÷ 86,400	≈ 1,160 / s (call it 1,200); peak × 3 ≈ 3,500
+Reads / s	1,160 × 100	≈ 116,000 / s; peak ≈ 350,000
+Records	100 M × 365 × 10	365 billion
+Storage	365 billion × 500 B	≈ 182 TB → shard
+Alphabet	0-9, a-z, A-Z = 10 + 26 + 26	62 symbols (base 62)
+Code length	62⁶ ≈ 56.8 billion (too few); 62⁷ ≈ 3.5 trillion (almost 10 × what you need)	7 characters
+Cache	80-20 rule: 10 billion reads/day × 20% × 500 B	≤ 1 TB; hot links repeat, so the real hot set fits a small Redis cluster
+Bandwidth	116,000 × 500 B	≈ 58 MB/s
+Writes are small and not the hard part. 350,000 peak reads per second is the number the design must handle.
+
+API
+Module 3 rules: nouns in the path, a version number, honest status codes.
+
+Method	Endpoint	Purpose
+POST	/api/v1/urls	Create a link. Body: longUrl, optional customAlias and expiresAt. Returns 201 Created with code + shortUrl
+GET	/{code}	Redirect: 301 or 302 with a Location header holding the long URL (which one is deep dive 3)
+DELETE	/api/v1/urls/{code}	Delete a link. Returns 204 No Content
+GET	/api/v1/urls/{code}/stats	Returns the click count
+Idempotency-Key (optional): if the network drops and the client retries, it gets the same short link back, not a second one.
+Creating links needs an API key, so every link has a known owner.
+Creation is rate-limited per key, so nobody floods you with millions of links (rate limiter: module 11).
+Data model
+Table urls
+Column	Type	Notes
+code	CHAR(7)	primary key
+long_url	TEXT	a few hundred bytes
+user_id	BIGINT	owner
+created_at	TIMESTAMP	when it was created
+expires_at	TIMESTAMP	empty = never expires
+Clicks are not in this row. A counter bumped per click turns every read into a write. Clicks live in a separate analytics store.
+Optional index on hash(long_url) per user, if the same user shortening the same link should get the same code back.
+Which database?
+Access pattern: code → long_url. A point lookup by key. No joins, no range scans.
+That is the textbook case for a key-value / wide-column store like DynamoDB or Cassandra (module 6, lesson 5).
+Sharded Postgres works too, and is a fine pick if your team knows it well. The schema is tiny either way.
+Pick: key-value store. It shards and replicates for you, and expires rows on its own.
+Shard key = code: aZ3kQ9x → hash → consistent hashing ring → one node (module 7, lessons 2 and 3). Every lookup goes to exactly one shard.
+High-level design
+Client: a browser, or an app calling the API.
+Load balancer spreading requests over stateless app servers (module 4).
+The servers are split into a write service (creates links) and a redirect service (serves clicks). Their loads differ by 100 ×, so each side scales on its own, and a flood of creates can never slow down redirects.
+Code generator: hands the write service fresh codes (deep dive 1).
+Database: the key-value store. Cache: Redis, checked first by the redirect service.
+Queue: every click becomes an event on it, for analytics (module 8).
+text
+Copy
+Client → Load balancer ─┬→ Write service ───┬→ Code generator
+                        │                   └→ Database
+                        └→ Redirect service ┬→ Cache (Redis)
+                                            ├→ Database (on a miss)
+                                            └→ Queue (click events)
+Write path (create a link)
+
+1
+The client sends POST /api/v1/urls with the long URL. The load balancer passes it to the write service.
+2
+The write service takes the next code from the code generator.
+3
+It inserts the row into the database.
+4
+It returns 201 with the short URL.
+Read path (a click)
+
+1
+The browser sends GET /aZ3kQ9x. The redirect service looks in the cache.
+2
+Hit: it has the long URL in under a millisecond.
+3
+Miss: it reads the database, puts the row in the cache, and replies. That is cache-aside (module 5).
+4
+Either way it replies with a redirect to the long URL, and drops a click event on the queue without waiting.
+Deep dive: Generating the short code
+The most important deep dive. There are three classic answers.
+
+Approach 1: Hash the long URL
+Run the URL through MD5 or SHA-256, write the result in base 62, keep the first 7 characters. For example (illustrative values), the lesson link hashes to Kq3Zt8Wm1pXr…, so the code is Kq3Zt8W.
+
+Pro: the same long URL always gives the same code: de-duplication for free.
+Con: collisions. 7 characters keep only a sliver of the hash, so two different URLs can share the same first 7 characters. With billions of links, that isn't rare.
+Every insert must ask "is this code taken?". No → insert. Yes → add a salt, hash again, check again. That is an extra database lookup per write plus a retry loop.
+Two users shortening the same link now share one code, one owner and one expiry.
+Workable, but clumsy.
+Approach 2: Counter + base 62
+Give every link a unique number and write that number in base 62.
+
+A Snowflake ID is 64 bits, which takes 11 base-62 characters. Too long.
+You want small, dense numbers: a counter with ranges, like the ticket server from lesson 5. Each write server grabs a block of 1,000,000 numbers and counts through it in memory.
+Base 62 alphabet: 0-9 → values 0-9, a-z → values 10-35, A-Z → values 36-61.
+
+Encode 11,157: divide by 62 repeatedly, and map each remainder to a character.
+
+Step	Division	Remainder	Character
+1	11,157 ÷ 62 = 179	59	X
+2	179 ÷ 62 = 2	55	T
+3	2 ÷ 62 = 0	2	2
+The quotient is 0, so you stop. Read the remainders last to first: 11,157 → 2TX. Check: 2 × 62² + 55 × 62 + 59 = 11,157.
+
+Real numbers are bigger, so real codes run to 7 characters.
+No collisions, ever: one number → one code.
+The catch: codes are sequential. 2TX, 2TY, 2TZ... Anyone could walk through every link, private ones included.
+The fix: scramble the number before encoding, with a secret, reversible shuffle of the 7-character space: 2TX → k7Qe2Rb, 2TY → Z0mT4xa, 2TZ → p3LwV8c. Neighbouring numbers now give unrelated codes, and because the shuffle is one-to-one, codes stay unique.
+Watch out
+Use a real keyed cipher for the scramble, not a home-made trick. The scramble is what makes the codes hard to guess.
+
+Approach 3: Key generation service (KGS)
+1
+Offline, ahead of time, the KGS generates random 7-character keys and stores them in a table of unused keys.
+2
+Each write server asks for a batch, say 1,000 keys, and keeps them in memory. The KGS marks the batch as used, so no other server can get it.
+3
+Creating a link is instant: take the next key from memory. No collision check, no retry.
+If a write server dies, its 1,000 in-memory keys are lost. That's fine with 3.5 trillion possible keys.
+The cost: a whole extra service with its own database. It must never hand out the same key twice, and it can't become a single point of failure.
+Side by side
+Criterion	Hash the URL	Counter + base 62	Key generation service
+Collisions	check + retry	none	none
+Guessable?	no	scrambled → no	no (random)
+Write cost	DB lookup + retry	in memory	in memory
+Extra parts	none	tiny range allocator	service + key database
+Same URL → same code	yes (shared owner)	no	no
+Pick: counter ranges + base 62 + scramble. No collisions, no retries, codes that look random, and only a tiny range allocator to run.
+
+Tip
+A key generation service is also a great answer. What the interviewer listens for is why you chose yours.
+
+Deep dive: Custom aliases
+User A and User B both ask for allcs.io/sysdesign at the same moment.
+
+The race: if each one checks first and then writes, both checks see "free", and one write overwrites the other.
+The fix: a conditional insert, put if absent. The database writes the row only if the code doesn't exist yet. Exactly one request wins (A: link created). The other gets 409 Conflict.
+Validate: letters, digits and dashes only; length 4-30 characters.
+Reserved words: block /api, /admin, /login, so an alias can't hijack your own paths. Block offensive words too.
+Shared key space: aliases and generated codes live in the same space. If someone grabs an alias the generator produces later, that insert fails. Generated codes are always exactly 7 characters, so reject 7-character aliases and the two can never collide. Keep put if absent for both as a safety net.
+Deep dive: 301 vs 302
+Property	301 Moved permanently	302 Found (temporary)
+Browser caches it?	Yes: click 1 asks you, later clicks go straight from the browser cache	No: every click asks you again
+Load	less load for you	more traffic
+Analytics	repeat clicks unseen → analytics undercount	every click counted
+Expiry and delete	can't take effect for browsers that cached it	take effect right away
+Verdict: send 302. You promised click counts, expiry and deletion. Most shorteners with analytics do the same. 301 is the cheaper choice only if you care about raw speed and links never change.
+
+Deep dive: The read path
+350,000 redirects per second at peak. Make them fast and cheap with four layers.
+
+1
+Cache (Redis, cache-aside): hot links stay in memory; when it fills up, the least recently used are evicted (LRU). By the 80-20 rule a 90% hit rate is realistic, so only 35,000 of the 350,000 requests per second reach the database. A code never changes its target, so cached entries never go stale; only a delete has to remove a key.
+2
+Edge (CDN): answers the most popular codes close to the user, for a minute or two, and sends its click logs to you in batches.
+3
+Negative caching: bots probe random codes that don't exist, and each would fall through to the database. Cache the "not found" answer too, for a short time.
+4
+Read replicas (lesson 4): misses spread across the copies of each shard.
+In request order: edge → cache → negative cache → replicas. Most redirects never touch a database at all.
+
+Deep dive: Analytics
+The naive way: on every redirect, run an UPDATE that adds one to the link's counter. At 350,000 clicks per second that is 350,000 writes per second, and a viral link becomes one hot row with every request fighting over the same counter.
+Instead: the redirect service drops a small click event on a queue and replies at once. The user never waits for analytics.
+Consumers read the events in batches, sum them in memory, and write one update per link every few seconds. 1,000,000 clicks become a handful of writes.
+The /stats endpoint reads those totals. They may lag by a few seconds, which is fine for a click count.
+Flow: redirect service → queue (click events) → aggregator (consumers) → analytics store (totals per link).
+Queues get their own module next (module 8), and the full-scale pipeline is the ad click aggregation problem.
+
+Deep dive: Expiry and cleanup
+Lazy expiry: every redirect checks expires_at. If the time has passed, reply 410 Gone, even if the row still exists.
+Cache TTL: a cached entry's time to live ends no later than the link's expiry, so the cache can't keep a dead link alive.
+Background sweeper: expired rows still take space, so a sweeper finds them in quiet hours and deletes them in small batches. DynamoDB and Cassandra can do this for you with a TTL on each row.
+Don't reuse expired codes quickly. Old links live on in emails and posters; reuse a code and those clicks land on a stranger's page. With 3.5 trillion codes, you never have to.
+Scaling and bottlenecks
+#	Bottleneck	Problem	Fix
+1	Data size	182 TB is far beyond one machine	Shard by code with consistent hashing; adding a node moves only a small slice of the keys
+2	Hot links	A celebrity's link gets 100,000 clicks/s, all on one shard	The edge and cache absorb it; redirect servers keep the hottest codes in their own memory
+3	Availability	Machines die; redirects must not	3 replicas per shard in different zones, automatic failover (lesson 1)
+4	Code generator	Must never be a single point of failure	Several range allocators with disjoint ranges; each write server buffers a block of 1,000,000 numbers, so it keeps creating links while the allocators are down for a while
+5	Global users	Clicks come from every continent	Replicate links to several regions so clicks are served nearby; give each region its own ranges so every region creates links locally
+Trade-offs
+Decision	Choice	Why	Alternative
+Code generation	Counter ranges + scramble + base 62	Zero collisions, fewest moving parts	Hash the URL: no coordination, but a collision check per write. KGS: instant writes, but one more service to run
+Database	Key-value store	Shards, replicates and expires rows (row TTL) for you; fewer query types is no loss for point lookups	Sharded Postgres: transactions and a familiar tool, but you run the sharding yourself
+Redirect status	302	Accurate analytics and control (expiry, delete), at the cost of more traffic	301: fewer requests, but no analytics and no control
+Code length	7 characters	3.5 trillion codes, enough for ≈ 96 years: one extra character buys almost a century	6 characters: 56.8 billion codes, run out in ≈ 1.5 years
+Click counting	Queue + batched consumers	Redirects never wait; a million clicks → a handful of writes	UPDATE per click: 350,000 writes/s and one hot row
+Follow-up questions
+How do you stop abuse, like phishing and malware links? Check every long URL against safe-browsing block lists when it's created, and re-check popular links later. Rate-limit creation per API key. Keep a kill switch: a blocked code shows a warning page instead of redirecting.
+If two users shorten the same long URL, do they get the same code? Usually not. Each user gets their own code, with its own expiry, deletion and click count. To de-duplicate, look up the long URL's hash per user, with the optional index.
+How would you support private links? Store an access rule with the link. The redirect service checks the visitor's login or a signed token before redirecting. Never let a shared CDN cache a private link.
+What about link previews (the card a chat app shows)? The chat app's bot fetches the short link, you redirect it to the long page, and that page supplies the title and image. Count bot fetches separately so they don't inflate the clicks.

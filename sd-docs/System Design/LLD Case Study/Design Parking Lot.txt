@@ -1,0 +1,16 @@
+Method: 7 steps in 60 minutes: requirements 5, entities 5, class diagram 10, patterns 5, code 25, demo 5, extensions 5.
+Model: a lot composed of floors, composed of typed spots. Vehicle is a record + VehicleType enum, not 3 subclasses; SpotType stores the vehicle type it fits.
+Patterns: Strategy twice (pricing, spot assignment), Observer (display board), static Factory (ParkingFloor.of). Singleton skipped on purpose (inject one lot); State not yet (one flag is enough).
+Concurrency: tryAssign() is taken.compareAndSet(false, true). The losing gate gets false and park loops to search again. synchronized also works but locks every call.
+Thread-safe service: ConcurrentHashMap for active tickets, CopyOnWriteArrayList for listeners, AtomicLong for ticket IDs, immutable records for shared data.
+Pricing: minutes = max(1, stay), hours = (minutes + 59) / 60, fee = hours × rate. 2h 10m in a car → 3 hours → ₹120.
+Unpark: active.remove means an unknown or reused ticket throws IllegalArgumentException, so nobody pays twice.
+Note
+Follow-ups: EV charging (EV_REGULAR), monthly passes (MonthlyPassPricing), cash, card or UPI (PaymentMethod) and priority spots (ACCESSIBLE) are all new classes or enum values. Reservations are a bigger change (State or a booking table), and many lots across a city turn it into an HLD problem (Module 19).
+
+Interview questions
+Why not make ParkingLot a singleton? There is only one lot, but a global instance is hard to test, and the interviewer may ask for many lots later. Create it once in main and inject it.
+How do you stop two gates from getting the same spot? Make check-and-set one atomic step: an AtomicBoolean taken with compareAndSet(false, true). The losing gate gets false and searches again.
+Why a VehicleType enum instead of bike, car and truck subclasses? They don't behave differently here; they only differ in size. A record + enum is enough, and SpotType records which vehicle type each spot fits.
+How would you add monthly passes? Add MonthlyPassPricing implements PricingStrategy, which checks the plate and falls back to hourly pricing. Nothing else changes.
+What changes when there are many lots across a city? It becomes an HLD problem: one parking service, a database row per spot, and a conditional update instead of compareAndSet.

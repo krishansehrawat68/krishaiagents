@@ -1,0 +1,211 @@
+Design a stock exchange and its matching engine. At 9:30 the market opens, and Asha wants 400 shares of ACVS (a made-up company) at at most 101.50 a share. Her broker sends the instruction, and in less than a millisecond the exchange finds the best waiting sellers, in exactly the right order, and tells everyone. Multiply that by 10,000 symbols and a million messages a second at the open, every one handled fairly, in microseconds, and never lost. Lesson 1's money rules still apply; an exchange adds strict fairness and extreme speed. (Pure system design, not investment advice.)
+
+Key idea
+Price-time priority: the best price matches first, then the earliest entry at that price, and the trade happens at the resting price. One thread per book: partition by symbol, keep every book in memory, and the engine stays fast and deterministic. The log is the truth: sequence every input, replicate the log, and any engine can rebuild its book by playing the log again.
+
+Requirements
+Scope questions
+Question	Answer	What it tells you
+Who connects?	Brokers, not people: Asha's app talks to her broker, which holds a session with the exchange over FIX or a faster binary protocol	brokers · long-lived sessions
+What do they send?	Buy and sell instructions for listed symbols: limit and market, plus cancel and modify	limit + market · cancel + modify
+What scale?	For this design: 10,000 symbols, 100 M messages / day, peak 1 M / s at the open	a huge rate at the open
+How fast?	Matching in microseconds; gateway in to reply out well under 1 ms; predictable, no random slow spikes	microseconds · predictable
+What makes it fair?	Strict price-time priority, deterministic	price-time · deterministic
+When must it be up?	Every second of market hours (9:30 to 4 PM); failover in milliseconds, losing nothing; batch work after the close	instant failover · RPO 0
+Out of scope?	Clearing and settlement (moving the shares and money); you hand over every executed trade	clearing · out of scope
+So: small data, an extreme rate, and zero tolerance for unfairness or loss.
+
+Functional
+1
+Place, cancel and modify buy and sell instructions.
+2
+Match continuously, by price-time priority.
+3
+Execution reports: an acknowledgement, each fill, or a reject.
+4
+Market data: the depth of the order book and every executed trade.
+5
+Pre-trade risk checks before anything reaches the book.
+6
+End of day: reports, and every trade sent on to clearing.
+Non-functional
+Ultra-low, predictable latency: the slowest replies matter as much as the average.
+Deterministic and fair: the same inputs always give the same trades.
+Durable: once acknowledged, an instruction or trade is never lost.
+Highly available, with instant failover during market hours.
+Auditable and secure: every message recorded, so regulators can rebuild the whole day.
+Estimation
+Quantity	How	Result
+Average	100 M ÷ 23,400 s (6.5 h of trading)	≈ 4,300 / s
+Peak	at the open	≈ 1 M / s, more than 200 × the average
+Hottest book	10,000 symbols, uneven	≈ 50,000 / s, all on one book
+Log per day	100 M × 100 B	10 GB
+Log per year	10 GB × 250 trading days	2.5 TB, easy to keep for audits
+Market data	1 M book updates × 50 B	50 MB / s at peak
+Unicast to subscribers	50 MB/s × 1,000	50 GB / s → that's why exchanges multicast
+All 10,000 books fit in memory easily. The data is small; the challenge is rate, latency and fairness.
+
+API
+Here it's a protocol, not REST.
+
+Each broker opens a long-lived session through a gateway, using FIX (Financial Information eXchange) or a faster binary protocol.
+Every message carries a sequence number for its session, so neither side ever misses one.
+Message	Direction	Content
+NEW	broker → exchange	symbol, side, quantity, price, type, client ID. Asha: ACVS · BUY · 400 · 101.50 · LIMIT · A-17
+CANCEL	broker → exchange	points to the original ID (A-17)
+REPLACE	broker → exchange	a new price or quantity
+ACK	exchange → broker	accepted, resting in the book
+FILL / PARTIAL FILL	exchange → broker	price + quantity
+REJECT	exchange → broker	with a reason
+Market data feed	exchange → everyone	top of book, full depth, every trade; usually UDP multicast, or a WebSocket feed for slower users
+Notice the split: one private, two-way session per broker, and one public, one-way feed for everyone.
+
+Data model
+The live state sits in memory. The durable truth is a log.
+
+Order book - one per symbol, in memory
+Two sides: bids sorted from the highest price down, asks from the lowest up.
+At each price level, a FIFO queue of resting entries: order_id, qty, time.
+A map from order ID to its entry, so a cancel finds it instantly.
+Durable stores
+Store	Columns	Notes
+Sequenced event log	sequence number, session, message, received_at	every input message, in order; append-only, replicated; the source of truth
+Executed trades	trade_id, symbol, price, qty, buyer, seller, sequence number	prices are integers in minor units (lesson 1)
+Book snapshots	taken through the day	recovery = snapshot + the rest of the log, never from the first message
+Accounts and positions	broker_id reference only	they live at the clearing house, not here
+High-level design
+text
+Copy
+Broker → Gateway → Risk checks → Sequencer → Replicated log
+  → Matching engine (one thread per partition of symbols)
+       ├→ Execution reports → Gateways → Brokers
+       ├→ Market data publisher → multicast → subscribers
+       └→ Trade store → Clearing + settlement, end-of-day batch
+Hot standby engine ← same log (writes snapshots)
+Operator console: halt a symbol, cut off a broker
+Asha's buy, start to finish
+
+1
+Her broker holds a session with a gateway, which checks who's connecting, keeps the session and throttles each broker (the rate limiter, module 11).
+2
+Pre-trade risk checks: is the price within a sane band? Does the broker have the credit? An operator console can halt a symbol or cut off a broker at any moment.
+3
+The sequencer stamps every message with one sequence number and appends it to a replicated log (like Kafka, module 8).
+4
+The matching engine reads the log in order: one thread per partition of symbols, everything in memory, fully deterministic. Asha's buy matches resting sells from Priya and Meera: two trades.
+5
+Execution reports go straight back to all three brokers through their gateways.
+6
+The market data publisher multicasts the new book and the trades to every subscriber.
+7
+A hot standby reads the same log, so it holds the same book, ready to take over. It also writes snapshots.
+8
+Every trade lands in the trade store, then goes to clearing and settlement and the end-of-day batch (module 12).
+The fast path is one straight line: gateway → risk → sequencer → log → engine. Everything else hangs off the side and never slows it down.
+
+Deep dive: The order book and price-time priority
+The ACVS book:
+
+Side	Price	Trader	Quantity
+ASK	101.50	Meera	200
+ASK	101.00 (best ask)	Priya	300
+BID	100.50 (best bid)	Rahul	500
+BID	100.00	Lukas	200
+The lowest ask is 101.00 and the highest bid 100.50: the spread is 0.50. While there's a gap, nothing trades.
+
+Asha sends BUY 400, limit 101.50 (she'll pay up to that price, never more):
+
+Step	Match	Trade	Left
+1	Price first: the cheapest ask, Priya's 101.00, is within the limit	300 @ 101.00 (Asha ← Priya)	Priya 0; Asha needs 100
+2	Next best ask, Meera's 101.50, is still within the limit	100 @ 101.50 (Asha ← Meera)	Meera 100 resting at 101.50
+Asha is fully filled: 300 + 100 = 400. Nothing of hers rests on the bid side.
+Each trade happens at the resting entry's price, not at Asha's limit: Priya asked 101.00, so Asha pays 101.00 for those 300.
+New book: best ask 101.50 × 100; the bids didn't change. Reports go to both sides of each trade, and both trades go out on the feed.
+Deep dive: Market orders, partial fills and time priority
+Same book, now with queues at each level.
+
+Priya sends a market SELL 300 ("any price, right now"). It hits the best bid, Rahul's at 100.50: 300 @ 100.50. Rahul is partially filled (500 → 200 left) and keeps his place at the front.
+Market instructions are fast but risky: in a thin book one can sweep through many price levels, so exchanges cap them with price bands.
+Time priority: Asha bids 100 @ 100.50, the same price as Rahul but later, so she joins the queue behind him. The next sell at 100.50 fills Rahul first.
+Change to a resting entry	Effect on its place
+Cancel	removed from its queue
+Reduce the size	keeps its place in line
+Increase the size (Rahul 200 → 400)	counts as a new entry: back of the queue, behind Asha
+Change the price	loses its place
+Otherwise anyone could jump the line. The rule: best price first, then first come, first served. Every time, for everyone.
+
+Deep dive: Data structures behind the book
+Need	Structure	Cost
+Price levels	a balanced tree keyed by price	new level O(log P) for P levels
+(or) price levels	an array indexed by price step (100.00, 100.50, 101.00, 101.50), since prices move in fixed steps	jump to any level O(1)
+Entries at one level	a doubly linked list (FIFO): join at the tail, match from the head	unlink any node O(1)
+Cancel by ID	a hash map: order ID → node (A-17 → Asha's node)	look up, unlink: O(1)
+Top of book	pointers to the best bid and best ask	O(1)
+Everything is allocated up front: no new memory and no garbage collection on the fast path.
+
+Deep dive: Why only one thread per book?
+Matching one book is naturally sequential: each step depends on the book the step before it left behind (book + msg → book′ → book″).
+Many threads on one book would need locking around every change: contention, cache misses, and an outcome that depends on which thread wins the race. That breaks determinism: the same inputs could give different trades.
+One thread, no locking, handles each message in turn in a few microseconds. The CPU cache stays warm, and the result is always the same.
+Scale out by partitioning by symbol (module 7): each engine owns a set of books (ACVS lives on engine 2). Symbols never interact while matching, so engines never coordinate.
+Mechanical sympathy: design with the hardware, not against it. LMAX, a trading venue in London, described a single-threaded business logic core handling millions of instructions a second. Their Disruptor, a ring buffer, passes messages between threads without locking; other threads handle the network and disk, so the engine thread only matches.
+Deep dive: The sequencer and event sourcing
+Every input gets one sequence number before anything else happens. The sequence decides the truth: what came first. Asha's buy is 1042, a cancel 1043, a new sell 1044; the engine sees them in exactly that order.
+The sequencer appends each message to a replicated, append-only log (like a Kafka partition, module 8, but tuned for microseconds).
+The engine starts matching right away, but replies go out only once the message is safe on a majority of replicas. Nothing acknowledged is ever lost.
+The engine is a deterministic state machine: the same log gives the same book and the same trades, every time.
+Recovery: load the latest snapshot (say at sequence 1,000,000), then play every message after it. Snapshots are taken every few minutes, so there's never much log to replay.
+This is event sourcing: the log is the truth, the book is a view built from it, and the log is a perfect audit trail.
+Deep dive: Fault tolerance with zero data loss
+1
+The primary engine and a hot standby both follow the same sequenced log: a replicated state machine (module 10). The standby builds exactly the same book but sends nothing out.
+2
+The primary goes down. Its heartbeats stop, and the standby notices within milliseconds.
+3
+Who decides it's really dead? If both engines think they lead, both send fills: split brain. So leadership is decided by consensus, like Raft. Each new leader gets a higher epoch number (n → n+1), a fencing token; messages from an older epoch are rejected.
+4
+The standby finishes the log up to the last message, becomes primary, and carries on. RPO = 0 (module 11).
+A copy in a second data centre protects against losing a whole site, with a slightly longer switchover.
+
+Deep dive: Latency engineering
+The budget, gateway in to reply out: around 50 microseconds.
+
+Technique	What it does
+Co-location	trading firms rent racks inside the exchange's data centre; many exchanges give every rack the same cable length, so nobody is nanoseconds closer
+Kernel bypass	read packets straight from the network card, skipping the OS: no system calls on the fast path
+No GC pauses	allocate once at startup and reuse objects, so the runtime never stops the world
+Binary messages	fields at fixed offsets instead of text: almost nothing to parse
+Pinned cores	each engine thread on its own core, hot data kept in cache
+Measure the tail	p99 and p99.9, not just the average: 1 slow reply in 1,000 still hurts a real trader
+Deep dive: Market data for thousands of subscribers
+Every book change becomes an update (a price level changed, or a trade). The publisher turns the engine's output into a stream (module 12).
+UDP multicast: one packet goes out, and the network switches copy it to every subscriber at nearly the same moment.
+UDP can drop packets, so every update carries a sequence number. Rahul's firm sees 5001, 5002, 5004: 5003 is missing, a gap. It asks a retransmission server for 5003 and applies everything in order. Far behind? Load a fresh snapshot of the book instead.
+Two feeds: top of book (best bid and ask) and full depth (every level).
+Slower users, like Asha's app, get prices from their broker over a WebSocket: the broadcast fan-out from module 16.
+Deep dive: Risk checks and safety
+Pre-trade checks on every instruction, in microseconds. Fat-finger check: a buy at 1,015.00 instead of 101.50 is far outside the price band, so it's rejected.
+Credit and position limits per broker, and a rate limit per broker, so one runaway program can't flood the engine.
+Circuit breakers: if ACVS moves, say, 10% in five minutes, trading in it halts for a while, then reopens with an auction. Same name and reason as module 11's: stop a cascade before it spreads.
+Kill switches: a broker, or the exchange, can cancel everything a firm has resting with one command.
+Security: authenticated sessions, private or encrypted links, and each broker sees only its own executions (module 13).
+The audit trail comes for free: the sequenced log holds every message in order, so regulators can rebuild any moment of the day.
+Scaling and bottlenecks
+Bottleneck	Problem	Fix
+Hot symbols at the open	One book can't be split	Its own engine, on its own core
+The sequencer	Everything passes through it	Keep it tiny, batch log writes, or one sequencer per partition of symbols
+Market data bandwidth	Huge at the peak	Multicast, compact binary updates, slower merged feeds for slower users
+Gateway connections	Thousands of broker sessions	More gateways, each serving its own set of brokers
+End-of-day batch	Reports and clearing files for 100 M messages	Run after the close
+Trade-offs
+Decision	Choice	Why	Alternative
+Single-threaded or parallel matching	One thread per book, partition by symbol	Fast and deterministic	Parallel on one book: needs locking, loses determinism
+State storage	In memory + a replicated log	Microseconds, and durable	A database: easy queries, but adds milliseconds
+Market data transport	Multicast + retransmission	Fast and fair	TCP: reliable per subscriber, but slow to fan out
+Matching mode	Both: auctions at the open and close, continuous in between	Continuous matches every instant	An auction collects instructions and matches all at one price
+Follow-up questions
+What happens after a trade? Clearing and settlement: the shares and money actually move, on T+1 in many markets.
+Options and futures? The same matching core, but many more instruments and risk checks across positions.
+What's a dark pool? A venue that doesn't show its book; trades are published only after they happen. Useful for very large blocks.
+Stop or iceberg types? A stop waits for a trigger price, then enters the book. An iceberg shows only part of its size; each refill joins the back of the queue.
+Regulatory reporting? Every trade is reported to the regulator, straight from the log.

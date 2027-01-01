@@ -1,0 +1,248 @@
+Design a metrics and monitoring system like Prometheus, Thanos, Cortex and Mimir, Datadog, Google's Monarch or Uber's M3. Friday, 8 p.m. at allcsvideos.com: checkout's p99 jumps to 4 seconds, and Meera, the on-call engineer, gets paged within a minute. This is the system behind that graph and that pager: 10,000 servers and containers, about 1,000 numbers each, every 10 seconds, kept for years, and it must stay up exactly when everything else is going down.
+
+Key idea
+A firehose of tiny numbers comes in (1 million samples a second), a few fast questions go out. Write like a log (WAL, in-memory head, 2-hour blocks, Gorilla compression to ≈ 1.37 bytes per sample), spread series across replicated ingesters by a hash of the full label set, guard cardinality at the door, tier the data into cheap object storage, and keep alerting in its own failure domain with a dead man's switch.
+
+Requirements
+The design reuses: time-series databases and Gorilla compression (lesson 1), metrics, cardinality and burn-rate alerts (module 13), the LSM write path (module 6), sharding and consistent hashing (module 7), Kafka (module 8), object storage and inverted indexes (module 9), HyperLogLog (module 14) and backpressure (module 11).
+
+Scope questions
+Question	Answer	What it changes
+What do we monitor?	~10,000 hosts × ~1,000 series	10 M active series
+How often?	1 sample every 10 s per series	1 M samples / s
+How long do we keep it?	raw 15 days, 1-minute rollups 1 year, 1-hour rollups 5 years	tiered retention, 5 years
+How fast must queries be?	recent dashboards in under 1-2 s	dashboards < 1-2 s
+How fast must alerts fire?	within ~1 minute of the rule's condition being met	alerts < 1 min
+Logs and traces too?	out of scope: own pipelines (module 13), linked at the end	metrics only
+Push, or pull?	open: compare both in a deep dive, pick a mix	pull + push
+A firehose of tiny numbers coming in, a few fast questions going out, and an alert path that must never sleep.
+
+Functional
+1
+Ingest metrics from every host and service, by scraping or by push.
+2
+Store them as time series, with labels.
+3
+Query with aggregation: rates, sums by service, percentiles.
+4
+Dashboards + alerts: alert rules that notify the on-call engineer.
+5
+Downsample + retain: roll up old data, delete it on a retention schedule.
+Non-functional
+Write throughput: 1 M samples / s, with bursts on top.
+Scalable storage: grows with the number of series, with no redesign.
+Fast recent queries: that's what dashboards and alerts mostly ask for.
+Available alerting: the monitor must stay up when production is down.
+Cost efficiency: years of data must stay cheap.
+Multi-tenancy: per-team limits, so one team can't hurt everyone else.
+Estimation
+Quantity	How	Result
+Active series	10,000 × 1,000	10 M
+Ingest	10 M ÷ 10 s	1 M samples / s (the firehose)
+Raw bytes	1 M × 16 B (8 B timestamp + 8 B value)	16 MB / s
+Raw per day	16 MB × 86,400	≈ 1.4 TB / day
+Compressed	1 M × 86,400 × 1.37 B (Gorilla; Facebook reported ≈ 1.37)	≈ 120 GB / day, more than 10 × smaller
+15 days raw	120 GB × 15	≈ 1.8 TB; × 3 replicas ≈ 5.4 TB
+Head memory	10 M × ~3 KB per active series (rule of thumb)	≈ 30 GB RAM; × 3 ≈ 90 GB
+Queries	2,000 panels ÷ 30 s	≈ 67 / s; + 5,000 rules every 30 s ≈ 167 / s more
+The hard parts: a million writes a second, memory per series, and keeping years of history cheap. Queries are light by comparison.
+
+API
+Two ways in, two ways out (full examples in the Code tab).
+
+Method	Endpoint	Purpose
+GET	/metrics	Way in, pull. Every target serves a plain-text page: metric name, labels, current value. Collectors scrape it every 10 s
+POST	/api/v1/write	Way in, push, remote-write style (as Prometheus uses). A compressed batch of series with labels and samples, plus a tenant header (X-Tenant-ID: payments). Returns 200 accepted, or 429 when a tenant is over its rate or series limit
+GET	/api/v1/query_range	Way out, queries. A PromQL expression, a start, an end and a step
+-	alert rules	Way out, alerts. An expression, a for duration, a severity and a route. Stored as config, changed through review like code
+The example query: the per-second rate of checkout requests over 5 minutes, summed by status, with a 30-second step. It returns one series per status, a point every 30 s.
+The example rule: checkout's error ratio is above 1%, held for 5 minutes, severity page, routed to checkout's on-call team.
+Data model
+Everything is built around one idea: the time series.
+
+Piece	What it is	Example
+Series	a metric name + a set of labels; together they are its identity, hashed into a series ID	http_requests_total + service="checkout", status="500", pod="ck-7" → hash(name + labels) → series_id 9137
+change any label and it's a different series	pod="ck-8" → a different series
+Samples	(timestamp, value) pairs appended to a series in time order, grouped into chunks of ~120 samples and compressed	(19:00:00, 63.0), (19:00:10, 63.0), (19:00:20, 63.5), …
+Inverted index (module 9)	each label pair → a postings list of series IDs	service="checkout" → 9137, 9140, 9152. status="500" → 9137, 9188. Intersect → 9137
+Time blocks	the newest 2 hours live in the head block, in memory, protected by a write-ahead log. Every 2 h the head is cut into an immutable block (chunks, index, meta.json)	older blocks are merged into bigger ones and shipped to object storage
+Config store	rules, tenants and limits: small and separate	
+Hot data in memory, cold data in object storage: that's the shape of the whole system.
+
+High-level design
+text
+Copy
+Targets → Agents → Ingest gateway → Kafka → Ingesters ×3
+Ingesters → Object storage ← Compactor
+Grafana → Query frontend → Querier → Ingesters + Store gateway
+Store gateway → Object storage
+Rule evaluator → Alertmanager → Notifications → Meera
+Targets (pods, /metrics), Agents (scrape every 10 s), Ingest gateway (tenant, limits), Kafka (absorbs bursts), Ingesters ×3 (memory + WAL), Compactor (merge, downsample).
+Grafana (dashboards), Query frontend (split, cache), Querier (fan out, merge), Store gateway (loads blocks), Object storage (blocks, years).
+Rule evaluator (every 30 s), Alertmanager (dedupe, route), Notifications (pager, Slack, email).
+Write path: checkout's error count, from a server to storage
+
+1
+It starts at a target: a checkout pod serving /metrics.
+2
+An agent in each cluster scrapes its targets every 10 s. Short-lived jobs push instead.
+3
+Agents send batches to the ingestion gateway. It checks the tenant, enforces rate limits and series limits, and drops bad data.
+4
+A Kafka topic (module 8) absorbs bursts; an ingester that falls behind can catch up from it.
+5
+Ingesters split the series between them by a hash of the labels. Each sample goes to 3 ingesters: into memory and into a write-ahead log.
+6
+Every 2 hours they upload blocks to object storage. The compactor merges and downsamples them as background jobs, like problem 1's scheduler.
+Read path: Meera opens the checkout dashboard in Grafana
+
+1
+The query frontend splits the query by time and checks its results cache.
+2
+The querier fans out: the last few hours from the ingesters, older days from the store gateways, which load blocks from object storage. Then it merges the answers.
+Alert path
+
+1
+The rule evaluator checks every alert rule every 30 s, on fresh data.
+2
+When a rule fires, the Alertmanager deduplicates and groups it, then routes it to PagerDuty, Slack or email, through the notification system (module 8). Meera's phone buzzes.
+Three paths: a firehose of writes on top, and a few fast reads and alerts below.
+
+Deep dive: Pull or push?
+Pull (Prometheus' model)	Push
+How	the collector keeps a list of targets and scrapes each /metrics page on a schedule	each service sends its own metrics: Pushgateway, Prometheus remote write, or OTLP
+Big win	a failed scrape is known at once: up drops to 0, and that alone can alert	suits short-lived batch jobs (may finish before any scrape) and machines behind NAT or a firewall
+Pace	the collector sets it: a noisy service can't flood you	the sender sets it
+Cost	must find and reach every target, through service discovery (module 12), like the Kubernetes API	silence is ambiguous: down, or just quiet? You need heartbeats for pushers
+Our mix: agents pull inside each cluster, close to the targets, then push batches to us with remote write. Batch jobs push directly. And the up metric still tells you when a target dies.
+
+Deep dive: The write path and storage engine
+One ingester's write path:
+
+1
+Append to the WAL on disk. If the ingester goes down, nothing is lost.
+2
+Add each sample to the open chunk for its series, in memory. No index on disk is touched.
+3
+At ~120 samples, close the chunk, compress it, write it to disk.
+4
+Every 2 h, cut the head into an immutable block.
+5
+The compactor merges small blocks into bigger ones.
+That's an LSM tree (module 6): WAL ≈ commit log, head chunks ≈ memtable, 2-hour blocks ≈ sorted immutable files, plus compaction.
+
+Gorilla compression (lesson 1) on 4 samples of one CPU series, 10 s apart:
+
+1	2	3	4
+time	1,000	1,010	1,020	1,030
+Δ (delta)	-	10	10	10
+ΔΔ (delta of delta)	-	-	0	0
+value	63	63	63.5	63.5
+XOR with previous	-	0	few bits	0
+A delta of delta of 0 is stored in a single bit. Identical values XOR to 0: again 1 bit. When a value changes, only the few bits that differ are stored.
+64 B raw → a handful of bytes. On real data, Facebook's Gorilla paper reported ~1.37 bytes per sample.
+That's what makes 1 M samples / s affordable: ≈ 120 GB / day, not 1.4 TB.
+Deep dive: Sharding and replication
+10 M series don't fit on one machine. Hash each series' labels onto a hash ring of ingesters (consistent hashing, module 7).
+Series 9137 is owned by the next 3 ingesters on the ring: replication factor RF = 3.
+Quorum writes (module 10): a write succeeds when 2 of 3 confirm. One ingester (say ing-4) can go down with no data lost.
+Reads: the querier asks the replicas and drops duplicates, so each sample counts once.
+Hash the full label set, not just the metric name. hash(metric name) would put one hot metric like http_requests_total on a single node. hash(full label set) spreads it across every node.
+Shuffle sharding: each team writes to a small, random subset of ingesters, so one noisy team can't take everyone down.
+Adding an ingester moves only its share of the ring: about 1 / N of the series, not all of them.
+Deep dive: The query path
+Meera's dashboard: checkout requests per second, by status, over the last 6 hours.
+
+1
+Select: the inverted index finds every series with service="checkout". Say ~300, across pods and status codes.
+2
+Fetch only the chunks that overlap those 6 hours: the last 2 h from the ingesters, the rest from blocks.
+3
+Decompress.
+4
+rate() turns each counter into a per-second increase.
+5
+sum by (status) adds up all the pods: one line per status.
+Percentiles come from histograms. Each series counts requests into buckets: ≤ 100 ms, ≤ 250 ms, ≤ 500 ms, and so on. histogram_quantile adds the buckets across pods and estimates the p99.
+
+Watch out
+You can't average percentiles, but you can add bucket counts. Aggregate histograms, then take the quantile.
+
+Staying fast:
+
+The query frontend splits a long query per day, runs the pieces in parallel, and caches finished days. Yesterday doesn't change, so it's computed once.
+Limits protect everyone: max series per query, max samples loaded, and a timeout. One huge query can't starve the rest.
+Deep dive: Downsampling and retention
+Tier	Kept	Size
+raw, 10 s	15 days	≈ 120 GB / day
+1-minute rollups	1 year	6 × fewer points, 4 numbers each: ≈ 80 GB / day, 29 TB / year
+1-hour rollups	5 years	60 × smaller again: ≈ 2.4 TB for 5 years
+One minute → one rollup. Raw CPU samples 61, 63, 70, 64, 62, 66 become:
+
+min	max	sum	count	average
+61	70	386	6	≈ 64.3 = sum ÷ count
+Why all four? Averages can hide spikes; max keeps the spike (70). Sum and count let you re-average over hours.
+Histograms keep their bucket counts, added up per minute, so percentiles stay approximately right on old data too.
+Everything sits in object storage (module 9), which is cheap. Retention = delete whole blocks once they pass their age, never single samples.
+Compaction, downsampling and deletion run on a schedule and are run again if they fail: the job scheduler from problem 1.
+Deep dive: Cardinality
+Every unique combination of label values is its own series (the trap from module 13).
+
+20 endpoints × 5 status codes = 100 series. Cheap.
+Priya adds a user_id label to debug one student's problem. With 2 M users, that's up to 200 M series.
+At ~3 KB each in memory: 200 M × ~3 KB ≈ 600 GB of RAM, from one label. Ingesters run out of memory, and everyone's metrics suffer.
+Defend at the gateway:
+
+1
+Per-tenant active series limit, say 1 M. Past it, new series are rejected with a 429, and the team is told why.
+2
+Relabeling rules drop or rewrite dangerous labels like user_id before storage. Per-user detail belongs in logs and traces.
+3
+Watch it. Counting distinct series exactly is expensive, so estimate with HyperLogLog (module 14): ~12 KB per counter, within ~1%. A daily report shows each team its biggest metrics and which label is growing, before it becomes an outage.
+Deploys cause churn: every new pod name starts new series, and the old ones go stale. The head block has to hold both until the next block is cut.
+
+Deep dive: The alerting pipeline
+1
+The rule evaluator runs every rule every 30 s, on fresh data. It sits next to the ingesters, so it never waits on object storage.
+2
+Checkout's error ratio crosses 1%. The alert becomes pending, not firing: one bad minute shouldn't wake anyone.
+3
+If it stays above 1% for the full 5 minutes (for: 5m), it fires. If it drops back, it resets. The for clause stops flapping alerts.
+4
+Firing alerts go to the Alertmanager:
+Step	Example
+Dedupe	3 rule evaluator replicas send the same alert → Meera gets it once
+Group	50 checkout pods failing → 1 notification, not 50
+Inhibit	a whole cluster is down → mute the hundreds of alerts it causes
+Silence	planned maintenance → muted
+Route	page → PagerDuty, warning → Slack, ticket → email (the notification system, module 8)
+The best rules are SLO burn-rate alerts (module 13): a fast burn at 14.4 × pages someone now; a slow burn opens a ticket.
+
+Deep dive: Who monitors the monitor?
+If monitoring runs in the same cluster as checkout, the outage that breaks checkout can break the alerts too, exactly when Meera needs them.
+Separate failure domains: the alerting path runs in its own cluster, ideally in another region, with its own way to page.
+Meta-monitoring: a small, separate Prometheus watches your own ingesters, queues and rule evaluators.
+Dead man's switch: a watchdog alert is always firing, on purpose. An outside service expects it every minute. If it goes quiet, the outside service pages Meera: the alerting pipeline itself is broken. Silence becomes a signal.
+Degrade gracefully under load, with backpressure (module 11): shed long-range queries first, then dashboards. Recent ingestion and alert evaluation are kept last.
+Tip
+A slow dashboard is annoying. A missed page is an outage nobody hears about. Protect ingestion and alerting before everything else.
+
+Scaling and bottlenecks
+#	Bottleneck	Problem	Fix
+1	Ingestion spikes	a big deploy restarts thousands of pods; every new pod name creates new series at once	Kafka absorbs the burst, per-tenant limits cap it
+2	Ingester memory	the head holds every active series	add ingesters, cut blocks on time, keep cardinality in check
+3	Expensive queries	wide dashboards, long ranges	split by day + cache, precompute heavy expressions with recording rules, enforce limits
+4	Compaction lag	queries must open many small blocks and slow down	scale the compactor out by tenant, alert when it lags
+5	Multi-region	alerts must not cross an ocean	collect and alert inside each region; a global query layer (Thanos or Mimir style) merges every region into one view
+Trade-offs
+Decision	Choice	Why	Alternative
+Pull or push	both	pull knows when a target dies; push covers batch jobs and firewalls	pull only: must reach every target. Push only: silence is ambiguous
+One store or per region	per region + a global view	alerts stay local	one central store: simpler to query, but alerts depend on links between regions
+How much raw data	15 days raw, then rollups	balances questions answered against cost	longer raw: answers more, but costs memory, disk and money
+Build or buy	depends on scale and team	self-hosting Prometheus with Mimir, Thanos or VictoriaMetrics is cheaper at scale, but needs a team to run it	Datadog or Grafana Cloud run it all for you, but cost grows with every series
+Follow-up questions
+How do metrics link to logs and traces? Exemplars: a latency bucket stores a sample trace ID, so one click jumps from a spike to a real slow trace, and from there to its logs (module 13).
+Anomaly detection? Learn each series' normal daily and weekly pattern and alert on big deviations. Keep it to a few key metrics, because it's noisy at scale.
+Billing per tenant? Meter active series, samples ingested and query time per team: the same counters that enforce the limits.
+SLO dashboards? Recording rules precompute error ratios and burn rates, so every service gets an SLO page that loads instantly.
+Mobile and client metrics? Millions of phones can't be scraped. They push small batches to an ingestion endpoint, which aggregates them before storage, with strict label limits.

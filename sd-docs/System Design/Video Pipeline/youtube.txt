@@ -1,0 +1,224 @@
+Design YouTube: Meera uploads a one-hour lecture to allcsvideos.com, a 2 GB file straight from her camera. Minutes later, Asha presses play on a train in Mumbai: it starts in under 2 seconds, and in a tunnel it drops to a lower quality instead of stalling; in Frankfurt, Lukas watches the same lecture on his smart TV in sharp 1080p. At YouTube's scale that's about 500 hours uploaded every minute and over a billion hours watched every day. Lesson 1 built the video pipeline; this problem designs the whole product around it.
+
+Key idea
+Upload once, process in parallel: resumable uploads, an event-driven graph of idempotent tasks, and publish as soon as the low renditions are ready. Serve from the edge: about 100 Tbps only works with CDN and provider caches, an origin shield, and immutable segments. Keep metadata small and counts approximate: sharded, cached metadata, and view counts aggregated from a stream, never written one by one.
+
+The plan and callbacks
+The same ten-part plan, with seven deep dives: pipeline, CDN + edge, playback, view counts, storage, search + recs, access.
+
+From	Idea reused	Used for
+M17 · L01	the video pipeline: ladder, segments, ABR	pipeline
+M09 · L02	resumable uploads: parts, presigned URLs	API
+M05 · L05	CDNs: edge caching, cache keys	CDN + edge
+M07 · L02	sharding: split metadata by key	storage
+M08 · L02	Kafka: the view event stream	view counts
+M14 · L01	HyperLogLog: unique viewers	view counts
+M13 · L02	signed URLs: private + paid videos	access
+M15 · P02	Instagram's media pipeline: same pattern, for images	high-level design
+Requirements
+Scope questions
+Question	Answer	What it changes
+Which features?	Upload, adaptive watch, search, view counts, likes, comments, a light home page (subscriptions, recommendations)	core: upload + watch
+What scale?	~2 B monthly users, ~1 B hours watched / day (YouTube has publicly cited over a billion)	huge read traffic
+How much is uploaded?	~500 hours of video / minute (a commonly cited figure)	a steady flood of uploads
+Live streaming?	Out of scope; a follow-up	video on demand only
+How long is a video?	A few seconds to several hours	big files, resumable
+Which devices, and where?	Every device, every network, worldwide	many renditions, a global CDN
+How fast to start?	< 2 s, then no stalls	fast start, adaptive bitrate
+So: read-heavy, bandwidth-heavy and global, with a heavy processing pipeline behind every upload.
+
+Functional
+Upload (resumable, any length) and process into streamable renditions (transcode + package).
+Stream with adaptive bitrate.
+Search; see each video's title, description and view count.
+Like and comment per video.
+Home page: subscriptions and recommendations (kept light).
+Non-functional
+Fast and smooth: start in < 2 s, never stall.
+Watching extremely available: processing can lag a little, but playback should almost never fail.
+Durable uploads: once confirmed, never lost.
+Eventually consistent counts: views and likes can lag a little.
+Global scale, every region.
+Cost-efficient: storage and bandwidth dominate the bill.
+Estimation
+Assumptions: 500 h uploaded/min, 1 B h watched/day, 2.5 Mbps average, 5 B views/day.
+
+Quantity	How	Result
+Uploads	500 h/min × 1,440	720,000 h / day
+Renditions	720,000 h × 4.5 GB (lesson 1)	≈ 3.24 PB / day
+Originals	720,000 h × 2 GB	≈ 1.44 PB / day → total ≈ 4.7 PB / day, before replicas
+Per year	4.7 PB × 365	≈ 1.7 EB
+Watch hours	1 B h ÷ 24	≈ 41.7 M h every hour
+Watching now	on average	≈ 42 M viewers
+Egress	42 M × 2.5 Mbps	≈ 105 Tbps → only with CDN + ISP caches
+Views	5 B ÷ 86,400 s	≈ 58 K / s, peak ≈ 170 K / s
+Encoding	720,000 h × 5 renditions	3.6 M encoding hours / day ≈ 150,000 machines at real-time speed
+No single data centre can push 105 Tbps. The hard parts are bandwidth, storage and transcoding; metadata is the easy part.
+
+API
+Method	Endpoint	Purpose
+POST	/v1/videos	{ title, description } → { videoId, uploadUrls[ ] }: resumable upload URLs
+PUT	upload URLs	the file in parts, straight to object storage; a dropped part → resend just that part (module 9)
+POST	/v1/videos/{id}/complete	the upload is done → status → processing
+GET	/v1/videos/{id}	metadata + manifest URL
+GET	/v1/videos/{id}/manifest.m3u8	via the CDN, like every segment
+GET	/v1/search?q=	search
+POST	/v1/videos/{id}/like	a like
+POST	/v1/videos/{id}/views	watch events, batched, not one request per view
+GET	/v1/feed/home	the home page
+Your app servers never carry the bytes: uploads go to object storage, and segments come from the CDN.
+
+Data model
+Two worlds: a small, sharded database for metadata and a huge object store for the media.
+
+Video metadata
+Field	Notes
+video_id	shard key (video_id → shard A, B, C, D)
+uploader_id, title, description	
+status	uploading → processing → ready
+duration_s, renditions [ ], manifest_key, created_at	which renditions exist, and where the manifest lives in object storage
+Small, structured, read-heavy data. YouTube famously scaled MySQL with Vitess, which splits it into shards; a wide-column store (Cassandra) would also work.
+
+Other tables
+Table	Fields	Notes
+users + channels	user_id, channel_id, name	one channel per creator
+subscriptions	follower_id, channel_id	one row per pair
+comments	video_id (partition), comment_id, author_id, text	keyed by video
+counters	views, likes	kept apart, because they change all the time
+Object storage (the bytes)
+text
+Copy
+videos/v8f2/original.mp4
+videos/v8f2/720p/seg_00042.ts     video / rendition / segment
+thumbs/v8f2.jpg
+High-level design
+text
+Copy
+Upload: Meera → Upload svc (resumable URLs) → Object storage
+        Object storage → Event queue (object created) → Processing
+        Processing → Object storage (segments) · Metadata DB → Notify
+Watch:  Asha → Video API (metadata, manifest) ← Cache ← Metadata DB
+        Asha → CDN edge → Origin shield → Object storage
+Side:   Asha → Kafka (view events) → Counting (aggregate, HLL)
+        Video API → Search · Recommend (home page)
+Upload path
+
+1
+Meera's app asks the upload service for resumable upload URLs.
+2
+The bytes go straight to object storage, in parts, never through your app servers.
+3
+When the original lands, object storage emits an object-created event onto a queue.
+4
+The processing pipeline picks it up: split, transcode in parallel, package. Plus thumbnails, captions from ASR, and content checks.
+5
+Segments and manifests go back into object storage.
+6
+The pipeline marks the video ready in the metadata database, and subscribers are notified.
+Watch path
+
+1
+Asha's player asks the video API for the metadata and manifest URL; hot metadata comes from a cache in front of the database.
+2
+It fetches segments from a CDN edge near her. On a miss, the edge asks an origin shield, and only then object storage.
+3
+The player picks the quality per segment with adaptive bitrate, exactly as in lesson 1.
+Side flows: the player sends view events to Kafka, and a counting service aggregates them. The API feeds search and recommendations, which power the search page and the home page.
+
+Deep dive: Upload and processing at scale
+1
+Resumable uploads: a two-hour video over a shaky connection goes up in parts; a failed part is simply sent again.
+2
+An orchestrator builds a graph of tasks per video: split at keyframes → transcode every piece into every rendition (piece × rendition = one task) → package.
+3
+Tasks go onto a queue, and the worker fleet scales on queue depth (autoscaling, the deployment lesson).
+4
+Priority queues: a popular creator's short video goes to a high-priority queue; a backlog of long archive uploads can wait.
+5
+Idempotent tasks: the output key is fixed by video / rendition / piece. If a worker dies, retry the task; a duplicate just overwrites the same file.
+6
+Encoding is the big cost: YouTube has described building its own transcoding chips, Argos, instead of relying only on general-purpose CPUs.
+7
+Publish early: the low renditions finish first, so the video goes live at 360p within minutes, and 1080p and 4K arrive a little later.
+Deep dive: The CDN and the edge
+This is where most of the money goes.
+
+Popularity follows a power law: a small head of hot videos gets most of the views; a very long tail gets a few views each.
+Cache the head close: hot videos are cached at the edge, even inside internet providers' networks (Google calls its version Google Global Cache).
+The tail further back: served from bigger regional caches and the origin. Caching every video everywhere would waste edge space.
+Origin shield: many edges can miss on the same segment, but only one request reaches object storage.
+Pre-warm for a big premiere: push the first segments to the edges before anyone asks, so the first viewers hit warm caches.
+Simple cache keys: segments never change, so the key is video_id / rendition / segment_no. With a long TTL, nearly every request is a hit.
+Cost: every byte served from inside a provider's network is a byte you don't pay to carry across the internet.
+Deep dive: Fast start, smooth play
+1
+When Asha taps play, the player fetches the manifest and the first small segments right away.
+2
+It starts at a low rendition, so the first picture appears in ≈ 1 s.
+3
+ABR climbs as the buffer fills (lesson 1).
+4
+It prefetches about 30 s ahead, not the whole video, so little is wasted if she leaves.
+5
+Seeking uses the segment index: minute 40 with 6 s segments = segment 400, one request.
+Quality of experience (QoE) metrics, measured on real devices:
+
+Metric	Meaning
+Startup time	tap → first frame; lower is better
+Rebuffer ratio	stalled time ÷ watch time
+Players report them, and you tune the ladder, the CDN and the start logic against them.
+
+Deep dive: Counting views
+A viral video can get millions of views an hour.
+
+Never do one database write per view: a single hot row with millions of writes would melt.
+Batch → stream → counters: players batch their watch events and send them to Kafka; a stream processor adds them up in short windows (like top-K trending, module 14, problem 2) and adds the totals to sharded counters (total = the sum of the shards). One write per window, not per view.
+Which plays count: filter out bots, and de-duplicate repeat plays from the same viewer.
+Unique viewers: a HyperLogLog per video: ≈ 12 KB, < 1% error (module 14).
+Eventually consistent: historically YouTube even paused new videos near 301 views while it checked them.
+Likes: one record per user (nobody likes twice) plus a fast aggregated counter for display.
+Deep dive: Metadata and storage at scale
+Metadata sharded by video ID: hash(video_id) → exactly one shard.
+Hot rows (a viral video's title and manifest link) sit in a cache; read replicas absorb the rest. A viral video is served from memory.
+Storage is the bigger problem: ≈ 4.7 PB a day. Most videos are rarely watched after their first weeks, so their renditions move hot → warm → cold, cheaper tiers (the object storage lesson).
+Delete + regenerate: drop rarely used renditions (like 4K of a video nobody watches) and regenerate them from the original if anyone asks. That trades a little compute and a slower first play for a lot of storage. The original is never deleted.
+Deep dive: Search and recommendations
+Search: an inverted index over titles, descriptions and even captions (the search lesson); each word points to the videos that contain it. A ready event updates the index, so a video is searchable within minutes.
+Recommendations, two stages: candidate generation picks a few hundred videos out of billions, then a ranking model orders them for your home page. Module 21 covers it.
+Subscriptions feed: the fan-out problem from the news feed design: new uploads from the channels you follow.
+Deep dive: Access control and copyright
+Signed URLs or cookies: private, unlisted and paid videos still go through the CDN, so the API hands out signed URLs or signed cookies that expire quickly. The edge checks the signature on every request (valid → serve, expired → denied) with no call back to your servers.
+DRM for premium content (lesson 1): segments are encrypted; the player gets keys from a license server (Widevine, FairPlay, PlayReady).
+Content ID: each upload's audio and video are fingerprinted and matched against reference files from rights holders. On a match, the rights holder's policy applies: block it, track it, or share its ad revenue.
+Scaling and bottlenecks
+#	Bottleneck	Problem	Fix
+1	Egress bandwidth	about 100 Tbps leaves your caches	edge + ISP caches, efficient codecs
+2	Transcoding spikes	uploads surge after big events	queue-based autoscaling, priorities, dedicated encoders
+3	Viral videos	cold to hot in minutes	pre-warming, the origin shield, collapsing identical requests
+4	Hot metadata keys	millions read the same row	cache them, copy hot keys across cache servers
+5	Global replication	viewers in every region	replicate metadata across regions, cache media locally
+6	Likes + comments	bursts on viral videos	sharded counters and queued writes (Instagram, module 15)
+Trade-offs
+Decision	Choice	Why	Alternative
+When to package	Pre-transcode every rendition, package on demand where useful	instant first play	Just-in-time: store less, but costs compute and a slower first play
+Where renditions live	Tiered storage	a cheap long tail (cost: a slower first play when cold)	Everything hot: simple, but an expensive long tail
+Whose CDN	Your own, inside ISPs at YouTube scale	cheapest at that scale (but you build and run it)	A third-party CDN: zero setup, pay per byte; right for a smaller site like allcsvideos.com
+Codec	H.264 for everything, AV1 for popular videos	H.264 plays everywhere; AV1 saves bandwidth where it pays off	AV1 everywhere: less bandwidth, but far more compute to encode
+Counts	Exact likes, approximate views	like records are one per user; views and unique viewers are eventually consistent	Exact views: one hot row per viral video
+Follow-up questions
+Live streaming? Ingest servers transcode in real time, and low-latency HLS brings the delay down to a few seconds. Live chat is the live comments design (module 16, problem 2).
+Shorts? Short vertical videos in a swipe feed: prefetch the next few videos, so every swipe starts instantly.
+Watch offline? Download one rendition, encrypted with DRM, under a license that expires.
+Multiple languages? Extra audio tracks and caption files, listed in the manifest; the player picks the right ones.
+Creator analytics? The same Kafka view events, aggregated per video and per hour into an analytics store.
+Final design
+1
+Creators upload in parts through resumable URLs, straight into object storage.
+2
+An object-created event starts the processing pipeline: transcode in parallel, package, store the segments back.
+3
+The metadata database, sharded (Vitess) and cached, marks the video ready and notifies subscribers.
+4
+Viewers get metadata from the video API and segments from CDN edges, backed by an origin shield.
+5
+View events flow through Kafka into counters (with HyperLogLog), and search and recommendations fill the home page.

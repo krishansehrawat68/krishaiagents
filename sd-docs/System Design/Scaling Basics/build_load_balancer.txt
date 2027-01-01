@@ -1,0 +1,123 @@
+in_rotation() lists backends that are healthy and not draining. An unknown strategy raises ValueError.
+Implement round_robin, weighted, least_connections, two_choices and ip_hash.
+start adds 1 to active. finish takes 1 away.
+Health checks: 3 failures in a row remove a server. 2 passes bring it back.
+On ConnectionError, mark the backend out at once and retry once. No backend gives a 503 response.
+drain, is_drained and undrain support zero-downtime deploys
+
+All state is per backend name. 2. Round robin keeps a counter. Weighted uses a smooth score. Least connections is min by active. IP hash is crc32 mod pool size. 3. Health checks flip a flag at the thresholds. 4. handle retries once, with finish in a finally.
+
+O(n) per pick for n backends (fine for tens of servers); two choices only compares 2
+balancer.py
+Python
+Copy
+"""A layer 7 style load balancer over fake backends: algorithms, health checks, draining."""
+import random
+import zlib
+ 
+from backends import Backend, NoHealthyBackend, Request, Response
+ 
+STRATEGIES = ("round_robin", "weighted", "least_connections", "two_choices", "ip_hash")
+ 
+ 
+class LoadBalancer:
+    def __init__(self, backends: list[Backend], strategy: str = "round_robin",
+                 rng: random.Random | None = None, fail_after: int = 3, pass_after: int = 2) -> None:
+        if strategy not in STRATEGIES:
+            raise ValueError(f"unknown strategy {strategy!r}")
+        self.backends = list(backends)
+        self.strategy = strategy
+        self.rng = rng or random.Random(0)
+        self.fail_after, self.pass_after = fail_after, pass_after
+        self.healthy = {b.name: True for b in self.backends}
+        self.draining: set[str] = set()
+        self.fails = {b.name: 0 for b in self.backends}
+        self.passes = {b.name: 0 for b in self.backends}
+        self._turn = 0
+        self._current = {b.name: 0 for b in self.backends}  # smooth weighted round robin
+ 
+    def in_rotation(self) -> list[Backend]:
+        return [b for b in self.backends if self.healthy[b.name] and b.name not in self.draining]
+ 
+    # ---- choosing ------------------------------------------------------
+    def pick(self, request: Request | None = None) -> Backend:
+        pool = self.in_rotation()
+        if not pool:
+            raise NoHealthyBackend("no backend in rotation")
+        if self.strategy == "round_robin":
+            backend = pool[self._turn % len(pool)]
+            self._turn += 1
+            return backend
+        if self.strategy == "weighted":
+            total = sum(b.weight for b in pool)
+            for b in pool:
+                self._current[b.name] += b.weight
+            best = max(pool, key=lambda b: self._current[b.name])  # first wins a tie
+            self._current[best.name] -= total
+            return best
+        if self.strategy == "least_connections":
+            return min(pool, key=lambda b: b.active)  # first wins a tie
+        if self.strategy == "two_choices":
+            if len(pool) == 1:
+                return pool[0]
+            a, b = self.rng.sample(pool, 2)
+            return b if b.active < a.active else a
+        ip = request.client_ip if request else ""
+        return pool[zlib.crc32(ip.encode()) % len(pool)]  # ip_hash
+ 
+    def start(self, request: Request) -> Backend:
+        backend = self.pick(request)
+        backend.active += 1
+        return backend
+ 
+    def finish(self, backend: Backend) -> None:
+        backend.active -= 1
+ 
+    def handle(self, request: Request) -> Response:
+        """Send one request. A backend that fails is pulled out at once (passive check)
+        and the request is tried once more on another backend."""
+        for _ in range(2):
+            try:
+                backend = self.start(request)
+            except NoHealthyBackend:
+                return Response(503)
+            try:
+                return backend.serve(request)
+            except ConnectionError:
+                self._mark_down(backend.name)
+            finally:
+                self.finish(backend)
+        return Response(503)
+ 
+    # ---- health --------------------------------------------------------
+    def _mark_down(self, name: str) -> None:
+        self.healthy[name] = False
+        self.passes[name] = 0
+ 
+    def run_health_checks(self) -> None:
+        """One round of active checks: 3 fails in a row out, 2 passes in a row back in."""
+        for b in self.backends:
+            if b.check():
+                self.fails[b.name] = 0
+                self.passes[b.name] += 1
+                if not self.healthy[b.name] and self.passes[b.name] >= self.pass_after:
+                    self.healthy[b.name] = True
+            else:
+                self.passes[b.name] = 0
+                self.fails[b.name] += 1
+                if self.fails[b.name] >= self.fail_after:
+                    self.healthy[b.name] = False
+ 
+    # ---- deploys -------------------------------------------------------
+    def drain(self, name: str) -> None:
+        self.draining.add(name)
+ 
+    def is_drained(self, name: str) -> bool:
+        return name in self.draining and self._by_name(name).active == 0
+ 
+    def undrain(self, name: str) -> None:
+        self.draining.discard(name)
+ 
+    def _by_name(self, name: str) -> Backend:
+        return next(b for b in self.backends if b.name == name)
+Finished this task?

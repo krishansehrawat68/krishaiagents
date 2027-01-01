@@ -1,0 +1,111 @@
+You change a DNS record instantly, yet users keep reaching the old server for a full hour. This lesson goes deeper into DNS: what the authoritative server stores (the zone file and its record types), how long everyone may keep its answers (TTL and caching), how to move a server safely, negative caching, and how DNS steers traffic with different answers for different users.
+
+Key idea
+A domain is a small table of records: A and AAAA for addresses, CNAME for aliases, MX for email, TXT for proofs, NS for who's in charge. Every answer is cached at every level for its TTL: short means fast changes but more lookups, so lower the TTL days before a move. DNS can steer traffic by rotation, weight, location and health, and anycast lets the network pick the nearest server. But DNS routing is coarse and slow to change, so load balancers finish the job.
+
+The hook: an hour to notice
+You move your website from the old server 203.0.113.10 to the new one 198.51.100.20. You update the DNS record and start shutting down the old server.
+At minute 0, some users reach the new server, but about half still land on the old one.
+10 minutes later, the same. 30 minutes later, some are still stuck. It takes 60 minutes before the last of them moves over.
+You changed the record instantly. Why did the internet take an hour to notice? And how do big sites move servers without anyone noticing?
+
+Quick recap: one lookup, two kinds of query
+From Module 1: the browser checks its own cache, then the OS cache. On a miss it asks a recursive resolver (usually your internet provider), which walks down the tree: root server → .com TLD server → authoritative server, which returns the IP.
+
+Query	Between	What it asks
+Recursive	your computer → resolver	one question: find me the final answer, whatever it takes
+Iterative	resolver → each server	each server just gives its best hint, "ask over there", and the resolver does the walking
+Why split it? Your laptop sends one small question and waits. The heavy lifting and the caching happen in the resolver, which is shared by thousands of users.
+
+The zone file: record types
+The authoritative server holds a zone file: the list of records for one domain. Each record has a name, a type and a value, plus a TTL (full zone file in the Code tab).
+
+Type	What it does	Example for allcsvideos.com
+A (address)	name → IPv4 address, the address browsers connect to	allcsvideos.com → 203.0.113.10
+AAAA	name → IPv6 address, the newer, much longer addresses	→ 2001:db8::10
+CNAME (canonical name)	an alias: this name is just another name for that one	www.allcsvideos.com → allcsvideos.com
+MX (mail exchange)	which servers accept email for the domain, with a priority (lower is tried first)	10 mail1.…, 20 mail2.… (the backup)
+TXT	free text: ownership checks and SPF	"site-verification=kqzxwp", "v=spf1 mx -all"
+NS	which name servers are authoritative for the domain	ns1.provider-a.net, ns2.provider-a.net
+SOA (start of authority)	admin details for the zone	primary name server, a serial that changes with every edit, a few timers
+CAA (certificate authority)	which CAs may issue HTTPS certificates for the domain	issue "letsencrypt.org": only Let's Encrypt
+Details worth knowing:
+
+CNAME: a resolver that asks for www follows the alias, then looks up the target's A record.
+No CNAME at the apex (the bare domain). A CNAME must be the only record for its name, and the apex always needs other records, like NS and SOA. That's why many DNS providers offer a special alias record for the apex: it acts like a CNAME but answers with plain addresses.
+MX: mail servers try mail1 at priority 10, and fall back to mail2 at priority 20 if it's down.
+TXT ownership check: a service asks you to publish a code, then looks it up.
+SPF (v=spf1 mx -all): only your MX servers may send email for the domain. It helps mail providers catch fake email.
+NS: these are the servers the .com TLD pointed the resolver to. There are at least two, so one can fail.
+TTL and caching
+Every record carries a TTL (time to live), in seconds. The A record says 3600: one hour. It's a promise from the authoritative server: you may reuse this answer for up to 3600 s, without asking again.
+
+Copies are cached at every level: the resolver, the OS and the browser each keep one.
+Each copy counts down from when it arrived, not from when you change anything. Only at zero does that cache ask again.
+When the resolver passes its answer on, it sends only the time that's left. If its copy has 1200 s left, your computer gets TTL 1200, not 3600. So no copy outlives the resolver's.
+Who picks the TTL? You do, and it's a trade-off
+Short TTL (60 s)	Long TTL (86,400 s = 1 day)
+Changes	reach everyone within a minute	can take up to a whole day
+Emergencies	if a server dies, move traffic away fast	no quick moves
+Lookups	each resolver asks 1,440 times a day, per name	each resolver asks once a day
+Cost	more DNS load, a bigger provider bill, more users waiting 20-100 ms for a full lookup instead of < 1 ms	lookups are cheap, and usually instant
+Typical choices: 300 s to 1 hour for records that might change, a day or more for records that almost never change, like NS records.
+
+The opening puzzle, and moving a server the right way
+The A record had a TTL of 3600 s. Thousands of resolvers had cached the old address, each fetched at a different moment, so each timer had a different amount left.
+
+A resolver that refreshed just before the change keeps sending users to the old server for almost the full hour.
+One about to expire moves over at once.
+Each cache keeps the old answer until its own timer runs out. That's why half the users were stuck, and the last ones took an hour.
+
+The fix (plan ahead):
+
+1
+Lower the TTL from 3600 → 60 s, a day or two before the move.
+2
+Wait one old TTL (here 1 hour), so every long-TTL copy expires. Now no cache holds the answer for more than a minute.
+3
+Change the IP in the A record. Within about 60 s, every resolver asks again and gets the new one.
+4
+Clean up: keep the old server running for a while, because a few resolvers hold answers longer than they should. Once its traffic drops to zero, shut it down and raise the TTL back to 3600.
+Before: stale for up to 1 hour. With the trick: up to 1 minute. The cost is a day or two of extra lookups, which is tiny.
+
+Negative caching: a name that doesn't exist
+Someone asks for api.allcsvideos.com before you've created it. The authoritative server answers NXDOMAIN: no such name.
+
+That "no" gets cached too: negative caching. How long comes from one of the SOA timers, here 3600 s.
+Create the record a minute later, and anyone whose resolver already got the "no" keeps getting it until that hour runs out.
+Fix: create records before anyone looks them up, and keep the negative TTL modest.
+DNS routing: different answers for different users
+The authoritative server doesn't have to give everyone the same answer, which makes DNS a simple traffic director.
+
+Type	How it works	Example
+Round robin	several A records, returned in a rotated order for each query. Most clients use the first, so users spread out	203.0.113.10, .11, .12
+Weighted	control the split	90% to current servers, 10% to a new version being tested. If it misbehaves, set its weight to 0 and traffic drains as caches expire
+Latency / geo	answer based on where the user is	Mumbai user → Mumbai IP. London user → Frankfurt IP
+Failover	health-checked: the provider checks each region every few seconds (say every 10 s)	Mumbai stops responding → DNS stops handing out its address and sends Mumbai users to the next closest region
+Anycast	the same IP is announced from many locations; the internet's own routing picks the nearest copy	the DNS answer never changes, so no caching delay
+How does geo routing know where you are? It looks at the resolver that's asking, which is usually close to you. Some resolvers also pass along part of your IP to make it more accurate.
+The payoff: from Mumbai, a round trip to Virginia is about 200 ms. To the Mumbai servers, about 10 ms.
+Failover catch: a user whose resolver cached the Mumbai address keeps trying it until the TTL runs out. That's why failover records use short TTLs, like 60 s.
+Anycast in DNS itself: there are 13 root server addresses, but behind them sit more than 1,000 servers around the world. Public resolvers like 1.1.1.1 work the same way.
+Two big limits of DNS routing
+DNS routing is cheap and works for every user on the internet, but:
+
+1
+Caching: a cached answer can't be taken back. Failovers and weight changes only take effect as caches expire, and some resolvers and apps keep answers longer than the TTL.
+2
+Coarse: one answer per lookup, not per request. One resolver at a big ISP can serve hundreds of thousands of users, all with the same cached answer. And DNS can't see how busy each server is: it can't balance individual requests or keep a user on one server.
+For that you need a load balancer, which decides for every single request (Module 4). In practice you use both:
+
+text
+Copy
+DNS (picks the region) → Load balancer (picks the server, per request) → App server
+In the real world
+Managed DNS providers: Amazon Route 53, Cloudflare, Google Cloud DNS. They run anycast name servers around the world and offer weighted, latency, geo and failover routing, with health checks built in.
+A single point of failure: every visit starts with a DNS lookup.
+October 2021 (seen in Module 1): Facebook, Instagram and WhatsApp went dark for about 6 hours when their DNS became unreachable.
+October 2016: a huge attack on the DNS provider Dyn made Twitter, Netflix and GitHub unreachable for many users, for hours.
+The fix: two providers. List name servers from two different providers in your NS records (ns.provider-a.net, ns.provider-b.net) with the same zone on both. If one goes down, resolvers ask the other. Cost: keep both zones in sync, and advanced routing may differ between them.
+Tip
+In an interview, mention DNS as the first hop: geo routing → nearest region, short TTLs → fast failover, and more than one provider for resilience.

@@ -1,0 +1,234 @@
+Design ad click aggregation: count about a billion ad clicks a day, show advertisers live counts less than a minute behind, and bill them exactly. Meera runs an ad for her system design course on allcsvideos.com and pays ₹5 per click, with a budget of ₹10,000 a day. Rahul's accidental double tap must count once, a bot's 500 clicks from one IP address must count zero times, and the month-end invoice must match the clicks exactly: none lost, none counted twice. Google and Facebook solve the same problem.
+
+Key idea
+Two paths: a fast path for dashboards and an exact path for money (the Lambda architecture). Count by event time in 1-minute tumbling windows with watermarks and side outputs for late clicks. Get exactly once from checkpoints with Kafka offsets, writes of totals (not increments) and dedupe by click ID. A nightly recount from raw events reconciles, invoices come from an append-only ledger, and the kept raw events let you fix any bug.
+
+Requirements
+The design reuses: column stores, rollups and real-time OLAP (lesson 1 of this module), windows, watermarks, checkpoints, Lambda and Kappa (module 12), Kafka offsets and exactly-once (module 8), combiners and salting (top K trending), Bloom filters and HyperLogLog (module 14), and the ledger (module 19).
+
+Scope questions
+Question	Answer	What it changes
+How many clicks?	~1 billion a day, peaks of 50,000 / s (plausible for a large ad network)	a huge stream
+How fresh must dashboards be?	about 1 minute behind real time	fresh within ~1 minute
+How accurate?	dashboards: slightly approximate is OK. Billing: exact + deduplicated	billing must be exact
+Can clicks arrive late?	yes: offline phones send them on reconnect, minutes or even hours later	count by event time
+How long do we keep the data?	raw clicks 30-90 days, aggregates for years	raw: days, aggregates: years
+Do we handle fraud?	yes: filter bots and duplicates before anyone is billed	filter fraud first
+What do advertisers ask?	clicks for ad 42 in the last 5 min, the top 100 ads in the last hour, filters by country and placement	time ranges, top N, filters
+A huge stream of small events, live counts that are nearly right, and final counts that must be exactly right, because they're money.
+
+Functional
+1
+Ingest every click, and send the user on to the advertiser's page.
+2
+Aggregate: clicks per ad, per minute, also split by country and placement.
+3
+Query by time range, with filters.
+4
+Top N: the top 100 ads in a window.
+5
+Reconcile: exact numbers for billing.
+Non-functional
+Correctness: no click lost, none counted twice.
+Exactly-once aggregation, even when machines fail.
+Scale: 50,000 clicks / s at peak.
+Low latency: dashboards fresh within 1 minute, queries answered in under 1 second.
+Fault tolerance: if something breaks, play the events again.
+Auditability: every invoice traces back to the raw clicks.
+Estimation
+Quantity	How	Result
+Clicks / s	1 B ÷ 86,400 s	≈ 11,600 / s average
+Peak	≈ 4 × average	50,000 / s
+Raw / day	1 B × 200 B	200 GB
+30 days	200 GB × 30	6 TB
+Aggregates, upper bound	2 M active ads × 1,440 min (if every ad got a click every minute)	2.88 B rows
+Aggregates, real	rows only for minutes with clicks (sparse)	~100 M rows / day
+Into Kafka	50,000 × 200 B	10 MB / s
+Dashboards	queries	~1,000 / s
+The bytes are easy. The hard part is counting every click exactly once, on time, while it streams in.
+
+API
+Method	Endpoint	Purpose
+GET	/c?ad=42&p=search&cid=…	Click tracking. The ad's link points at the click server with the ad ID, placement and click ID. It logs the click and answers 302 → Meera's landing page. The browser follows; the user barely notices
+POST	/v1/events/click	Mobile app SDK. Body { click_id: "9b1e…", ad_id, ts, placement }
+GET	/v1/ads/{id}/clicks	One ad's clicks: from + to, granularity=1m, groupBy=country. Returns [{ minute, country, clicks }], one row per minute per country
+GET	/v1/ads/top?window=1h&n=100	Top ads: window 1 hour, N = 100. Returns [{ ad_id, clicks }], ranked
+click_id is a UUID created by the client before sending. If it sends again, the same ID tells you it's a duplicate.
+Data model
+Raw click event (~200 bytes)
+Field	Notes
+click_id	UUID
+ad_id, campaign_id	which ad
+ts	event time
+user_hash, ip	hashed user or device, IP address
+country, placement	dimensions
+Raw events live in two homes:
+
+Kafka, topic clicks, partitioned by ad_id, kept 7 days.
+The data lake: Parquet files in object storage, partitioned by date + hour, kept 90 days (lesson 1 of this module).
+Aggregates
+Field	Notes
+ad_id, minute	the key
+country, placement	dimensions
+clicks, billable	the counts
+One row per combination that had clicks. They live in a real-time OLAP store (ClickHouse, Druid or Pinot): a column store, partitioned by day.
+
+Billing ledger
+Field	Notes
+advertiser_id, period	who and when
+billable_clicks, amount	what they owe
+Append only, like the ledger from module 19. The rule that ties it all together: every invoice line traces back to raw click IDs.
+
+High-level design
+text
+Copy
+Click servers → Kafka (clicks · by ad_id)
+  ├→ Streaming job (Flink · 1-min windows) → OLAP store
+  │     → Query service → Meera's dashboard (per minute)
+  └→ Data lake (Parquet files)
+        → Nightly job (Spark · exact) → Reconcile
+        → Billing ledger
+Asha's click, start to finish
+
+1
+Asha clicks the ad. Her browser hits a click server, which logs the click and sends a 302 to Meera's course page.
+2
+The click server does nothing heavy: it appends the event to Kafka, partitioned by ad ID, so the redirect takes milliseconds.
+3
+A streaming job in Flink reads the partitions. It drops duplicates, filters fraud, and counts clicks per ad in 1-minute windows, on event time.
+4
+Every minute it writes the totals to a real-time OLAP store like ClickHouse.
+5
+The query service reads those rows, and Meera's dashboard shows her clicks minute by minute, less than a minute behind.
+6
+Meanwhile, a second consumer copies every raw event into the data lake as Parquet files.
+7
+Every night, a Spark job recounts yesterday from the raw events, exactly.
+8
+Reconciliation compares the two. If they agree, great; if not, the batch numbers win.
+9
+The exact numbers go into the billing ledger. Meera's invoice: 1,000 billable clicks × ₹5 = ₹5,000.
+A fast path for dashboards, an exact path for money: the Lambda architecture (module 12).
+
+Deep dive: Windows and time
+Event time = when the user clicked. Processing time = when the job sees it. Usually a second apart.
+Lukas clicked on a train, offline, at 10:00:30. His phone sends the click at 10:03. By processing time it lands in the wrong minute. Billing and dashboards need event time (module 12).
+1-minute tumbling windows on event time: 10:00-10:01, then 10:01-10:02, then 10:02-10:03. Each click lands in exactly one window.
+Watermark: tracks progress, "we've probably seen every click up to 10:02".
+Allowed lateness, 1 minute, for the live view: the 10:00 window closes when the watermark passes 10:02, and its total is written.
+Later still, like Lukas's click (the watermark is already past 10:02): never dropped. It goes to a side output, which corrects the stored total, and the nightly batch job counts it anyway. The click isn't lost, it's just late.
+Deep dive: Exactly-once counting
+Double counts come from two places: the user (Rahul's double tap) and us (a machine fails and events are processed again).
+
+Our side:
+
+1
+The Flink job checkpoints its counts together with the Kafka offsets it has read: say offset 8,800 (module 12).
+2
+A worker fails. The job restores the checkpoint and rewinds Kafka to 8,800. Events after it are processed a second time.
+3
+So writes to the output store must be safe to repeat. Send an increment ("+3 for ad 42") and the second pass adds 3 again: a double count.
+4
+Instead, write the total: ad 42, minute 10:00, has 120 clicks, as an insert or update by key. Writing it twice leaves the same row.
+5
+Or use transactional writes that commit together with the checkpoint. Either way, each click affects the result exactly once (module 8).
+The user's side:
+
+Both of Rahul's taps carry the same click ID (click_id A), because it was baked into the link when the ad was shown. Tap 2 is dropped.
+The job keeps recently seen click IDs in its state with a time to live of 1 hour. A repeated ID is dropped.
+At huge scale, a Bloom filter gives a fast first check (module 14): definitely new → count; maybe seen → exact check. The nightly job dedupes exactly anyway.
+Deep dive: Hot ads
+Partitioning by ad ID sends all of an ad's clicks to one worker, which keeps each count in one place. But a viral ad (a free course on the home page) gets 20,000 clicks / s: its worker is overloaded while the others sit idle.
+
+1
+Pre-aggregate. A first stage sums each ad's clicks for a few seconds, after dedupe, and sends one partial count: "ad 7, 400 clicks". One message instead of 400. The combiner from top K trending.
+2
+Salt the key. Ad 7 becomes ad 7#0 through ad 7#9, spread over 10 workers, ≈ 2,000 clicks / s each. A final step adds the 10 partial counts back together per minute, as in module 14.
+Only the hottest ads get salted, and the counts themselves tell you which ones. As traffic grows, add partitions and workers.
+
+Deep dive: Fraud and invalid traffic
+Advertisers pay per click, so fake clicks take real money: competitors, click farms and bots all try it.
+
+Rule	Example	Verdict
+1. Same IP or device clicking the same ad again and again	500 clicks / hour from one IP address isn't a person	not billable, rule 1
+2. A click without an impression	the ad was never shown → fake	not billable, rule 2
+3. Impossible rates	faster than a human can tap, or from data-center IPs on reputation lists	not billable, rule 3
+Beyond rules, an ML model scores each click (module 21).
+
+Watch out
+Mark invalid clicks, don't delete them. Every click is billable or not, with a reason. Dashboards can show both counts, Meera pays only for billable clicks, and every decision can be audited later.
+
+Deep dive: Storing aggregates for fast queries
+Ad 42's clicks in the last 5 minutes: 5 rows at minute grain. Easy.
+The last 30 days at minute grain: 43,200 rows per filter combination. Too many to scan.
+Roll up (lesson 1): minute rows → hour rows → day rows. Now 30 days reads just 30 day rows.
+Like downsampling in time-series databases: keep minutes for 7 days, hours for 1 year, days for years.
+It's a column store, so a query reads only the columns it needs; country and placement are just columns to filter and group by.
+It's partitioned by date, so last week's query skips every other partition (example query in the Code tab).
+Deep dive: Reconciliation and billing
+Every night, the batch job:
+
+1
+Reads yesterday's raw clicks from the lake.
+2
+Removes duplicates by click_id.
+3
+Applies the same fraud rules.
+4
+Counts exactly.
+Then it compares, ad by ad, against a tolerance of 0.5%:
+
+Ad	Stream	Batch	Gap	Action
+42	1,002	1,000	0.2% (late clicks, a missed duplicate)	under tolerance → log it
+77	900	1,200	25%	something is broken → alert the on-call engineer
+Either way, the batch numbers are the source of truth for invoices.
+They go into the billing ledger, append only (module 19): debit Meera's account, credit ad revenue, 1,000 × ₹5 = ₹5,000.
+Each entry records which nightly job produced it, so Priya, our analyst, can trace any invoice line back to the raw click IDs.
+Corrections are new entries, never edits. Invalid clicks found later become a credit, with a reason.
+Deep dive: Replay and recovery
+1
+Priya spots a bug: for 3 days, a fraud rule wrongly marked one partner site's real clicks as invalid.
+2
+The raw events were kept, so it's fixable. Correct the code first, then play the events again: from Kafka (7 days) or from the lake for anything older.
+3
+The fixed job writes into a new table version, clicks_v2, while v1 keeps serving the dashboards.
+4
+When v2 catches up, compare them, then switch the dashboards over. That's the Kappa style (module 12).
+5
+The ledger gets correction entries for those 3 days. Again, never edits.
+This only works because the raw log is never changed, and is kept. Raw data is the safety net for every bug.
+
+Deep dive: Top N and unique users
+Top 100 ads in the last hour: each worker owns a set of ads, so its counts are complete. It keeps a min-heap of its own top 100. A final step merges the local lists and keeps the global top 100, exactly as in top K trending (module 14).
+Unique users per ad: storing every user ID is expensive. A HyperLogLog per ad per hour uses about 12 KB, with around 1% error. HyperLogLogs merge, so hourly sketches add up to daily uniques. Fine for dashboards, and billing never depends on them.
+Scaling and bottlenecks
+#	Bottleneck	Problem	Fix
+1	Peak traffic	promotions push 50,000 clicks / s	Kafka absorbs the burst; stateless click servers scale out
+2	Hot ads	one ad, one overloaded worker	pre-aggregate, salt the hottest keys
+3	Late data	after an outage, phones send hours of clicks at once	side outputs and the nightly job absorb them, without keeping old windows open forever
+4	OLAP write load	a write per click would swamp it	one row per ad per minute, in batches
+5	Kafka retention	7 days of raw clicks ≈ 1.4 TB, ~4 TB with 3 replicas	a week in Kafka, everything older in the cheap lake
+6	Many regions	clicks arrive from everywhere	aggregate in each region, merge the regional totals centrally; only small totals cross the ocean
+Trade-offs
+Decision	Choice	Why	Alternative
+Lambda or Kappa	Lambda for money	an independent exact check for billing	Kappa: one streaming codebase that fixes bugs by playing events again (Lambda costs two codebases)
+Exact or approximate	exact totals for clicks, sketches only for uniques and trends	billing needs exact counts	sketches everywhere: cheap, but not billable
+Pre-aggregate or query raw	pre-aggregate, keep the raw lake for new questions	fast	raw events: flexible, but slow and costly; pre-aggregates fix the dimensions up front
+Increments or totals	write totals	safe to repeat	increments: simple, but double count when events are processed again
+Follow-up questions
+How do you compute CTR (click-through rate)? Count impressions the same way, then divide clicks by impressions, per ad, per hour.
+What about conversion attribution? When Asha enrolls, link the enrollment to her earlier click by click_id, within an attribution window of, say, 7 days.
+How does budget pacing work? Meera's ₹10,000 daily budget needs near-real-time spend. The stream feeds a spend counter, and the ad server stops showing her ad when it runs out.
+What about more dimensions? Pre-build cubes for common combinations, like ad × country × device. Rare questions run on the raw lake.
+And privacy? Hash user IDs and IP addresses, keep raw events only 30-90 days, and delete on request.
+Final design
+1
+Click servers log every click and redirect in milliseconds. Kafka holds the raw events, partitioned by ad ID.
+2
+A Flink job dedupes, filters fraud, and counts per minute on event time, with watermarks and checkpoints.
+3
+Totals land in a real-time OLAP store with rollups. The query service serves dashboards and the top 100.
+4
+Raw events land in the data lake, and a nightly Spark job recounts them exactly.
+5
+Reconciliation picks the truth, and the billing ledger produces Meera's invoice.

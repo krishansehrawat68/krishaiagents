@@ -1,0 +1,250 @@
+Design a distributed key-value store for allcsvideos.com: Asha's cart, her watch progress (saved every few seconds), her login session and the feature flag that picks her video player are all tiny values looked up by a key. That is 1 billion keys and 100,000 reads and writes per second at peak, with one product rule: adding to the cart must never fail, not when a server dies and not when the network between regions splits. This is the classic distributed systems problem, and it puts together every piece of Module 10.
+
+Key idea
+Build a Dynamo-style, leaderless, AP store: a consistent hash ring with virtual nodes places each key on 3 distinct machines, tunable quorums (W + R > N for overlap, W 1 for the always-writable cart) set consistency per request, vector clocks turn concurrent writes into siblings the app merges, and sloppy quorums, hinted handoff, read repair, Merkle trees and gossip keep it running with no master and no human in the loop.
+
+The plan
+The same ten-part plan as the other design problems: scope, requirements, estimation, API, data model, high-level design, seven deep dives, bottlenecks, trade-offs and follow-ups. Most of it is callbacks:
+
+From	Lesson	Used for
+M06 · L02	LSM trees (commit log, memtable, SSTables)	Data model
+M07 · L03	Consistent hashing (ring, virtual nodes)	Partitioning
+M10 · L01	CAP + PACELC (AP, always writable)	Scope
+M10 · L03	Quorums (N, W, R, sloppy quorums)	Replication
+M10 · L04	Gossip + Merkle trees (failure detection, repair)	Failures
+M10 · L05	Vector clocks (concurrent writes, siblings)	Conflicts
+M10 · L06	Consensus (Raft, where it fits)	Trade-offs
+Requirements
+Scope questions
+A "key-value store" can mean many things, so ask first.
+
+Question	Answer	What it tells you
+What's the API?	get, put, delete, by key	a tiny interface
+How big are the values?	under 10 KB, about 1 KB on average	one small value per key
+What's the scale?	1 billion keys, 100,000 operations/s at peak, growing	partition across many nodes
+How consistent?	tunable; eventually consistent by default, stronger when a request asks	per-request knobs: N, W, R
+And availability?	always writable: add to cart never fails	AP during a partition (CAP lesson), leaderless
+One region, or several?	several: India and Europe (Mumbai and Frankfurt, as in the CAP lesson)	replicas in every region
+Range queries (every key between A and F)?	no, exact-key lookups only	hash partitioning is fine
+The shape: a huge, simple, always-writable store that trades some consistency for availability, on purpose.
+
+Functional
+put(key, value): store a value under a key. If the key exists, the new value replaces it.
+get(key): return the value, or not found.
+delete(key): remove a key.
+Per request: every request chooses its consistency level - faster, or safer.
+Non-functional
+High availability: writes are accepted even when nodes fail or the network splits.
+Scalability: add machines and capacity grows, with no downtime.
+Low latency: single-digit milliseconds at p99 within a region.
+Durability: unlike the distributed cache from module 5, this store is the source of truth. An acknowledged write must survive a power cut, and even a dead disk.
+Automatic failure handling: at this size nodes fail every week. Nobody should be paged for each one.
+Tunable consistency, chosen per request.
+Out of scope for now: range queries, secondary indexes and transactions. They come back as follow-ups.
+
+Estimation
+Assumptions: 1 billion keys, ≈ 1 KB each, 100,000 operations/s at peak, 70% reads, every key stored 3 times (N = 3).
+
+Quantity	How	Result
+Raw data	1 B keys × 1 KB	1 TB
+With replicas	1 TB × 3	3 TB
+On disk	× 2: LSM trees keep old versions and tombstones until compaction, and compaction needs free space	≈ 6 TB
+Client ops	70% and 30% of 100,000	70,000 reads/s, 30,000 writes/s
+Replica writes	30,000 × 3	90,000/s
+Replica reads	70,000 × 2 (R = 2)	140,000/s
+Total	90,000 + 140,000	230,000 replica ops/s
+Nodes	230,000 ÷ 10,000 per node	23 → 24
+Storage only	6 TB ÷ 1 TB per node	6 nodes
+Bandwidth	230,000 × 1 KB	≈ 230 MB/s inside the cluster, easy over 24 nodes
+Traffic decides, not storage: 24 nodes per region, each holding about 250 GB with room to grow. Far too much for one machine, so you partition and replicate.
+
+API
+Three calls, made through a client library (full signatures in the Code tab).
+
+Call	Takes	Returns
+get	key, consistency level (one, quorum or all)	the value (or all siblings if versions are concurrent), plus a context
+put	key, value, the context from the last get, consistency level	ok
+delete	key, context	ok; writes a tombstone
+The context is opaque. The app never looks inside it. It holds the version: a vector clock (lesson 5).
+Concurrent versions come back as siblings with one context covering them all. The context on a put tells the store which versions the write replaces. That is how a merge cleans up siblings.
+Delete doesn't erase anything right away: it writes a tombstone, a marker that says the key is gone (why: data model).
+Who receives the request? Any node can act as the coordinator.
+
+Smart client: knows the ring and sends each request straight to a replica of its key, saving a hop.
+Simple client: goes through a load balancer to any node, which forwards it. One extra hop, but the client stays simple.
+Data model
+One flat table: a key and an opaque value. The store never looks inside the value.
+
+Field	Example	Notes
+key	cart:asha	the lookup key
+value	raw bytes	opaque to the store
+version	vector clock	detects concurrent writes
+timestamp	write time	-
+tombstone	false	true marks a delete
+Inside every node: an LSM tree
+An LSM tree (module 6) suits a write-heavy store (carts, progress every few seconds): every write is a fast, sequential append.
+
+1
+A put is appended to the commit log on disk, the write-ahead log. That makes it durable.
+2
+It goes into the memtable, a sorted structure in memory. Now the node can acknowledge.
+3
+When the memtable fills up, it is flushed to disk as an SSTable: a sorted, immutable file.
+4
+Compaction merges SSTables in the background and keeps only the newest version of each key.
+Read: the memtable, then the SSTables from newest to oldest. A Bloom filter per file skips files that can't hold the key.
+
+Why tombstones?
+Replicas sync later. If a node simply erased the key, a replica that missed the delete (say D) could copy the old cart back, and the deleted key would come back to life. So tombstones stay for a grace period - 10 days by default in Cassandra - long enough for repair to spread them. Then compaction purges them for good.
+
+High-level design
+Callers: your own services (cart, video player, login), each using the client library; optionally a load balancer.
+Storage nodes: a consistent hash ring. Draw 8 of the 24, named A to H. All equal: no leader, no master.
+Placement: each key hashes to a point on the ring. Walk clockwise: the first 3 distinct nodes are its preference list. Asha's cart → B, C and D.
+Every node runs the same software: a coordinator (routes, counts acks), a storage engine (LSM tree) and a gossip agent.
+text
+Copy
+Asha's app → client library → B (coordinator) ─┬→ C
+                                                └→ D
+            preference list for cart:asha = B, C, D
+Write path (a put)
+
+1
+The request reaches B, the first node in the list, and B coordinates.
+2
+B writes locally and sends the write to C and D at the same time.
+3
+W = 2: B's own write counts as one. As soon as C confirms, that's 2, and the cart is saved. D confirms a moment later.
+Read path (a get)
+
+1
+R = 2: B asks C and D, and replies as soon as 2 copies agree.
+2
+If one copy is stale, B repairs it.
+In the background, nodes gossip every second, so each one knows who is in the ring and who is down.
+
+The skeleton: ring → partitioning, replicas → durability, quorums → consistency, gossip → membership.
+
+Deep dive: Partitioning
+How do 1 billion keys spread over 24 nodes?
+
+Not hash mod N. hash(key) mod 24 → mod 25: add a 25th node and almost every key moves (the consistent hashing lesson).
+The ring: hash the key with something like MD5 or Murmur3 onto a ring of numbers, walk clockwise to the first node.
+One point per node gives uneven arcs: node A owns 40% of the ring, node C only 10%.
+Virtual nodes: each machine gets many points, say 256, scattered around the ring. The load evens out (each machine ≈ 25% in the 4-machine picture). A bigger machine takes more virtual nodes, and more data.
+Adding a 25th node: its virtual nodes take thin slices from many machines, about 1 in 25 keys in total. Everything else stays put.
+Bootstrapping (lesson 4): the new node starts empty, the current owners stream it those slices in the background, gossip spreads the new ownership, then it starts serving.
+Distinct machines: the preference list skips virtual nodes of a machine it already has, so 3 replicas = 3 machines. Even better: 3 racks, or 3 availability zones.
+Deep dive: Replication and quorums
+Every key lives on its 3 preference-list nodes. The coordinator sends each write to all 3 and waits for W acks. A read asks the replicas and waits for R answers. From the quorum lesson: when W + R > N, every read overlaps the latest write.
+
+Data	W	R	Why
+Default	2	2	2 + 2 = 4 > 3, and each side survives 1 replica down
+Level one (either side)	1 ack	-	the fastest, the most available
+Cart adds	1	-	the cart must never fail; conflicts get merged anyway
+Watch progress	1	1	a slightly stale position is fine; a new one arrives every few seconds
+Feature flags	all	1	read constantly, rarely changed; 3 + 1 = 4 > 3, still overlap
+Sessions	quorum	quorum	a student who just logged in must stay logged in
+Read repair: when replies disagree, the coordinator returns the newest version and writes it back to the stale replica.
+Only the fastest W replies: the coordinator never waits for the slowest replica. That keeps p99 latency low.
+Deep dive: Versions and conflicts
+With no leader, two writes to the same key can happen at the same time. So every value carries a vector clock (lesson 5): one counter per node that coordinated a write.
+
+Step	Device · coordinator	Cart	Clock
+1	phone · B	Kafka	[B:1]
+2	phone · B (put carries the last context)	Kafka, Redis	[B:2], descends from B:1 → B:1 replaced
+3a	laptop · C, from B:2	Kafka, Redis, Docker	[B:2, C:1]
+3b	phone · D, from B:2, at the same moment	Kafka, Redis, SQL	[B:2, D:1]
+4	merged · B	Kafka, Redis, Docker, SQL	[B:3, C:1, D:1]
+Compare 3a and 3b: the first is ahead on C, the second on D. Neither descends from the other, so they are concurrent.
+The store keeps both as siblings. The next get returns both carts with one context.
+The cart service merges them (the union) and writes the merged cart back with that context. The new clock descends from both siblings, so they're gone. Nothing was lost.
+The catch: a union can bring back an item Asha removed on the other device. Amazon's Dynamo accepted that: a deleted item coming back is better than a lost add.
+The alternative: last write wins
+Keep the version with the latest timestamp. Simpler: no siblings, no merge code. That is Cassandra's approach. But here one cart would silently disappear, along with the class in it. Fine for watch progress (the newest value is the whole truth), wrong for a cart.
+
+Clocks grow
+One entry per coordinator, so cap at about 10 entries and drop the oldest, as Dynamo did. Rarely that reports a conflict that isn't real, but it never hides one.
+
+Deep dive: Temporary failures
+A machine can vanish for a few minutes: a reboot, or a long garbage collection pause.
+
+1
+Asha's cart lives on B, C and D. C and D are both unreachable. With a strict quorum only B can confirm, and W 2 fails. That breaks the rule.
+2
+Sloppy quorum (lesson 3): use the first healthy nodes on the ring, even if they aren't the key's home. Walk further clockwise: E and F are healthy, so B, E and F take the 3 copies.
+3
+E keeps a hint: this belongs to C. F keeps one: this belongs to D.
+4
+B and E confirm. That's W 2, and Asha sees added.
+5
+Hinted handoff (lesson 4): E keeps hinted writes apart from its own data. When gossip says C is back, E sends them over and deletes them.
+The price: for a while the newest cart lives outside its preference list. A quorum read from B, C and D could miss it. That's why a sloppy quorum is AP, not strong.
+Limits: hinted writes are kept for a few hours at most, and each lives on a single node. If E dies before handing off, that copy is gone. Something else has to catch it.
+Deep dive: Permanent failures and anti-entropy
+Sometimes a hinted write is lost, or a disk dies for good.
+
+Read repair only fixes keys someone reads. A cold key, like a cart nobody has opened in months, can stay wrong.
+Anti-entropy with Merkle trees (lesson 4) runs on every node in the background:
+One tree per key range a node holds. Each leaf hashes a bucket of keys; each parent hashes its children, up to one root.
+Two replicas of the same range (node C and node D, range C-D) swap roots. Equal roots → in sync: one comparison, done.
+Different roots → walk down only the branches that differ. Here 1 bucket out of 8 differs, and only its keys are sent.
+Trees are per key range, so a node joining or leaving only rebuilds the trees for the ranges that moved.
+A dead disk: an operator replaces the node. The new node takes over its ranges, streams them from the other replicas, and Merkle repair checks the result.
+Watch out
+Repair isn't cheap: every run reads and hashes the data, so run it on a schedule (say weekly) and throttled. It must finish within the tombstone grace period, or deleted keys can come back.
+
+Deep dive: Membership and failure detection
+No master, everyone gossips: every second each node gossips with one random node, and they swap membership and ring ownership. News reaches all 24 nodes in about log N rounds (lesson 4).
+Seeds: a few nodes are configured as seeds. A new node gossips with a seed first and learns the whole ring. Seeds also keep the cluster from splitting into separate groups.
+Phi accrual detector (lesson 4): a suspicion level that rises with the silence, compared with the usual gap.
+Down is a local opinion. It only means: stop sending requests there for now and use hinted writes. No data moves.
+Adding or removing a node for good is an explicit admin action. Dynamo works this way, so a short outage never triggers a rebalance.
+Where does consensus fit? Not on the data path: every get and put stays leaderless. But a few small decisions must never disagree, like the schema or a ring change. ScyllaDB, for example, commits those through Raft (lesson 6). Small metadata only; the data stays leaderless.
+
+Deep dive: Write and read paths, end to end
+Write path (put)
+
+1
+The client library hashes the key and finds the preference list: B, C, D.
+2
+It sends the put to B, the coordinator. B builds the new vector clock from the context.
+3
+B writes locally: commit log first, then the memtable.
+4
+B sends the versioned write to C and D, or to healthy stand-ins with hinted writes if they're down.
+5
+Once W replicas, counting itself, have acked, B replies ok. The last replica finishes in the background.
+Read path (get)
+
+1
+The client finds the preference list and calls the coordinator, B.
+2
+B reads its own copy and asks C and D at the same time.
+3
+B waits for R replies. Each replica checks its memtable, its Bloom filters and its SSTables.
+4
+B compares the vector clocks: drops older versions, keeps concurrent ones as siblings.
+5
+B returns the value (or siblings) plus a context, and writes the newest version back to any replica that sent an older one: read repair.
+Scaling and bottlenecks
+#	Bottleneck	Problem	Fix
+1	Hot keys	One feature flag, fetched by every student. Consistent hashing balances keys, not traffic	Cache it in the app servers, or salt it into several keys (module 7)
+2	Large values	A 5 MB value slows every replica and every repair	Enforce the 10 KB limit; big files go to object storage, with just a pointer here
+3	Compaction spikes	Compaction competes with live traffic for the disk	Throttle it; pick a compaction strategy that fits the workload
+4	Tombstone buildup	A cart emptied and refilled all day leaves piles of tombstones every read steps over	A sensible grace period; avoid delete-heavy patterns
+5	Cross-region writes	A quorum across Mumbai ⇄ Frankfurt waits ≈ 150 ms on every write	LOCAL_QUORUM: 2 of the 3 replicas in your region, async to the other region (the latency side of PACELC)
+6	Repair cost	Anti-entropy reads all the data	Range by range, throttled, at quiet hours
+Trade-offs
+Decision	Choice	Why	Alternative
+Leadership	Leaderless, Dynamo-style	Always writable (AP); right for carts and watch progress	A Raft group per key range (TiKV, CockroachDB, or etcd for small data): linearizable reads, no siblings, but the minority side of a partition can't write (CP, lesson 6). Wins for seat inventory or a distributed lock
+Conflicts	Vector clocks	Keep every write	Last write wins: simple and small, but silently drops concurrent writes
+Storage engine	LSM tree	Built for heavy writes; this store is write-heavy	B-tree: less work per read, suits read-heavy data updated in place
+In the real world: Amazon's Dynamo paper (2007) is the classic reference for this design; Cassandra, Riak and ScyllaDB follow it. DynamoDB, the cloud service, is different inside despite the name: each partition has a leader (lesson 3).
+
+Follow-up questions
+How would you expire keys, like old sessions? Store a TTL with each value. A get treats expired values as missing, and compaction drops them. Cassandra supports a TTL on every write.
+What about range queries? Hashing scatters neighbouring keys. You'd need partitioning by key range, which keeps them in order but brings back hot spots.
+Secondary indexes, like every cart that contains Kafka? A local index on each node means asking every node. A global index is a second table, partitioned by the indexed value and updated asynchronously.
+Compare-and-set, or transactions? Quorums can't make "only if unchanged" safe; that needs consensus. Cassandra's lightweight transactions run Paxos for exactly this. For full transactions, use a Raft-based store.
+Many teams sharing one cluster? Quotas per tenant on operations per second and storage, enforced by the coordinators. Prefix each key with the tenant, and give the biggest tenants their own cluster.

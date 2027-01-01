@@ -1,0 +1,16 @@
+Availability = uptime ÷ total time. 999 of 1,000 h up = 99.9% = three nines.
+Downtime per year: 99% → 3.65 days, 99.9% → 8.77 h, 99.99% → 52.6 min, 99.999% → 5.26 min. Each nine ÷ 10. Five nines needs automatic recovery.
+Series multiplies: LB × app × DB at 99.9% each ≈ 99.7% (≈ 26.3 h/year). Every dependency lowers the total.
+Redundancy: pair up = 1 − (1 − A)². Two 99% copies → 99.99%. Doubling app and DB → ≈ 99.9%. Doubling all three → ≈ 99.9997% (≈ 1.6 min/year). Only if failures are independent.
+SLI = measured (99.95%, p99 180 ms). SLO = internal target (99.9% over 30 days). SLA = contract with penalties (99.5%, 10% credit). SLA looser than SLO = safety buffer.
+Error budget = 100% − SLO: 0.1% of 43,200 min = 43.2 min, or 1 in 1,000 requests. Used up → freeze risky releases. Left over → ship faster.
+Cost: each nine costs far more. Payments → four nines+. Internal dashboard → 99% is plenty.
+Note
+That completes Module 2. Try the practice sheet: 10 estimation drills. Up next: IP, Ports, TCP and UDP (Module 3, Lesson 1), the start of networking.
+
+Interview questions
+How much downtime does three nines allow? 0.1% of 8,766 hours, about 8.77 hours a year, 43.8 minutes a month or 1.44 minutes a day. Four nines allows about 52.6 minutes a year.
+What happens to availability when you chain components? It multiplies, so the chain is less available than any part. Three components at 99.9% each give about 99.7%, roughly 26.3 hours of downtime a year.
+How does redundancy improve availability? A redundant pair fails only if both copies are down at once, so it is up with probability 1 − (1 − A)². Two 99% copies give 99.99%, as long as they fail independently (not the same data center or the same bad deploy).
+What is the difference between an SLI, an SLO and an SLA? The SLI is the measured number (like 99.95% successful requests), the SLO is the internal target (99.9% over 30 days), and the SLA is the contractual promise with penalties (99.5% a month, 10% credit). The SLA is looser than the SLO so you can fix slips before paying penalties.
+What is an error budget and how is it used? 100% minus the SLO: with 99.9% over 30 days, 43.2 minutes or 1 in 1,000 requests. Teams spend it on deploys and experiments, freeze risky releases when it runs out, and ship faster when budget is left.

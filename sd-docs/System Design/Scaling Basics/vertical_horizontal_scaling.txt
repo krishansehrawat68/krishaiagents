@@ -1,0 +1,17 @@
+Scale up (vertical): a bigger machine (4 → 32 cores, 16 → 256 GB RAM, hard disk → SSD). No code changes, simple, no sync problems. But: a hard ceiling (a few hundred cores), cost outruns capacity (16× capacity ≈ 30× cost), single point of failure, downtime to upgrade.
+Scale out (horizontal): more machines behind a load balancer. Near-linear capacity (10 × ~1,000 req/s ≈ 10,000 req/s), fault tolerance, commodity hardware, auto-scaling, cost grows in a straight line (16 machines ≈ 16×).
+The price of scaling out: more complexity, a load balancer that must not be a single point of failure, harder consistency, network latency and failures, and a stateless app.
+Stateful trap: a session in server A's memory is useless when the request lands on server B.
+Two fixes: a shared store (Redis + session ID cookie, ~1 ms extra hop, replicate it) or a signed token (JWT, no lookup, keep expiry short). Bigger data like the cart goes in the database.
+Stateless = any server can handle any request. It makes adding servers, auto-scaling, failover and rolling deploys easy. Sticky sessions are a crutch.
+Typical design: app tier scales out, database scales up first, then read replicas, then shards.
+Auto-scaling rules: add above 70% CPU, remove below 30%, min 2, max 20. Servers take minutes to warm up, so scale out ahead of a known sale.
+Note
+Next up: load balancers (Module 4, Lesson 3): how they decide which server gets each request, how they spot unhealthy servers, and sticky sessions in detail. Replication and sharding come in module 7.
+
+Interview questions
+Vertical or horizontal scaling: which do you pick? Both, for different tiers. Stateless app servers scale out behind a load balancer. The database scales up first, because a bigger machine is the simplest win, then adds read replicas and later shards.
+What are the limits of vertical scaling? A hard ceiling (the biggest machines top out at a few hundred cores), cost that climbs faster than capacity at the high end, a single point of failure, and downtime to move to a bigger machine.
+What does "stateless" mean, and why does scaling out need it? Any server can handle any request, because nothing the request needs is stored on that server. Without it, a user whose session lives in server A's memory is logged out when the load balancer sends them to server B.
+How do you make a service stateless? Move sessions to a shared store like Redis (the browser keeps only a session ID cookie, at the cost of ~1 ms per request), or give the client a signed token like a JWT that any server can verify without a lookup. Larger data like the cart goes in the database.
+Why not just use sticky sessions? They tie each user to one server, so load gets uneven, and if that server dies its users still lose their sessions.

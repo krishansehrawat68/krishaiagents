@@ -1,0 +1,235 @@
+Design object storage like Amazon S3, from the inside. Meera uploads lesson 3 of her course, a 2 GB video, with one PUT under the key videos/course-42/lesson-3.mp4. The service answers 200 OK, and from that moment the bytes are safe; Asha opens the lesson a second later and gets the new video, not an old copy and not a 404. Now multiply that: 100 PB, 100 billion objects, 100,000 requests a second, and disks failing every single week. In module 9 object storage was a black box; here you design the inside.
+
+Key idea
+Two stores. Bytes live as immutable, erasure-coded chunks (6 data + 3 parity, 1.5 × the space, survives any 3 losses) spread across 3 AZs, with fast repair. Metadata is a strongly consistent index sorted by (bucket, key) and range-partitioned, each range replicated by consensus. Data first, metadata last: write the chunks, then commit one metadata record, which gives atomic objects and strong read-after-write.
+
+Requirements
+The design reuses: object storage basics and multipart (module 9), immutable blocks and garbage collection (Dropbox, module 17), range partitioning and consistent hashing (module 7), consensus, failure detection and repair (module 10), multi-AZ durability (module 11), and signed requests and encryption (module 13).
+
+Scope questions
+Question	Answer	What it changes
+How big are the objects?	a few KB to several TB, with multipart. Most objects are small; most bytes sit in the large ones	tiny objects + huge ones
+What scale?	for our design: 100 PB, 100 billion objects, ~100,000 requests / s (plausible, not Amazon's real numbers)	petabytes, billions of keys
+How durable?	designed for eleven nines: losing data can never be undone	durability above all
+How available?	99.9% to 99.99%: an outage is bad, lost data is far worse	survive constant failures
+What consistency?	strong read-after-write: after a successful PUT, every GET and LIST sees it	one source of truth per key
+One region, or many?	one region, three AZs; cross-region replication is a follow-up	3 AZs = 3 failure domains
+Durability first, at enormous scale, with strong consistency, and a low price per GB.
+
+Functional
+1
+Buckets: create, configure, delete.
+2
+Objects: PUT, GET, DELETE, HEAD by key.
+3
+Multipart upload for objects up to terabytes.
+4
+LIST keys by prefix, one page at a time.
+5
+Versioning: bring back a replaced or deleted object.
+6
+Presigned URLs, plus lifecycle rules that move or expire objects.
+Non-functional
+Durability, 11 nines, above all. Once you say 200 OK, the bytes survive failed disks, failed servers, even a whole AZ.
+High availability, even while disks and servers fail.
+Scalability with no fixed limit: more data, objects, requests.
+Strong consistency for metadata: a GET never sees a half-written object.
+Cost efficiency: every byte of overhead is multiplied by 100 PB.
+Security + isolation: tenants share hardware, never each other's data.
+Estimation
+Quantity	How	Result
+Average object	100 PB ÷ 100 billion	≈ 1 MB
+3 replicas	100 PB × 3	300 PB
+Erasure coding 6 + 3	100 PB × 1.5	150 PB, saves 150 PB of disks
+Disks	150 PB ÷ 20 TB	7,500
+Headroom	7,500 at 75% full (room for growth and repair)	≈ 10,000 disks, plus spares
+Metadata	100 billion × 1 KB	100 TB: far too much for one database
+GETs	100,000 / s × 70%	70,000 / s
+Egress	70,000 × 100 KB (a typical GET)	7 GB / s
+Two different problems: a huge, cheap byte store and a large, strongly consistent index.
+
+API
+Plain HTTP, and every request is signed (endpoints in the Code tab).
+
+Method	Endpoint	Purpose
+PUT	/{bucket}/{key}	Upload. Body = the bytes, with a Content-MD5 checksum. Reply: an ETag (a fingerprint of the content) and a version ID if versioning is on
+GET	/{bucket}/{key}	Download. With a Range header, just one slice (like the video player in module 9)
+DELETE	/{bucket}/{key}	Remove it
+HEAD	/{bucket}/{key}	Metadata only: size, type, ETag
+GET	/{bucket}?list-type=2&prefix=videos/&continuation-token=…	ListObjectsV2: up to 1,000 keys per page, plus a continuation token
+Multipart (module 9): initiate → an upload ID; upload each part → a part ETag; complete, with the list of part ETags.
+Signed requests: signed with the caller's secret key. On S3 that's Signature Version 4 (SigV4).
+Presigned URL: the same signature, placed in the query string, with an expiry.
+Data model
+Two very different stores: the metadata, and the bytes.
+
+Buckets
+Field	Notes
+name, owner, region	identity
+versioning, policy	settings and access
+A few million rows at most.
+
+Objects - one row per version
+Field	Notes
+bucket, key, version_id	identity
+size, etag, content_type, created_at	metadata
+delete_marker	flag, for versioning
+placement	the list of chunk IDs, and where each lives
+Sorted by (bucket, key): range partitioning, not hashing (module 7). A LIST by prefix (videos/) becomes one short scan over neighbouring keys. With hashing, those keys would be scattered everywhere.
+Example sorted keys in bucket allcs: notes/course-42/slides.pdf, videos/course-42/lesson-1.mp4, lesson-2.mp4, lesson-3.mp4, web/index.html.
+The bytes
+Immutable chunks on storage servers: written once, never changed.
+A placement map records which storage servers hold which chunks, across the three AZs (for example AZ a · server 4, AZ b · server 9, AZ c · server 2).
+High-level design
+text
+Copy
+Client → Load balancer → API front-end (signature · auth)
+  ├→ Placement service (where do fragments go?)
+  ├→ Storage servers: 9 per chunk, 3 per AZ (a, b, c)
+  └→ Metadata service (key ranges · consensus)
+Background: repair · scrubbing · GC · lifecycle
+Identity service · KMS (encryption keys)
+Write path: Meera's PUT
+
+1
+Her PUT reaches a load balancer, then an API front-end, which checks the signature and that she may write to this bucket.
+2
+It asks the placement service where the data should go: nine storage servers across three AZs.
+3
+The front-end streams the bytes, cuts them into chunks, and erasure-codes each chunk into 6 data + 3 parity fragments.
+4
+The fragments go to the nine storage servers, three in each AZ. Each writes to disk and confirms.
+5
+Only when the data is durable does the front-end commit the metadata: this key, this version, these chunks.
+6
+The metadata service is split by key range; each range is replicated and agrees on every change by consensus (Raft, module 10).
+7
+Then, and only then, Meera gets 200 OK with the ETag.
+Read path: Asha's GET
+
+1
+The front-end looks up the key in the metadata service and finds the chunk list.
+2
+It reads any 6 of the 9 fragments in parallel, decodes the chunk, and streams the bytes back.
+Off to the side: repair, scrubbing, garbage collection and the lifecycle mover run in the background, never on the request path. Credentials come from an identity service, encryption keys from a KMS (module 13).
+
+Two paths, two stores: bytes on cheap, durable storage servers, and a small, strongly consistent index pointing to them.
+
+Deep dive: The write path and the atomic commit
+Rule: data first, metadata last. New bytes always go into brand-new chunks; nothing is ever overwritten in place.
+
+1
+Write the chunks to storage servers.
+2
+Wait until enough fragments are safely on disk.
+3
+Commit one metadata record, atomically. Before that moment the object doesn't exist; after it, the whole object does.
+The front-end dies at step 2? The half-written chunks have no metadata pointing at them, so nobody can ever see them. Garbage collection cleans them up later.
+Overwrite = a new version. Meera uploads lesson 3 again with a fix: new chunks, then a metadata swap from version 1 to version 2. Readers see the old version or the new one, never a mix. The old chunks are reclaimed later if nothing points to them.
+Strong read-after-write comes from this commit. The metadata service is the single source of truth, so the next GET, from anywhere, sees version 2. That's the consistency idea from module 10: one agreed, ordered history per key. S3 has worked this way since December 2020.
+Deep dive: Durability - replication or erasure coding?
+Replication	Erasure coding (Reed-Solomon 6 + 3)
+How	3 full copies on 3 different servers	split a chunk into 6 data fragments, compute 3 parity fragments; any 6 of 9 rebuild it
+Extra storage	+200%	+50%
+Survives	2 lost copies	any 3 losses
+Reads	fast: any copy will do	a degraded read touches 6 servers, not 1
+Cost	simple	encoding costs CPU; a repair moves 6 fragments' worth of data across the network
+Watch it work: fragments d1-d6 and p1-p3. A disk fails and d2 is gone. Then p1. Then d5. You still hold 6 of the 9: read them, run the decoder, and d2, d5 and p1 come back on healthy servers.
+
+Common practice: small objects are replicated (the overhead is tiny anyway); large objects are erasure-coded.
+Placement follows failure domains: three fragments per AZ, on different racks. Lose an entire AZ (say AZ c) and 6 fragments remain: the data is still there. Durability comes from spreading data across independent failures (module 11).
+Deep dive: Metadata at scale
+100 billion records, about 100 TB. Split the sorted key space into ranges, each on its own partition: a … f → partition 1, f … p → partition 2, p … z → partition 3.
+Each partition is a small replicated group: 3 replicas in 3 AZs, agreeing by consensus (module 10).
+A partition map says which range lives where. The front-end caches it and refreshes it when a range moves.
+The hot prefix problem: Rahul's logging service writes every key under today's date (2026-10-11/app-17.log, …). They all sort together into one range: one partition takes every write while the others sit idle.
+
+Fix: auto-split hot ranges. The busy range divides in two, and one half moves to another server (partition 2 → partition 2b on a new server).
+S3 used to advise random prefixes. Today it scales each prefix on its own, with at least 3,500 PUTs and 5,500 GETs per second per prefix. So spread heavy traffic across several prefixes, and the system splits behind the scenes.
+Deep dive: LIST and pagination
+Meera's bucket, keys in sorted order:
+
+text
+Copy
+notes/course-42/slides.pdf
+videos/course-42/lesson-1.mp4
+videos/course-42/lesson-2.mp4
+videos/course-42/lesson-3.mp4
+videos/course-43/intro.mp4
+videos/course-43/lesson-1.mp4
+web/index.html
+1
+LIST prefix=videos/ seeks to the first key with that prefix, then scans forward in sorted order.
+2
+It stops when the prefix ends, or after 1,000 keys, and returns a continuation token.
+3
+The token encodes the last key returned. The next call resumes right after it.
+No offsets, no rescans: every page costs the same, even deep into a billion keys.
+Folders are an illusion (module 9). A delimiter, usually /, groups keys into common prefixes. prefix=videos/ with delimiter / returns course-42/ and course-43/, as if they were folders. Only the keys exist.
+When a scan reaches the end of a range, the front-end simply continues on the next partition.
+Deep dive: Failure detection and repair
+With 10,000 disks at about 2% failing a year, around 4 disks fail every week.
+Every storage server sends heartbeats (module 10). Miss several in a row → suspect → dead.
+Disk 17 dies. The placement map knows exactly which fragments it held: say 2 million. For each one, the repair service reads 6 surviving fragments, rebuilds the missing one, and writes it to a healthy disk.
+Prioritise by risk: a chunk with 6 of 9 left is one failure away from loss, so it goes first. A chunk with 8 of 9 can wait.
+Repair is spread across many servers at once, so a whole disk is rebuilt in hours, not days. Fast repair is where the nines come from.
+Silent corruption (bit rot): a bit flips, the bytes are wrong, and nobody notices.
+
+Every fragment stores a checksum. A background scrubber reads everything, slowly, and compares.
+A mismatch is treated like a lost fragment: rebuild it from the others. Replicas can also compare Merkle trees to find differences fast (module 10).
+Deep dive: Small objects and large ones
+Small objects: if each 10 KB thumbnail were its own file on disk, the file system would drown in metadata and disk seeks.
+
+Pack them into big, append-only volume files of several GB each. Each object is just an offset and a length inside one (thumb-2 → volume 7 · offset · length).
+Reading one takes a single seek. Facebook described this design for photos in Haystack.
+It's the append-only idea from module 6, like the log behind an LSM tree: fast, sequential writes.
+A full volume is sealed and erasure-coded as one big unit. Deleted objects are compacted away later.
+Large objects go the other way: multipart.
+
+A 1 TB video might be 1,000 parts × 1 GB. Each part is placed independently on different servers, so uploads and downloads run in parallel across hundreds of disks.
+A Range GET touches only the parts it needs.
+Deep dive: Deletes, versioning and garbage collection
+Versioning off	Versioning on (Priya deletes)
+DELETE	removes the metadata record: gone from GET and LIST at once	adds a delete marker as the newest version; older versions stay
+Plain GET	404	404
+Undo	-	GET version 2 by its ID, or remove the marker
+Bytes	freed later	kept until no version points to them
+Garbage collection reclaims chunks that no version points to anymore: the Dropbox problem from module 17.
+
+Reference counts are fast, but one bug can free live data. So pair them with mark and sweep: mark every chunk a live record points to, then sweep the rest.
+Wait before freeing: a chunk stays unreferenced for a while first, in case an upload is still about to commit it.
+Packed volumes are compacted: live objects are copied into a fresh volume, and the old one is freed.
+Lifecycle rules run in the background too: move objects to a colder, cheaper tier after 30 days, or expire them after a year (module 9).
+Deep dive: Security and multi-tenancy
+Signed requests: the front-end finds the caller's secret, recomputes the signature, and checks the timestamp is fresh, so a captured request sent again later is rejected.
+Authorization: bucket policies and access control lists decide who may do what, on which bucket (module 13). Buckets are private by default.
+Envelope encryption at rest: each object gets its own data key, which encrypts the bytes. The data key is itself encrypted by a master key that never leaves the KMS; you store only the wrapped data key, next to the object's metadata. Disable the master key, and every object under it becomes unreadable (module 13).
+Noisy neighbours: if Lukas's team floods the system, everyone else slows down. Enforce rate limits per tenant and per bucket at the front-end (the rate limiter, module 11). Extra requests get 503 Slow Down.
+Scaling and bottlenecks
+#	Bottleneck	Problem	Fix
+1	Hot prefixes	one key range gets all the traffic	auto-split ranges, spread keys across prefixes
+2	Adding storage servers	new, empty disks must take a fair share without moving everything	a placement map with consistent hashing (module 7) moves only a small fraction
+3	Repair bandwidth	after a big failure, rebuilding can swamp the network	throttle it, repair the riskiest chunks first
+4	Small-file overhead	billions of tiny objects mean huge metadata and many seeks	pack them into volumes
+5	Cross-AZ bandwidth	every write crosses zones, which costs money and capacity	keep reads inside one zone where possible
+Trade-offs
+Decision	Choice	Why	Alternative
+Durability	both: replicate small objects, erasure-code large ones	erasure coding costs 1.5 × instead of 3 ×	replication only: simple, fast reads, but 3 × the storage. Erasure coding needs CPU and repair is slower
+Metadata partitioning	range	keeps prefix LIST fast	hash: spreads load evenly, but breaks prefix LIST. Range must split hot ranges
+Consistency	strong	far friendlier for every user; S3 moved to it in 2020	eventual: easier to build
+Build or run	build only at huge scale	building pays off only there, as Dropbox found with Magic Pocket	Ceph and MinIO offer S3-compatible object storage
+Follow-up questions
+Cross-region replication? Copy each new object asynchronously to a bucket in another region. It protects against losing a whole region, with a lag of seconds to minutes.
+Compliance, or WORM storage? Object lock: a retention date before which no version can be deleted or overwritten. In compliance mode, not even by an admin.
+Event notifications? When an object is created, publish an event to a queue (modules 8 and 9). A worker makes thumbnails or transcodes the video.
+Querying inside objects? S3 Select-style pushdown: run a simple SQL filter on a CSV or JSON object inside the storage layer and return only the matching rows.
+Static website hosting? Serve a bucket as a website with a CDN in front (module 5). The CDN absorbs most GETs, so the store sees only the misses.
+Final design
+1
+Clients send signed requests through load balancers to stateless API front-ends, which check identity and rate limits.
+2
+A metadata service, split by key range, each range replicated by consensus: the single source of truth.
+3
+A placement service decides where fragments go. Storage servers in three AZs hold immutable, erasure-coded chunks.
+4
+Background services repair, scrub, collect garbage and apply lifecycle rules. A KMS guards the encryption keys.

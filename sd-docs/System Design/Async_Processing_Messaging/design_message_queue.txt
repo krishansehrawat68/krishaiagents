@@ -1,0 +1,264 @@
+Design a distributed message queue yourself: forget Kafka as a black box and answer where a message actually lives on disk, what happens when the machine holding it dies, and how a consumer knows where it stopped. It has to move 1,000,000 messages a second without losing a single one it promised to keep. The design applies all four lessons of module 8, plus logs (module 6) and replication and partitioning (module 7).
+
+Key idea
+Build a partitioned, replicated, append-only log. Segment files + sparse indexes make writes sequential and reads cheap. Durability comes from replication: acks=all, in-sync replicas (min 2 of 3), the high-water mark, and leaders elected only from the in-sync set. Consumers pull in groups and own their offsets: process, then commit, plus an idempotent producer, gives safe at-least-once delivery.
+
+The design follows the same ten-part plan as the earlier problems: scope, requirements, estimation, API, data model, high-level design, six deep dives (write path, replication, consumer groups, read path, delivery, retention), bottlenecks, trade-offs, and follow-ups.
+
+Requirements
+Scope questions
+A message queue can mean many things, so pin it down.
+
+Question	Answer	What it tells you
+Queue or pub/sub?	both: topics with consumer groups. Within a group each message goes to one consumer; every group gets a copy (lesson 2)	group = queue, groups = pub/sub
+Keep messages after reading?	yes, configurable, e.g. 7 days: consumers rewind, new consumers read history	a retained log, not delete-on-ack
+Ordering?	within a partition, so per key. No global order	key → partition
+Delivery guarantee?	at-least-once by default, configurable per producer and consumer (lesson 3)	acks + idempotent producer
+Message size?	typical 1 KB, max ≈ 1 MB. Big files go to object storage, and the message carries a link	batch small records
+Scale?	1,000,000 messages / s at peak, from thousands of producers (like lesson 2's view events)	a cluster of brokers
+Multi-tenant?	yes, many teams share it: one team's spike must not starve the others	quotas per client
+Push or pull?	pull: each consumer asks when it's ready, so a slow one never gets flooded	long polling
+The shape: a replicated, partitioned, append-only log, at a million messages a second.
+
+Functional
+Create topic with a name and a chosen partition count.
+Produce messages: a value plus an optional key.
+Consume through consumer groups, and commit an offset per partition to remember progress.
+Replay from any offset, or from a point in time.
+Retention by time or by size.
+Non-functional
+Throughput: 1 M messages / s, and growing.
+Latency: p50 < 10 ms from producer to consumer, when consumers keep up.
+Durability: once a message is acknowledged, it's never lost.
+Availability: losing a broker must not stop producers or consumers.
+Scale: horizontal: more brokers, more throughput.
+Ordering: within each partition.
+Out of scope for now: priorities, delayed messages and multi-region (back in the follow-ups).
+
+Estimation
+Assumptions: 1 M messages / s at peak, 1 KB each, replication factor 3, 7 days of retention, 3 consumer groups reading every message.
+
+Quantity	How	Result
+Ingress	1,000,000 × 1 KB	1 GB/s
+Disk writes	1 GB/s × 3 replicas	3 GB/s
+Egress	1 GB/s × 3 groups	3 GB/s, + 2 GB/s to followers copying from leaders
+Storage	1 GB/s × 86,400 s × 7 (sized at the peak rate, to be safe)	≈ 605 TB
+With replicas	605 TB × 3	≈ 1.8 PB
+Brokers	3 GB/s ÷ 100 MB/s per broker = 30	≈ 40 with headroom for a lost broker and growth: ≈ 45 TB of disk each
+Partitions	1 GB/s ÷ 10 MB/s per partition = 100 (minimum)	≈ 300 for consumer parallelism and growth: 900 replicas, ≈ 23 per broker. Easy
+Disk and network bandwidth are the real limits.
+
+API
+Five calls cover everything (full calls in the Code tab):
+
+Call	Takes	Returns	Note
+produce	topic, key, value, acks	(partition, offset)	key → hash → partition; no key → spread across partitions
+fetch	topic, partition, offset, maxBytes	records + high-water mark	a long poll: nothing new → the broker holds it up to 500 ms
+commit	group, topic, partition, offset	ok	the consumer's bookmark, saved in the offsets topic
+createTopic	name, partitions, replication	ok	partition count = max parallelism
+offsetsForTime	topic, partition, timestamp	offset	seek by time: first offset at or after it (replay from yesterday at noon)
+Metadata: clients fetch which broker leads each partition, cache it, and refresh it when a leader moves.
+On the wire: a binary protocol over TCP, not HTTP (module 3). Connections stay open, requests are pipelined, and batches travel as compact bytes. HTTP with JSON pays for headers and parsing on every request.
+An optional HTTP gateway can sit in front, for clients that can't speak the binary protocol.
+Data model
+The core data is the log itself.
+
+One partition on disk
+One partition = one directory on a broker, named after the topic and partition: /data/video-views-7/.
+The log is split into segment files of about 1 GB, each named after its first offset (its base offset): 2,950,000, 3,980,000, 4,990,000, 6,010,000.
+Only the newest segment, the active one, takes writes. Appends go at its end: sequential disk I/O, like the WAL and LSM trees (module 6).
+Older segments are sealed and never change, so retention is cheap: once a segment is older than 7 days, delete the whole file.
+Each segment (.log) has two small helpers: an offset index (.index) and a time index (.timeindex).
+The offset index is sparse: about one entry per 4 KB of data, mapping an offset to a byte position in the file.
+Finding offset 5,000,123
+1
+Binary search the base offsets: 5,000,123 is past 4,990,000 but before 6,010,000 → segment 4,990,000.
+2
+Binary search that segment's sparse index (below): the largest entry not past the target is 5,000,120.
+3
+Jump to byte 10,362,880 and step over 3 records. Found, no full scan.
+Offset (sparse index)	Byte position
+5,000,112	…
+5,000,116	…
+5,000,120	10,362,880
+5,000,124	…
+The time index works the same way, mapping timestamps → offsets: that's how seek by time works.
+
+Metadata and consumer offsets
+Metadata: the topics, their partitions, the leader of each, the replicas and the in-sync replicas. Small, but everything depends on it, so it lives in a replicated metadata quorum run by the controllers.
+Consumer offsets: stored in the system itself, in an internal compacted topic keyed by (group, topic, partition). Only the latest offset per key matters.
+High-level design
+Producers: thousands of app servers.
+Broker cluster: partitions 0, 1 and 2 each have a leader on one broker and followers on the other two.
+Consumer groups (e.g. email, analytics): each group reads every partition and splits the partitions among its members.
+Controller quorum: 3 controller nodes that own the metadata and decide who leads each partition.
+Broker	Partitions
+Broker 1	P0 leader, P1 follower, P2 follower
+Broker 2	P1 leader, P0 follower, P2 follower
+Broker 3	P2 leader, P0 follower, P1 follower
+text
+Copy
+Producers ─ batch → Broker cluster (leaders + followers)
+                          │ fetch (long poll)
+                          ▼
+                    Consumer groups (email, analytics)
+Controller quorum: metadata + leader election
+Produce path
+
+1
+The producer checks its cached metadata: P0 → Broker 1.
+2
+It sends the batch straight to Broker 1, which appends it to its log.
+3
+The followers on Brokers 2 and 3 fetch the new records.
+4
+With acks=all, Broker 1 then replies with the offset.
+Fetch path
+
+1
+A consumer in the email group owns P0. It asks Broker 1 for records from its last offset.
+2
+It processes the batch and commits.
+3
+If a leader moves, the client gets a not-leader error, refreshes its metadata, and tries again on the new leader.
+No central router on the data path. Clients talk straight to the right broker, so throughput grows with every broker you add.
+
+Deep dive: The write path and durability
+1
+Batch: the producer groups records by partition, waiting up to about 5 ms or until a batch reaches 64 KB: one request.
+2
+Compress: similar events shrink a lot, often 4 × or more, so less data crosses the network and hits the disk.
+3
+Append: on the leader, the batch is appended to the active segment. The trick: the write lands in the OS page cache, in memory, and returns in microseconds. The OS flushes to disk later, in the background.
+fsync every batch?
+An fsync per batch survives a power cut on this one machine, but costs milliseconds every time and caps throughput.
+What you do: rely on replication. A message counts as safe once it's in memory on 3 machines, in different racks.
+The risk: every replica losing power at once. Separate racks or zones make that very unlikely, and you can still turn on an optional periodic fsync.
+Setting	Waits for	Effect
+acks = 0	no wait	fastest, can lose
+acks = 1	leader only	lost if it dies early
+acks = all	every in-sync replica	the default here
+The high-water mark
+One more rule protects consumers. For partition 0:
+
+Replica	Has offsets
+Leader	0 – 9
+Follower A	up to 8
+Follower B	up to 7
+The high-water mark is the first offset not yet on every in-sync replica: 8. Consumers can only read 0 – 7.
+Why: if the leader died right now, 8 and 9 could vanish. A consumer that had read them would have acted on messages that no longer exist. Never show what could vanish.
+As the followers catch up, the high-water mark moves to 10, and consumers see the new messages.
+Deep dive: Replication and leader election
+Each partition has a leader and 2 followers. Followers replicate by fetching from the leader, with the same fetch call consumers use.
+A follower that keeps up stays in the in-sync replica set; one that falls behind for too long, say 30 s, is dropped.
+min in-sync replicas = 2, with replication factor 3, so with acks=all a write needs ≥ 2 copies.
+If only the leader is left in sync, it rejects those writes. Better to refuse a write than accept one a single disk failure could erase.
+Failover
+Broker 1, the leader for P0, goes down.
+
+1
+The controller notices the missed heartbeats.
+2
+It picks a new leader from the in-sync replicas: Broker 2.
+3
+It bumps the leader epoch (+1), a version number for leadership, so if the old leader comes back, its writes are rejected (fenced).
+4
+It publishes the new metadata. Clients refresh and carry on with Broker 2. Failover takes seconds.
+Every in-sync replica gone?
+Only a stale follower survives:
+
+Option	Effect
+1. Wait for an in-sync replica to come back	no data loss, but the partition is down meanwhile
+2. Unclean leader election: promote the stale follower	available at once, but every message it never copied is lost
+That's availability vs durability. Payments: wait. Metrics: maybe unclean. Default: off.
+
+Who watches the controllers? They form a Raft quorum of 3 or 5 nodes, like Kafka's KRaft mode (older versions used ZooKeeper). Consensus comes in module 10.
+
+Deep dive: Consumer groups and coordination
+Each group gets a group coordinator: one broker, picked by hashing the group's name onto a partition of the offsets topic.
+Consumers join through the coordinator. One of them, the group leader, computes the assignment: 6 partitions ÷ 3 consumers = 2 each (P0-P1, P2-P3, P4-P5).
+Every consumer sends heartbeats every 3 s. Miss them for the session timeout, 45 s, and it's considered dead.
+Consumer 3 goes down:
+
+1
+Its heartbeats stop.
+2
+The coordinator starts a rebalance: P4 and P5 move to the survivors.
+3
+They resume at the last committed offsets.
+4
+Each rebalance bumps a generation number (+1), so a zombie consumer from an old generation can't commit: its commits are rejected.
+Commits: a consumer sends its offset to the coordinator, which appends it to the compacted offsets topic, (group, topic, partition) → offset. The order matters (lesson 3):
+
+Order	Failure in between	Guarantee
+Process → commit	processed again	at-least-once
+Commit → process	skipped	at-most-once
+Default: process, then commit, with idempotent consumers. Duplicates are safe, and nothing is skipped.
+
+Deep dive: Read path performance
+How does a broker send out 3 × more data than it takes in?
+
+1
+Tailing reads: most consumers read the newest messages, seconds after they arrive. Those are still in the page cache, so serving them never touches the disk.
+2
+Zero copy: normally data is copied page cache → application → socket buffer → network card. With sendfile, the kernel sends file bytes from the page cache straight to the network card: no copies through the app, far less CPU. It only works because the broker never changes the records: batches stay in the exact compressed bytes the producer sent, on disk and on the wire.
+3
+Sequential reads: a lagging consumer reads old segments from disk, but in order, which disks do very fast. The catch: catch-up reads pull old data into the page cache and can push out the fresh data tailing consumers need, so they hit the disk.
+4
+Long polling: without it, idle consumers would send thousands of empty polls a second. A fetch waits on the broker until there's at least 1 KB or 500 ms pass: few empty responses, and new data is answered right away.
+Deep dive: Delivery semantics
+Producer side. A producer sends a batch, the broker writes it, but the ack is lost. The producer retries, and without protection the batch is written twice.
+
+The idempotent producer fixes this:
+
+Event	Broker's response
+start	producer ID assigned
+seq 0	written
+seq 1	written
+seq 2	written, but the ack is lost
+seq 2 again	seen → ack, no write
+a gap in the sequence	rejected, so nothing is silently lost or reordered
+The broker remembers the last sequence number per producer, per partition.
+Duplicate-free writes from one producer, at almost no cost. Exactly-once across topics needs transactions, which commit output messages and consumer offsets together (lesson 3).
+Consumer side: the default stays at-least-once, with lesson 3's idempotent consumers.
+Poison messages. One record keeps failing and the consumer can't move past it: the partition stalls. After, say, 5 attempts, the consumer publishes it to a dead letter topic, commits past it and moves on. Then alert, fix the bug, and send it back.
+
+Deep dive: Retention and compaction
+Time-based retention: a background task checks each partition, and any sealed segment whose newest message is older than 7 days is deleted as a whole file.
+
+Size-based retention: same idea. If a partition goes over its limit, say 1 TB, the oldest segments go first.
+
+Either way, deletion is cheap: no rewriting, no per-message bookkeeping, and it never touches the active segment.
+
+Log compaction keeps the latest value per key instead (the user emails from lesson 2). A background cleaner copies old segments, keeping only the newest record for each key.
+
+Offset	Before	After
+0	user 42 → email A	(gap)
+1	user 7 → email X	(gap)
+2	user 42 → email B	(gap)
+3	user 7 → email Y	user 7 → email Y
+4	user 42 → email C	user 42 → email C
+Offsets never change: 3 and 4 survive, and 0 to 2 become a gap.
+To delete a key, write a tombstone: the key with an empty value (user 7 → empty). Later, the cleaner removes that key entirely.
+Perfect for current state: the consumer offsets, configuration, and the CDC topics from lesson 4.
+Scaling and bottlenecks
+#	Bottleneck	Problem	Fix
+1	Hot partitions	one viral key (a viral video) floods a single partition	a better key, or split the hot key with a random suffix if its order can be relaxed
+2	Too many partitions	each adds metadata, open files, and a leader to move when a broker fails	size the count from throughput
+3	Rebalancing storms	restarting 100 consumers one by one can trigger 100 rebalances	cooperative rebalancing + static membership, so a quick restart doesn't count as leaving
+4	Slow consumers	lag keeps growing	alert on lag, add consumers up to the partition count, make processing faster
+5	Other regions	users and data on every continent	a cluster per region, with a mirroring process copying topics between them, async
+6	Long retention	months on broker disks is expensive	tiered storage: old segments → object storage like Amazon S3, recent data stays local
+Trade-offs
+Decision	Choice	Why	Alternative
+Delivery to consumers	pull	each consumer sets its own pace and batch size; long polling keeps latency low	push: lowest latency, but floods slow consumers
+Core structure	a log	replay, order, huge throughput, cheap extra consumer groups: the event backbone wins	a per-message ack queue (RabbitMQ, Amazon SQS): per-message retries, priorities and deletes, but no replay
+Durability	replication across racks, optional fsync	fast, and survives losing a whole machine	fsync every batch: survives a power cut on one machine, but slow
+Partition count	sized from throughput, with headroom	balances parallelism against overhead	more: more parallelism but more metadata, slower failover. Fewer: lighter but caps consumers
+Ordering	per-key order across many partitions	scales out	one partition: total order, but only one consumer per group
+Follow-up questions
+How would you support priority messages? A log can't reorder. Use a separate topic per priority, and have consumers drain the high-priority topic first, or give it more consumers.
+What about delayed messages, like "try again in 10 minutes"? Use delay topics, say 1 minute and 10 minutes. Their consumers wait until a message is due, then forward it. For arbitrary times, keep a timer store sorted by due time.
+How do you stop one tenant from hurting the others? Quotas per client, in bytes per second, for producing and fetching. A client over its quota gets slower responses, so it backs off. Plus access control on every topic.
+How do producers and consumers agree on the message format? A schema registry (lesson 4). Each message carries a small schema ID, and every new version must stay compatible with the old ones.
+How would you go multi-region? Mirror topics between regional clusters, asynchronously. Offsets differ between clusters, so consumers that fail over need translated offsets. Active-passive is simpler; active-active must avoid copying messages in loops.

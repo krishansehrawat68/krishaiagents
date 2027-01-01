@@ -1,0 +1,17 @@
+Three jobs: one entry point (a virtual IP, e.g. 203.0.113.10, servers on private 10.0.0.x), spreads traffic, hides servers. That unlocks horizontal scaling and zero-downtime deploys.
+DNS picks the region, the load balancer picks the server, for every request.
+L4 = IP + port, picks a server per connection, fast, any TCP/UDP. L7 = reads HTTP, routes by path, terminates TLS, adds X-Forwarded-For, costs more CPU.
+Algorithms: round robin (identical servers), weighted (different sizes, weight 2 → 2 of every 4), least connections (varying times, WebSockets), least response time (40 / 120 / 45 ms → avoid the slow one), IP hash (affinity, but mod 3 → mod 4 moves 6 of 8 clients), power of two choices (2 random, pick the less busy).
+Health checks: active (GET /health every 5 s, 3 fails → out, 2 passes → in) plus passive (real failures). Connection draining: no new requests, in-flight ones finish within ~30 s.
+Sticky sessions: cookie (L7) or IP hash (L4). Uneven load, sessions die with the server, harder scaling. Prefer a shared session store.
+Never a single point of failure: active-passive pair with a floating IP and ~1 s heartbeats (keepalived, VRRP), or active-active where each can carry the full load. Cloud load balancers do this across availability zones.
+Where it runs: hardware (fast, expensive), software (NGINX, HAProxy, Envoy), cloud (managed, less control).
+Note
+Next up: reverse proxy and API gateway (Module 4, Lesson 4), the load balancer's close cousins at the front door. Consistent hashing and read replicas come in module 7.
+
+Interview questions
+What's the difference between an L4 and an L7 load balancer? L4 sees only IP addresses and ports, picks a server when the connection opens and forwards bytes, so it's very fast and works for any TCP or UDP protocol. L7 ends the connection and reads the HTTP request, so it can route by path, terminate TLS and use cookies, at the cost of more CPU and a little latency.
+Which load-balancing algorithm would you pick? Round robin for identical servers and similar requests, weighted round robin for servers of different sizes, least connections when request times vary a lot (especially WebSockets), and IP or consistent hashing when you need affinity.
+Why is plain IP hash a problem when you add servers? The server is hash(IP) mod N, so going from mod 3 to mod 4 sends most clients to a different server (6 of 8 in the example). Consistent hashing moves only a small share.
+How does a load balancer detect a dead server? Active health checks probe each server on a schedule (e.g. GET /health every 5 s) and remove it after several failures in a row, then re-add it after a few passes. Passive checks watch real traffic for errors and timeouts. Most setups use both.
+How do you stop the load balancer from being a single point of failure? Run a pair. In active-passive, the two share a floating IP and exchange heartbeats; when they stop, the standby takes over the IP within seconds. In active-active, both serve traffic, and each must be able to carry the full load alone. DNS can spread users across several load balancers too.

@@ -1,0 +1,17 @@
+IP address = finds the machine. IPv4: 32 bits, 4 parts of 0-255, ≈ 4.3 billion (ran out). IPv6: 128 bits, hex groups, ≈ 3.4 × 10³⁸.
+Public = unique on the internet. Private (192.168.x.x, 10.x.x.x) = inside a network only. NAT: the home router swaps private source addresses for one public address and maps replies back.
+Packets: up to ~1,500 bytes, header with source + destination IP. Routers forward hop by hop (15-20 across continents). IP is best effort: out of order, lost, duplicated.
+Port = finds the program, 16 bits (0-65,535). Well-known: 80 HTTP, 443 HTTPS, 22 SSH, 53 DNS, 5432 PostgreSQL. Clients get a temporary port (52814).
+Socket = IP + port. Four-tuple = client IP, client port, server IP, server port.
+TCP: handshake, sequence numbers, ACKs, retransmission (timer or repeated ACKs) → complete and in order. Flow control (window, 64 KB) protects the receiver. Congestion control (start slow, double, halve on loss) protects the network. FIN to close.
+TCP costs: 1 round trip to start (2 with TLS), head-of-line blocking.
+UDP: no handshake, 8-byte header, no guarantees. Video calls, games, DNS, telemetry. QUIC (HTTP/3) builds reliability on UDP.
+Note
+Next up: DNS: Records, TTL and Routing (Module 3, Lesson 2): how a name becomes an IP address in the first place.
+
+Interview questions
+What is the difference between an IP address and a port? The IP address identifies the machine on the network, like a building's street address. The port (0-65,535) identifies one program on that machine, like an apartment number, for example 443 for HTTPS.
+How does NAT let many devices share one public IP? The home router replaces each outgoing packet's private source address with its public one and records which device and port is talking to which server. When the reply arrives, it looks up that entry and forwards it to the right device.
+How does TCP guarantee reliable, ordered delivery? It numbers the data with sequence numbers, and the receiver acknowledges what it has (ACK 3 means everything before 3). Missing data is retransmitted when a timer expires or repeated ACKs arrive, out-of-order data waits in a buffer, and duplicates are dropped.
+What is head-of-line blocking in TCP? When one packet is lost, later packets that already arrived are held back until it is resent, because TCP must deliver in order. That's fine for files, but it freezes live audio or video.
+When would you choose UDP over TCP? When fresh data matters more than complete data: video and voice calls, online games, DNS lookups and telemetry. UDP has no handshake and no stalls, and the app handles loss itself, for example by retrying a DNS query or skipping a video frame.

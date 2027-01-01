@@ -1,0 +1,176 @@
+A classic queue deletes a message once it's acknowledged, so it can't serve a team that shows up a month later or replay yesterday after a bug fix. Kafka is a replicated, partitioned, append-only log that keeps every event for a while, so each team reads at its own pace. This lesson covers the log and offsets, topics and partitions, replication and acks, producers, consumers and consumer groups, lag, why Kafka is fast, picking a partition count, and Kafka vs a traditional queue.
+
+Key idea
+Kafka is a distributed, append-only log. Records get offsets and stay for the retention period, so reading deletes nothing and consumers can rewind and replay. Topics are split into partitions: the key picks the partition, which gives per-key order (no global order). Each partition is replicated (leader + in-sync followers), and acks choose durability. In a consumer group, each partition goes to one consumer (a queue); every group gets every record (pub/sub). Lag tells you if a group keeps up.
+
+The hook: the queue forgot
+Last lesson, every enrollment on allcsvideos.com became an event, and each queue deleted a message as soon as it was acknowledged. Then:
+
+A month later, a new recommendation team wants every enrollment from the last 7 days to train their model. Those messages were acknowledged and deleted long ago. The queue is empty.
+The same week, analytics fixes a bug and wants to process all of yesterday's events again. Gone too. A queue only remembers what nobody has handled yet.
+Volume: every video view is an event too, and at peak that's 1 million view events per second.
+You need something that keeps events for days, lets every team read at its own pace, and still handles millions per second.
+
+Intuition: a ledger and a bookmark
+A shop's ledger is the paper book where every sale is written down. New entries are only added at the end; nobody tears out a page or rewrites an old line.
+Each line has a number: line 1, line 2, line 3, and so on.
+The accountant keeps her bookmark at line 10. The auditor reads the same ledger but is only at line 4. Reading removes nothing, so they never get in each other's way.
+If the auditor spots a mistake, he moves his bookmark back to line 1 and reads it all again.
+That's Kafka: an append-only log, kept for a while, where every reader keeps its own bookmark.
+
+The log
+A log is an append-only, ordered sequence of records. New records only go at the end, and old records are never changed.
+
+Each record gets an offset: 0, 1, 2, and so on, always increasing.
+A record holds a key, a value and a timestamp. Here, the key is the user ID and the value is the enrolled event.
+Producers only ever append at the end: after offset 6 come 7, then 8.
+You've seen this shape in module 6: the write-ahead log and the LSM tree. Appending is a fast, sequential disk write.
+The big difference from a queue: reading a record doesn't delete it. A consumer moves along, and every record stays.
+Retention and compaction
+Mode	What's kept
+Retention	by time (say 7 days) or by size (say 500 GB). Then the oldest data is deleted, whether anyone consumed it or not
+Compacted topic	only the latest value for each key, like a table of current state. User 42 changed her email three times and user 7 changed his once; after compaction, only the newest email per user remains
+Topics, partitions and keys
+Records are grouped into topics: named streams, like enrollments or video views.
+
+One log on one machine can't take 1 million writes a second, so each topic is split into partitions.
+Each partition is its own ordered log with its own offsets. The enrollments topic has 3 partitions: 0, 1 and 2.
+Partitions can live on different machines, written and read in parallel. That's how a topic scales.
+The catch: order is guaranteed only within a partition. Across partitions, there's no global order.
+Which partition does a record go to? The producer uses its key:
+
+text
+Copy
+partition = hash(key) mod N
+The same idea as hash sharding (module 7). With 3 partitions, user 42 hashes to partition 1. Every event for user 42 goes there, so her events stay in order.
+Per-key ordering: enrolled → paid → refunded, always in that order for the same user.
+Records with no key are spread out to balance the load: round robin in older clients, sticky batches in newer ones.
+Hot partitions (module 7): in the video views topic, one viral video's key can flood a single partition while the others sit idle.
+Brokers and replication
+A Kafka server is a broker. A cluster has several, here 3 (brokers A, B, C), and the partitions are spread across them so the load is shared.
+
+If a broker dies, its partitions must survive, so each partition is copied. Replication factor 3 = 3 copies on 3 different brokers.
+One copy is the leader: producers write to it, consumers normally read from it. The others are followers that copy the leader's log, just like leader-follower replication (module 7).
+Followers that are fully caught up are in-sync replicas (ISR). A follower that falls too far behind is dropped from the ISR until it catches up.
+Producer acks
+The producer chooses how safe each write is with the acks setting:
+
+Setting	Waits for	Latency	Risk
+acks=0	nothing	fastest	a write can be lost, and nobody notices
+acks=1	the leader	fast	lost if the leader dies before a follower copies it
+acks=all	every in-sync replica	slower	safe while one in-sync copy survives
+Enrollments (every event matters): acks=all, and require at least 2 in-sync replicas.
+View events: acks=1 is often fine.
+Failover and the controller
+1
+The leader's broker fails.
+2
+A follower from the ISR becomes the new leader.
+3
+Producers and consumers switch to it, automatically (failover from module 7).
+A controller picks the new leader. Older Kafka versions used ZooKeeper for this; newer versions use KRaft, Kafka's own built-in consensus.
+
+The producer
+Feature	What it does
+Batching	collects records per partition and sends them together, waiting a few ms to fill a batch: one request per batch, not per record. Trades a few ms of latency for much higher throughput
+Compression	batches are compressed; view events look alike, so they shrink well and the network and disks carry far less
+Key choice	decides order and balance. User ID → each user's events in order, spread over many users. Course ID → one popular course can overload a single partition
+Idempotent producer	when a send is retried, a record could be written twice; the idempotent producer stops that (lesson 3)
+Consumers and offsets
+1
+A consumer pulls records from a partition, in order, starting from an offset.
+2
+It processes them and tracks its position: the offset of the next record to read.
+3
+Every so often it commits that offset back to Kafka, which stores it in an internal topic called __consumer_offsets.
+4
+If the consumer goes down, a new one picks up from the last committed offset.
+When you commit matters:
+
+Commit after processing → a record may be processed twice.
+Commit before → a record may be skipped.
+Lesson 3 goes deep on this.
+Rewind and replay
+Reading deletes nothing, so a consumer can rewind: just reset its offset. The enrollments partition keeps the last 7 days (Thu, the oldest kept, through Wed, today).
+
+Need	How
+The analytics bug	reset the analytics offset to the start of yesterday (Tue), and process the whole day again
+The recommendation team	a brand-new consumer starts at the oldest record still kept and reads all 7 days
+Rebuild read models (module 7)	throw the model away, and replay the events from the start
+Consumer groups
+One consumer can't keep up with 1 million events a second, so consumers work as a team: a consumer group. Kafka assigns each partition to exactly one consumer in the group; one consumer can own several partitions.
+
+The video views topic has 6 partitions:
+
+Consumers in the group	Partitions each	Result
+3	2	baseline
+6	1	twice the throughput
+8	1 (for 6 of them)	2 consumers sit idle
+The partition count caps a group's parallelism. Plan partitions for the consumers you'll need later.
+Why one consumer per partition? So each partition is processed in order, and one committed offset per partition is enough.
+Pub/sub with groups
+Every consumer group gets every record, and keeps its own offsets.
+Email, invoices and analytics are 3 separate groups on the enrollments topic. Each reads every event, at its own pace.
+So Kafka gives you both patterns from lesson 1: within a group, it's a queue; across groups, it's pub/sub.
+Rebalancing
+When a consumer joins or leaves, the group rebalances: partitions are reassigned. In a classic rebalance the whole group pauses, so frequent rebalances hurt. Newer cooperative rebalancing moves only the partitions that have to move.
+
+Lag
+text
+Copy
+lag = latest offset in the partition − the group's committed offset
+Partition 0 has reached offset 9,000. The analytics group has committed 8,800. Lag = 200 records.
+Low, steady lag is healthy. Lag that keeps growing means the consumers are falling behind.
+Alert on lag, and autoscale on it, just like queue depth in lesson 1. But more consumers than partitions won't help.
+Why Kafka is fast
+Kafka clusters handle hundreds of thousands to millions of messages per second.
+
+1
+Sequential disk writes: appending to a log is the fastest thing a disk can do, like the LSM tree (module 6).
+2
+The OS page cache: recent records sit in memory, so consumers that keep up rarely touch the disk.
+3
+Batching on both the producer and the consumer: fewer, bigger requests.
+4
+Zero-copy transfer: data goes from the page cache to the network socket without being copied through the application.
+5
+Partitions: more partitions spread the work across more brokers and more consumers.
+How many partitions?
+Start from throughput, for the video views topic:
+
+Step	Value
+Peak target	1,000,000 msg/s
+One partition, measured (your message size, your consumer code)	≈ 50,000 msg/s
+1,000,000 ÷ 50,000	20 partitions
+Round up for growth	30 partitions
+Watch out
+Adding partitions later isn't free. You can add them, but hash mod N changes: user 42 was in partition 2 with 20 partitions, and lands in partition 22 with 30. Her old events sit in one partition and her new ones in another, so per-key order breaks across the change. Choose with room to grow.
+
+Kafka vs a traditional queue
+Compared with a queue like RabbitMQ or Amazon SQS:
+
+Traditional queue	Kafka
+Retention	deleted once acknowledged	kept for the retention period
+Replay	can't go back	rewind to any offset still kept
+Ordering	many workers → no order promise	ordered within each partition
+Consumers	workers compete for each message	partitions split within a group; every group gets everything
+Acknowledging	ack each message	move an offset forward
+Routing	rich routing, priorities, per-message retries (RabbitMQ)	simple: topics, partitions, keys
+Pick a queue for task work, with per-message retries and routing. Pick Kafka for high-volume event streams that many teams read, and replay.
+
+What Kafka costs
+Cost	Detail
+Operations	brokers, partitions, replication, disks and rebalances all need care. Managed services help a lot
+Order per partition only	need order? Design it per key
+Rebalances	consumers joining, leaving or being deployed can pause a group
+No delete or priority	you can't remove one record from the middle, or let urgent ones jump ahead
+Poison messages	one record that keeps failing blocks its partition: the consumer can't move past it. Lesson 3 adds a dead letter queue
+In the real world
+Born at LinkedIn, now an open-source Apache project used widely across the industry.
+What it carries: event streams between services, log and metrics pipelines, and change data capture from databases (lesson 4).
+Managed Kafka: Confluent Cloud, Amazon MSK.
+Similar systems: Amazon Kinesis, Redpanda, Apache Pulsar.
+The interview answer
+Say it in one sentence: "I'll publish enrollments to a Kafka topic keyed by user ID, with 12 partitions and replication factor 3, acks=all; email, invoice and analytics are separate consumer groups, each reading at its own pace, and we can replay from offsets."
+
+Expect the follow-ups: what if a broker fails (a follower from the ISR takes over), how did you pick the partition count (peak throughput ÷ measured per-partition throughput, rounded up for growth), and can an event be processed twice (lesson 3)?

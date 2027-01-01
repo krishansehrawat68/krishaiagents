@@ -1,0 +1,17 @@
+Cache: a small, fast copy of data that is slow or expensive to get. It works because of locality: temporal (used now → used again soon) and spatial (its neighbour comes next).
+Hit ~1 ms, miss ~20 ms (ask the database, store a copy). Hit ratio = hits ÷ lookups.
+Effective latency = hit ratio × hit time + miss ratio × miss time. 90% → 2.9 ms, 99% → 1.19 ms, no cache → 20 ms. Misses dominate (2 of the 2.9 ms).
+Database load: 90% → 10 × fewer lookups, 99% → 100 × fewer (5,000 → 50 queries/min).
+Layers: browser (Cache-Control: max-age=3600, ETag → 304), CDN, reverse proxy (whole responses), application (in-process < 1 µs, Redis/Memcached ~0.5-1 ms), database buffer pool (MySQL 8 removed its query cache), CPU (L1 ~1 ns vs memory ~100 ns).
+Closer to the user = more work saved, sees less, harder to keep fresh.
+In-process vs distributed: fastest vs one shared copy. In-process copies disagree, waste memory and start cold. Big systems use a tiny in-process cache in front of Redis.
+Cache: read-heavy, expensive, rarely changing, hot (20% of items → 80% of requests). Don't cache: personal, changing every second, must be exact. Trade-offs: stale data, memory cost, complexity, cold start, not the source of truth.
+Note
+Next up: caching strategies (Module 5, Lesson 2): how data gets into the cache, and how writes keep it in step. Then eviction and invalidation, cache failures, and CDNs in lesson 5.
+
+Interview questions
+How do you calculate the benefit of a cache? Effective latency = hit ratio × hit time + miss ratio × miss time. With 1 ms hits and 20 ms misses, 90% hits gives 2.9 ms and 99% gives 1.19 ms, versus 20 ms with no cache. Database lookups drop 10× at 90% and 100× at 99%.
+Why does a few percent of hit ratio matter so much? Misses are rare but slow, so they dominate the average: at 90% the misses cost 2 of the 2.9 ms. Cutting misses from 10 in 100 to 1 more than halves the latency.
+Where can you put a cache? At every layer: the browser (Cache-Control, ETag), a CDN at the edge, a reverse proxy for whole responses, the application (in-process or a distributed cache like Redis), the database's buffer pool, and the CPU. The closer to the user, the more work saved but the less it sees and the harder it is to keep fresh.
+In-process or distributed cache? In-process is fastest (no network) but each server has its own copy, so copies can disagree, memory is wasted and a restart starts cold. A distributed cache like Redis gives one shared copy that stays warm, at the cost of a network hop and one more system to run. Many systems use both.
+What should you not cache? Highly personal data (low hit ratio), data that changes every second (stale at once), and data that must be exact like a bank balance, which must always come from the source of truth.

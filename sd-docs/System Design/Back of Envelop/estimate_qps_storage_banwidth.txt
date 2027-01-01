@@ -1,0 +1,17 @@
+Assumptions: 100M DAU, 20 views/day, 1 upload per 10 days, 500 KB/photo, 5 years, peak 2 × average.
+QPS: 2B views/day ÷ 10⁵ = 20,000 reads/s. 10M uploads/day ÷ 10⁵ = 100 writes/s. Peak 40,000 / 200 per second. Ratio 200 : 1 → read-heavy.
+Storage: 10M × 500 KB = 5 TB/day → 1.8 PB/year → 9 PB in 5 years → × 3 copies ≈ 30 PB (object storage). Metadata 10 GB/day → 18 TB → ≈ 55 TB (database).
+Bandwidth: ingress 50 MB/s, egress 10 GB/s (80 Gbps, 20 GB/s at peak) → CDN.
+Servers: assume 1,000 req/s each. 40,000 ÷ 1,000 = 40, + 50% headroom = 60 app servers.
+Cache: 80/20 rule → 2B × 20% = 400M × 1 KB = 400 GB ≈ 4 cache servers of 100 GB (+ replicas). Photos would be 200 TB → CDN.
+Formulas: storage = items/day × size × days × 3. Bandwidth = QPS × size. Servers = peak ÷ per-server capacity + headroom.
+Pitfalls: building for the average, unlabeled assumptions, forgetting replication copies, bytes vs bits.
+Note
+Next up: Availability: Nines, SLA, SLO and SLI (Module 2, Lesson 3): what three nines and five nines really mean.
+
+Interview questions
+How do you get from daily active users to QPS? Multiply DAU by actions per user to get requests per day, then divide by about 100,000 seconds. For 100 million users viewing 20 posts a day, that's 2 billion ÷ 10⁵ = 20,000 reads per second, then multiply by the peak factor.
+Why size for the peak and add headroom? Traffic is quiet at night and busiest in the evening, so a system built for the average falls over every evening. Headroom (here 50%) covers failed servers, deploys and growth, which turns 40 servers into 60.
+How do you estimate storage for photos over five years? 10 million photos a day × 500 KB = 5 TB a day, × 365 ≈ 1.8 PB a year, × 5 ≈ 9 PB, × 3 copies ≈ 30 PB. Metadata is only about 55 TB, which is why photos go to object storage and metadata to a database.
+What do ingress and egress tell you? Ingress is 100 uploads/s × 500 KB = 50 MB/s, egress is 20,000 views/s × 500 KB = 10 GB/s (80 Gbps). Egress is 200 times bigger, so a CDN close to the viewers should serve the photos.
+How much cache memory do you need? With the 80/20 rule, cache the hottest 20% of 2 billion daily reads: 400 million × 1 KB of metadata ≈ 400 GB, about 4 cache servers of 100 GB each. It's an upper bound because popular posts repeat.

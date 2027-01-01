@@ -1,0 +1,263 @@
+Design a news feed like Twitter (now X): Asha's home timeline shows the latest posts from the 300 people she follows, while Meera, a celebrity instructor with 2 million followers, posts a tip that Lukas replies to, Priya likes and Rahul reposts. It feels instant, but 300 million people a day do the same: thousands of posts written and hundreds of thousands of feeds loaded every second. Lesson 1 gave you the core trick (fan-out: push for most, pull for celebrities); this problem goes end to end: API, storage, ranking, media, search and notifications.
+
+Key idea
+A news feed is read-heavy (about 100 : 1), so you precompute feeds with a hybrid fan-out: push post IDs into followers' feeds for most authors, pull celebrity posts at read time. Feeds hold post IDs, not posts, so a read is a cache lookup, a merge and one batched hydration. Everything else (fan-out, search, notifications, trends) hangs off one PostCreated event stream.
+
+The plan and callbacks
+The same ten-part plan as the other design problems: scope, requirements, estimation, API, data model, high-level design, seven deep dives (fan-out, read path, ranking, storage, media, consistency, side events), bottlenecks, trade-offs, follow-ups.
+
+From	Idea reused	Used for
+Module 15, lesson 1	push, pull, hybrid; the celebrity threshold	fan-out
+Module 7	sharding, Snowflake IDs (time-sortable post IDs)	data model
+Module 5	Redis, CDNs	feed cache, images
+Module 8	Kafka, idempotent workers	PostCreated events, fan-out
+Module 9	object storage (presigned uploads), the search index (an inverted index)	media, side events
+Module 14, problem 2	top-K trending	hashtags
+Requirements
+Scope questions
+A news feed can mean many things, so ask first.
+
+Question	Answer	What it changes
+What can users do?	Post short text (up to 280 characters) with optional images; follow; like, reply, repost	a post service + a post store
+Which feeds?	Home timeline (posts from everyone you follow) and user timeline (one person's own posts)	two feeds → two kinds of cache
+How big?	300 M daily active users, 500 M new posts / day	shard everything
+In what order?	Reverse-chronological (newest first); a ranked feed later	ranking as a later layer
+Media?	Images yes; video out of scope (the video pipeline, module 17)	object storage + a CDN
+Search, trends, notifications?	Briefly, near the end; each reuses a past design	consumers of one event
+Reads vs writes?	Very read-heavy: ≈ 100 feed reads for every post	optimize the read path
+So: a read-heavy system where fast feeds matter most, and celebrities are the hard part.
+
+Functional
+Post: create a post with text and optional images.
+Follow and unfollow another user.
+Home timeline: recent posts from the people you follow (many authors, merged).
+User timeline: one person's posts, newest first (one author).
+Like a post and see its like count.
+Non-functional
+Fast feeds: the home timeline loads in < 200 ms at p99.
+Highly available: pick availability over consistency, the AP side of CAP (module 10). Eventual consistency is fine: a post can show up a few seconds late for some followers.
+Celebrity-proof: an account with millions of followers must not slow anything down.
+Durable: once a post is accepted, it's never lost.
+Estimation
+Assumptions: 500 M posts/day, ~300 B per post, 200 followers on average, 800 IDs per feed.
+
+Quantity	How	Result
+Writes	500 M ÷ 86,400 s	≈ 5,800 / s
+Peak writes	5,800 × 3	≈ 17,000 / s
+Feed reads	50 B / day ÷ 86,400 s (100 × the posts)	≈ 580,000 / s, peak ≈ 1.7 M / s
+Post text	500 M × 300 B	150 GB / day, ≈ 55 TB / year before replication
+Images	20% of posts × one ≈ 200 KB image = 100 M × 200 KB	20 TB / day
+Fan-out	500 M × 200 followers	100 B inserts / day ≈ 1.16 M / s (as in lesson 1)
+Feed cache	300 M users × 800 post IDs × 8 B	≈ 1.9 TB → a sharded Redis cluster
+Reads dominate, and fan-out is the heavy write.
+
+API
+Five endpoints cover the core, plus uploads.
+
+Method	Endpoint	Purpose
+POST	/v1/posts	Create a post: text, mediaIds, idempotencyKey. Returns 201 Created with the postId
+GET	/v1/timeline/home?cursor=…&limit=20	Home timeline: 20 posts and a nextCursor
+GET	/v1/users/{id}/posts?cursor=…	User timeline, same cursor paging
+POST	/v1/users/{id}/follow	Follow a user
+POST	/v1/posts/{id}/like	Like a post
+POST	/v1/media	Get a presigned upload URL for an image
+Idempotency key (module 3): if the client resends after a timeout, the same key means the same post. No duplicates.
+Cursor, not page number (module 3): the cursor is the last post ID you saw, so new posts never shift the pages.
+Images don't go through your servers: the client gets a presigned URL and uploads straight to object storage (module 9).
+Every call is authenticated and rate limited per user (module 11).
+Data model
+Four stores, each shaped by how it's read.
+
+01 · Posts
+Field	Notes
+post_id	Snowflake ID (module 7): 64 bits, starting with a timestamp, so sorting by ID is sorting by time
+author_id	who wrote it
+text	up to 280 characters
+media_keys	images in object storage
+created_at	timestamp
+text
+Copy
+| 0 | timestamp · 41 bits | machine · 10 | sequence · 12 |
+Posts are written once and read by key at huge scale, so a wide-column NoSQL store like Cassandra fits well (module 6).
+
+02 · Follow graph
+One row per edge: follower_id → followee_id.
+Indexed both ways. By followee: "who follows Meera?" is the fan-out list. By follower: "who does Asha follow?" is the pull list.
+03 · Likes
+(user_id, post_id): who liked what.
+A separate like_count per post. A count a few seconds behind is fine.
+04 · Caches (Redis)
+Key	Value
+feed:asha	sorted set of post IDs scored by time (…9140, …9137, …9125, … up to 800)
+timeline:meera	each author's own posts, same shape
+post:{id}, user:{id}	posts and profiles by ID: what makes reads fast
+High-level design
+Clients (app, web) → load balancer → API gateway (auth, rate limits).
+Post service (write path) → post store (wide-column), then publishes PostCreated to Kafka (module 8).
+Fan-out workers (skip celebrities) → graph service (followers) → timeline cache (Redis, post IDs).
+Timeline service (read path) → timeline cache + post + user cache (hydrate).
+Media service (uploads) → object storage (originals) → CDN (images).
+Also reading Kafka: search indexer, notifications, trends.
+text
+Copy
+Clients → LB → API gateway ─┬→ Post service ─┬→ Post store
+                            │                └→ Kafka (PostCreated)
+                            ├→ Timeline service ─┬→ Timeline cache
+                            │                    └→ Post + user cache
+                            └→ Media service → Object storage → CDN
+ 
+Kafka → Fan-out workers ─┬→ Graph service (followers)
+                         └→ Timeline cache (push post IDs)
+Kafka → search indexer · notifications · trends
+Write path (Lukas posts)
+
+1
+The post service gives the post a Snowflake ID and stores it in the post store.
+2
+It publishes a PostCreated event to Kafka.
+3
+Fan-out workers read the event, ask the graph service for Lukas's followers, and push the post ID into each follower's feed in the timeline cache.
+4
+Lukas gets his 201 right away; the fan-out happens in the background.
+Read path (Asha opens her feed)
+
+1
+The timeline service reads her post IDs from the timeline cache.
+2
+It merges in recent posts from the celebrities she follows (like Meera), from their cached user timelines.
+3
+It hydrates: fetches the full posts and author profiles from the post + user cache, in batches.
+4
+It returns 20 ready-to-show posts. Images load separately, from the CDN.
+The shape: a write is 1 store + 1 event, asynchronous. A read is a few cache lookups. Fast where it counts: the read path.
+
+Deep dive: The fan-out strategy
+Lesson 1's answer is a hybrid. In production, the worker decides per post:
+
+1
+A PostCreated event arrives; the worker checks the author's follower count against a threshold of 100,000.
+2
+Lukas, 200 followers: under → push, his post ID goes into their feeds.
+3
+Meera, 2 M followers: over → skip fan-out. Her post lands only in her own user timeline (stored once), and readers pull it, merged in when a follower reads.
+Inactive followers are skipped: someone who hasn't opened the app in 30 days gets nothing written; their feed is rebuilt when they return.
+Big accounts under the threshold still need care: 90,000 followers = 90,000 inserts. Split the job into batches of a few thousand followers across many workers; it finishes in seconds.
+Online followers first: they're the ones about to refresh.
+Idempotent workers: adding the same post ID to a sorted set twice changes nothing, so an event delivered twice is harmless.
+Its own worker pool: one big fan-out job never blocks everyone else.
+Deep dive: The read path
+Follow one request: Asha opens her feed.
+
+1
+Feed IDs: read the newest 20 post IDs from her timeline cache.
+2
+Celebrity posts: she follows 3 celebrities; fetch their latest posts from their cached user timelines.
+3
+Merge by post ID: Snowflake IDs sort by time, so it's a simple merge, newest first.
+4
+Hydrate: one multi-get to the post cache for all 20 posts, and one to the user cache for their authors.
+5
+Filter: drop deleted posts, and authors she has blocked or muted.
+6
+Page + cursor: return 20 posts and a cursor, the last post ID on the page.
+Source	Post IDs
+Asha's feed (pushed)	…9137 Lukas, …9122 Priya, …9118 Rahul, …9104 Lukas, …9096 Priya, …9088 Rahul
+Celebrities (pulled)	…9140 Meera, …9125 Arjun, …9110 Sara
+Merged by ID	…9140 Meera, …9137 Lukas, …9125 Arjun, …9122 Priya, …9118 Rahul, …9110 Sara, …9104 Lukas, …9096 Priya, …9088 Rahul
+Hydrated	Priya's …9122 comes back deleted → dropped
+Cursor	…9088; the next page reads the IDs just below it
+How fast? Each step is a cache lookup of about 1 ms. With hit rates above 99%, you stay well under 200 ms.
+Cold user: if Asha was away for months, her feed isn't cached. Rebuild it once by pulling from the people she follows; then push takes over.
+Deep dive: Ranking
+Newest first is simple, but when you follow hundreds of people you miss the best posts. A ranked feed works in four stages:
+
+1
+Candidates: gather a few hundred posts. Most come from your follows (straight from the timeline cache), plus a few recommended posts from outside your network.
+2
+Features: for each candidate, its engagement so far, its recency, and your affinity with the author (how often you like or reply to them).
+3
+Score: a model turns the features into one number: how likely you are to engage.
+4
+Top 20: sort by score, apply rules (no more than 2 posts in a row from one author), keep the top 20.
+Author	Age	Score
+Lukas	4m	0.71
+Priya	9m	0.64
+recommended	12m	0.52
+Meera	20m	0.78
+Rahul	35m	0.24
+Ranked by score, Meera's 20-minute-old post (0.78) jumps above Lukas's 4-minute-old one (0.71), which newest first would never do.
+
+It runs in a ranking service (model + features), called by the timeline service, inside the same latency budget (under 200 ms).
+Training the model is its own topic: candidate generation and ranking, module 21.
+Tip
+Interview tip: start chronological, then add ranking as a layer. The fan-out and the caches don't change.
+
+Deep dive: Storage and sharding
+Shard posts by	Pro	Con
+Post ID	writes spread evenly	one user's posts are scattered over every shard
+Author ID	a user timeline = one shard read	a celebrity's shard gets hot
+A common answer (module 7): shard posts by post ID for the even spread, plus a small index author → post IDs for fast user timelines.
+Follow graph: sharded by user ID, both directions stored. followers:meera lives on Meera's shard; following:asha on Asha's.
+Like counts are a hot key: a viral post can get thousands of likes a second on one counter. Split it into a sharded counter with, say, 16 slots: each like bumps a random slot, and a read adds them up. Or buffer likes in Kafka and add them up every few seconds; the count lags a little, which is fine.
+Replicated × 3 across zones: a lost machine never loses a post.
+Deep dive: Media
+Asha attaches a photo:
+
+1
+The client asks the media service for an upload slot.
+2
+It gets a presigned URL: a short-lived permission (minutes) to write one object into object storage.
+3
+The client PUTs the bytes straight to object storage. Your servers never carry the image bytes (module 9).
+4
+It creates the post with that mediaId.
+5
+The upload triggers image workers that make thumbnails and a few sizes (150, 600, 1200 px) and strip location data.
+6
+Followers load images from the CDN, close to them: the first request pulls from storage, the rest are cache hits.
+7
+20 TB a day is fine for object storage; older images move to a cheaper storage tier.
+Deep dive: Consistency and edge cases
+Read your own writes: Lukas posts and refreshes, but fan-out is still running, so his post is missing. That feels broken. The post service writes the post into Lukas's own feed before it returns the 201; everyone else can wait a few seconds (module 10).
+Deletes: Lukas deletes a post that's already in 200 feeds. Don't scrub them all. Mark the post deleted = true; hydration sees the mark and skips it, and the stale IDs age out of the capped feeds.
+Unfollows: Asha unfollows Rahul. His posts are filtered out at read time and age out of her feed.
+Edits are easy because feeds hold IDs: edit the post once, and every feed sees the new version.
+Ordering: Snowflake IDs come from many machines whose clocks differ by a few ms, so the order is close to real time, not exact. For a feed, that's fine.
+Deep dive: Side events
+All the side features hang off the same PostCreated event in Kafka.
+
+Notifications: when Meera posts, followers who turned on alerts get a push. That's the notification system (module 8, problem 2), with its own fan-out, rate limits and user preferences.
+Search: a search indexer splits each post's text into terms ("Cursor pagination beats…" → cursor, pagination, beats) and adds it to an inverted index (module 9). New posts should be searchable within seconds, so the index takes small, frequent updates.
+Trends: a stream job counts hashtags (#systemdesign, #kafka, #interview) in sliding windows and keeps the top K (module 14, problem 2).
+Each consumer reads at its own pace. If search falls behind, posting and feeds don't notice.
+Scaling and bottlenecks
+#	Bottleneck	Problem	Fix
+1	Celebrity posts	one post, millions of followers	the hybrid: no fan-out above 100,000; their timelines cached and replicated
+2	Feed cache memory	about 2 TB of feeds	cap feeds at 800, skip inactive users, shard Redis by user ID
+3	Hot posts	a viral post hydrated millions of times	copies on several cache replicas + a small local cache inside each timeline server
+4	Fan-out backlog	a big live event floods the queue	autoscale workers on queue lag (module 13); celebrities stay out
+5	Multi-region	users all over the world	serve each feed from the nearest region; posts replicate asynchronously, so a far-away post can lag a second or two (module 11)
+Trade-offs
+Decision	Choice	Why	Alternative
+Fan-out	Hybrid	push for fast reads, pull to keep celebrity writes cheap	Push: fast reads, costly writes. Pull: cheap writes, slow reads
+Post store	Wide-column NoSQL (lean NoSQL)	posts are simple and huge; scales writes and key lookups more easily	Sharded SQL: familiar, and it works
+Feed order	Chronological → ranked	simple and predictable first; ranking added as a layer	Ranked from the start: more engagement, but needs a ranking service
+Feed contents	Post IDs	small, and edits are free	Full posts: no hydration, but huge memory, and every edit touches millions of copies
+Follow-up questions
+How do you insert ads? An ad service returns a few candidate ads; the timeline service slots them in at fixed positions, say every 5th post.
+Muted words? Filter at read time, during hydration. Mutes are personal, so they can't be applied at fan-out.
+A For You feed? Candidates from outside your follows (trending, similar users' posts), then the same ranking. More in module 21.
+Threads and replies? A reply stores a parent ID and a root ID. Load a thread by its root ID, then build the tree.
+Editing a post? Keep the versions; show the latest with an "edited" label. Feeds hold IDs, so nothing else changes.
+Spam bots? Rate limit posts and follows per user and per IP (module 11), plus a spam classifier on new accounts.
+Final design
+1
+Clients reach you through a load balancer and an API gateway; images come from the CDN.
+2
+Writes: the post service stores the post with a Snowflake ID and publishes an event to Kafka.
+3
+Fan-out workers push post IDs into followers' feeds in Redis, skipping celebrities and inactive users.
+4
+Reads: the timeline service merges the cached feed with celebrity posts, hydrates, ranks, and returns 20 posts with a cursor.
+5
+On the side: media in object storage, plus search, notifications and trends, all reading the same events.

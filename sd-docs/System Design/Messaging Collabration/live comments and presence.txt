@@ -1,0 +1,210 @@
+Design live comments and presence: on Sunday evening Meera teaches a live system design class on allcsvideos.com to 200,000 viewers. Asha in Mumbai asks "is Kafka overkill here?" and within a second everyone sees it; hearts float up, a counter shows 200,000 watching, and Asha sees that Lukas and Priya are online. Twitch, YouTube Live and Facebook Live solve the same problem. WhatsApp sent one message to one person or a small group; here one message goes to everyone: a live stream is the ultimate celebrity.
+
+Key idea
+Fan out in two levels: to edge servers first, then to sockets, never one network message per viewer. Tame the firehose: sample, prioritise, batch, and count reactions; under overload, drop comments, never the stream. Presence is heartbeats plus a TTL: online means the key exists, and changes go only to whoever is looking.
+
+The plan and callbacks
+The same ten-part plan, with eight deep dives: fan-out, firehose, connections, presence, viewer count, ordering, moderation, replay.
+
+From	Idea reused	Used for
+M03 · L06	WebSockets, SSE: push to viewers	connections
+M05	Redis: presence keys + TTL	presence
+M08	pub/sub, Kafka: a channel per stream	fan-out
+M10 · L04	heartbeats, timeouts: who is still there	presence
+M11	load shedding, rate limits: drop, don't fall over	firehose
+M14 · L01	HyperLogLog: unique viewers	viewer count
+M15 · L01	fan-out, celebrities: one → millions	fan-out
+Requirements
+Scope questions
+Question	Answer	What it changes
+Viewers per stream?	Usually thousands; the biggest reach 1 M at once	one design, tiny to huge
+Users in total?	≈ 10 M concurrent at peak, across all streams	millions of open connections
+Comment rate?	A popular stream: 5,000 comments / s	too many to show them all
+How fresh?	Seen by everyone within 1-2 s	push, never poll
+Same order for everyone?	Roughly by time; no strict global order	no global ordering needed
+Keep the comments?	Yes, for moderation and watching the recording later	store comments asynchronously
+Presence?	Friends online / offline, plus a live viewer count on every stream	heartbeats + a presence store
+Reactions?	Hearts and claps, shown as running totals, not one by one	count reactions, don't send each
+So: a fan-out problem with a firehose on top, where speed matters more than perfect order.
+
+Functional
+Post a comment to a live stream.
+Receive new comments in near real time (a broadcast to many).
+React: hearts, claps.
+Viewer count: live, on every stream.
+Friend presence: online, last active, or currently watching (a few friends).
+Non-functional
+Low latency: a comment reaches viewers in < 2 s end to end.
+Massive fan-out: 1 comment → up to 1 M screens.
+Highly available: if something has to give, drop some comments, never break the stream.
+Eventually consistent: a count can lag by a few seconds.
+Moderation hooks: block or remove abuse fast.
+Estimation
+Worst case: one stream with 1 M viewers and 5,000 comments / s; 10 M concurrent users; a heartbeat every 30 s.
+
+Quantity	How	Result
+Naive fan-out	5,000 × 1 M	5 B messages / s for one stream: impossible, and unreadable
+Sampled	1 M × 30 / s (20-50 shown per viewer)	30 M / s
+Batched	1 M × 2 frames / s (one frame every 500 ms)	2 M frames / s, spread over many edges
+Connections	10 M ÷ 100,000 per tuned server	≈ 100 servers, plan for 200
+Presence	10 M ÷ 30 s	≈ 333,000 updates / s
+Storage	5,000 × 200 B	1 MB / s for the busiest stream
+Nobody can read 5,000 comments a second; the chat would be a blur. The hard part isn't storage: it's fan-out and millions of open connections.
+
+API
+Viewers mostly listen, so the server must push to them. Each viewer opens one WebSocket to the nearest edge server (wss://edge.allcsvideos.com/live, module 3); SSE would work too.
+
+Direction / Method	Frame / Endpoint	Purpose
+client → server	{ "subscribe": "meera-live" }	join a stream
+server → viewer	{ "batch": [...], "viewerCount", "reactions" }	one small frame: new comments + count + reaction totals
+POST	/v1/streams/{id}/comments	post a comment with text and a clientId
+client → server	{ "heartbeat": "asha" }	presence heartbeat on the same socket
+GET	/v1/users/{id}/presence	friends' presence, batched for a whole friends list
+clientId: a resend never posts twice.
+Every post is rate-limited per user (module 11, problem 1).
+Data model
+Four kinds of data.
+
+01 · Comments (wide-column, e.g. Cassandra)
+stream_id (partition)	comment_id (clustering, time-ordered)	user_id	text	status
+meera-live	c_4810	rahul	"great diagram"	visible
+meera-live	c_4812	asha	"is Kafka overkill here?"	visible
+meera-live	c_4817	spam_bot	"free coins!!!"	deleted
+One stream's comments sit together, in time order.
+
+02-04 · The rest
+Store	Key	Notes
+Presence (Redis)	presence:asha → online	TTL 60 s, each heartbeat resets it; key exists = online
+Subscription registry	subs:meera-live	which edge servers care about which stream, so a comment goes only where it's watched
+Viewer counts	viewers:meera-live:edge-3	a counter per edge
+Unique viewers	uniq:meera-live	a HyperLogLog: small, approximate, fast
+High-level design
+text
+Copy
+Asha → API gateway (auth, rate limit) → Comment service (check, ID)
+  Comment service → Pub/sub (a channel per stream)
+                      ├→ Edge server (≈ 67,000 viewers) → sockets
+                      ├→ Edge server (≈ 67,000 viewers) → sockets
+                      └→ Edge server (≈ 67,000 viewers) → sockets
+  Kafka → Comment writer → Comment store   (async)
+Heartbeats → Presence service → Presence store (Redis, TTL keys)
+Asha's comment, step by step
+
+1
+Auth + rate limit: she posts through the API gateway.
+2
+Validate: the comment service checks the comment.
+3
+Fast moderation: a cheap inline check.
+4
+Time-ordered ID for the comment.
+5
+Publish to the stream's channel in a pub/sub system (Redis pub/sub or Kafka; compared later).
+6
+Store, async: a writer reads the comments from Kafka and saves them to the comment store, off the hot path.
+Delivery: the edge servers hold the viewers' WebSockets, and each subscribes only to the streams its viewers are watching. Asha's comment reaches a few edges, and each pushes it, in a batch, to its own viewers: two levels of fan-out. Here, 3 edges × ≈ 67,000 viewers = 200,000 screens.
+
+Presence takes its own path: heartbeats arrive over the same sockets; the presence service refreshes Redis keys with a TTL. When a friend comes online or goes offline, only interested viewers hear about it.
+
+The shape: one write, one publish, two levels of fan-out (pub/sub → edges → sockets), presence on the side.
+
+Deep dive: Two-level fan-out
+The heart of the design.
+
+Option	Cross-server messages per comment
+1: the comment service sends to every viewer directly	1 M network sends, for every comment
+2: send once to each edge, then each edge fans out locally	100 edges → 100 messages; each edge writes to its own 10,000 sockets in an in-memory loop
+Cross-server traffic drops from 1 million to 100: 10,000 × fewer.
+
+Subscription registry: how does pub/sub know which edges care about which stream?
+
+When the first viewer of a stream connects to an edge, that edge subscribes to the stream's channel (e.g. + edge-20). When the last one leaves, it unsubscribes.
+The pub/sub system can be the registry itself (Redis channels or Kafka consumers), or keep it explicit as a Redis set of edge IDs per stream.
+It's the celebrity problem from module 15: fan out to servers, not followers.
+
+Deep dive: Taming the firehose
+5,000 comments a second is more than anyone can read.
+
+Sample: for huge streams, each edge forwards a representative slice (say ~30 / s per viewer) and drops the rest.
+Priorities: some comments always get through: the instructor's own comments, moderators, and your friends'. So Lukas always sees Asha's question, even in a crowd of 200,000.
+Batch: instead of one frame per comment, the edge collects comments for 500 ms and sends one frame: fewer frames, less overhead, smoother scrolling.
+Shed under load: if a client falls behind, the edge drops its oldest unsent comments instead of queuing forever (load shedding, module 11).
+Reactions are counted, never forwarded one by one: each edge sums the hearts every second (like module 14, problem 2), so 10,000 hearts in one second become one small number: 10,000.
+Deep dive: Connections
+Millions of sockets, each open for an hour or more.
+
+WebSocket or server-sent events? Viewers mostly listen; SSE is one-way (server → client) over plain HTTP and enough to receive comments, with posts going over normal requests. WebSockets carry traffic both ways, which suits heartbeats, presence and typing. Pick WebSockets, keep SSE as a fallback.
+L4 load balancer (module 4): passes each long-lived connection straight through to one edge server.
+Heartbeats every 30 s (module 10) keep idle connections alive and tell the edge when a client has silently disappeared.
+An edge server goes down: all of its 10,000 viewers reconnect at the same instant, a thundering herd. Clients wait with exponential backoff plus random jitter (module 11), spreading reconnects over several seconds.
+Resume, don't restart: each client remembers the last comment ID it saw (c_4812) and says "resume after c_4812"; the edge fills the gap from a short buffer of recent comments. Gap too old? Jump to live: missing a few comments in a busy chat is fine.
+Deep dive: Presence at scale
+1
+Each client sends a heartbeat every 30 s; the presence service runs SET presence:asha EX 60 (a TTL of 60 s).
+2
+Online = the key exists. If the phone dies or loses signal, heartbeats stop, the key expires, and the user is offline. No goodbye message needed.
+3
+Store a last active time too, so friends see "active 5 min ago".
+Who hears when Lukas comes online? Not all his friends: only those online right now with a friends list on screen.
+Debounce the flapping: mobile networks flap (online, offline, online within seconds), so wait a few seconds before announcing offline.
+Big accounts: Meera has 2 M followers; pushing her every status change to 2 M is the celebrity problem again. Her presence is computed on read: whoever looks, asks.
+Presence is eventually consistent: seconds late is fine.
+Deep dive: Viewer counts
+Live count: each edge already knows how many of its connections watch each stream and reports it every few seconds. For Priya's evening class, an aggregator adds 3,120 + 4,870 + 4,350 = 12,340, shown as 12.3K watching. Nobody needs the exact number, and it changes every second.
+Unique viewers are harder: one person on a phone and a laptop, or reconnecting, shouldn't count twice. Each edge adds viewer IDs to a HyperLogLog (module 14): ≈ 12 KB per stream, < 1% error, and sketches from every edge merge.
+Live = per-edge counters. Unique = merged HyperLogLogs.
+
+Deep dive: Ordering and consistency
+Every comment gets a time-ordered ID when accepted, like Snowflake IDs (module 7); viewers sort by that ID.
+Comments from many servers can arrive slightly out of order (e.g. 4810, 4811, 4813, 4812, 4814, 4815) but are shown sorted. A few hundred ms out of place doesn't matter in a chat that scrolls this fast.
+No global order across streams: that needs coordination and costs latency (module 10, time and ordering).
+Late joiners: Rahul opens the stream 20 minutes in. He first loads the last 50 comments from storage (history by stream ID), then switches to the live feed. Any overlap is removed by comment ID, so nothing shows twice.
+Deep dive: Moderation and abuse
+200,000 people in one room attract spammers. Every comment passes, in order:
+
+1
+Rate limit per user (module 11, problem 1): say one comment every 2 s, plus a slow mode for busy streams.
+2
+Blocklist, inline: words and banned users. Cheap enough for every comment.
+3
+Publish to the edges.
+4
+ML classifier, async: heavier checks run after the comment is published.
+Remove a comment with a tombstone: if a comment turns out bad, or Meera deletes it, broadcast a tiny event, { "delete": "c_4817" }. It takes the same fan-out path, every client hides the comment, and the store marks it status = deleted.
+Shadow bans: a spammer's comments ("free coins!!!") are shown only to the spammer; everyone else sees nothing, so they don't know to make a new account.
+Deep dive: Persistence and replay
+Live delivery never waits on the database: the comment service publishes first, and storage stays off the hot path.
+A Kafka topic (a durable log) feeds a writer that saves comments to the wide-column store in batches. If the store slows down, viewers don't notice.
+Each comment records offset_s: seconds since the stream started.
+Watching later (VOD): the player fetches comments by stream ID + time range and shows each one at the moment it appeared live. Playback feels live, even weeks later.
+Scaling and bottlenecks
+#	Bottleneck	Problem	Fix
+1	Hot streams	one channel for a million viewers can overload a single pub/sub server	split the stream's channel into partitions, spread the edges across them
+2	Edge server memory	every socket costs buffers	tiny per-connection state, cap send queues, add edges
+3	Presence storms	after an outage millions reconnect and every friends list lights up	stagger reconnects, batch and debounce presence updates
+4	Multi-region	viewers all over the world	connect to the nearest region; each region's edges subscribe to a global stream topic replicated across regions; expect +100-200 ms
+5	Comment service	the write entry point	stateless, scales out freely behind the load balancer
+Trade-offs
+Decision	Choice	Why	Alternative
+Connection	WebSockets + fallbacks	two-way: heartbeats, presence, typing (cost: stateful servers)	Long polling: works everywhere but wastes requests. SSE: simple but one-way
+Pub/sub layer	Redis-style pub/sub for live fan-out, Kafka for storage and analytics	Redis pub/sub is very fast where speed matters; Kafka is durable and re-readable where durability matters	Redis alone keeps nothing, at most once (a disconnected subscriber misses messages). Kafka alone adds latency
+Delivery	Everything for small streams, sampling for big ones	sampling loses some comments but keeps the chat readable	Push everything: complete, but impossible at scale
+Presence	Heartbeats with a TTL, plus an offline event when you get one	always catches up (cost: steady traffic)	Explicit offline events only: instant, but missed when a phone dies
+Follow-up questions
+Pinned comments? Store one pinned comment ID per stream and include it in every batch frame, so late joiners see it too.
+A Q&A mode for live classes? Questions go to a separate list that viewers upvote; Meera sees the top questions ranked, like a small top K.
+"Meera is typing…"? Fire-and-forget events over the socket, never stored, and only in small rooms; in a crowd of 200,000 they'd be noise.
+Live polls? Votes are counted like reactions: per edge, summed every second, results broadcast as one small frame.
+Paid, highlighted comments? Payment first, then a highlighted comment that's pinned for a while and never sampled out.
+Presence inside a document? Live cursors and who's viewing in Google Docs: same heartbeats, fan-out to a small room (problem 3).
+Final design
+1
+Viewers hold WebSockets through L4 load balancers to edge servers near them.
+2
+Comments go through the gateway to the comment service: rate-limited, checked, and given a time-ordered ID.
+3
+They're published to a per-stream channel; edges subscribe only to the streams their viewers watch, then sample, batch and push.
+4
+A writer stores comments for moderation and playback; viewer counts are summed from every edge.
+5
+Presence runs on heartbeats and Redis keys with a TTL, published only to friends who are looking.

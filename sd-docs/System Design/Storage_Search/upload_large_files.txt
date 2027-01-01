@@ -1,0 +1,161 @@
+Where should files like 2 GB lecture videos, thumbnails, PDF notes and avatars live? Not in your database and not on an app server's disk. This lesson compares the three kinds of storage - block, file and object - and builds the standard pattern: the file in object storage, its metadata in the database.
+
+Key idea
+Block storage is numbered blocks attached to one server: the fastest, for databases and boot disks. File storage is shared directories over the network with POSIX operations. Object storage is a flat space of keys over HTTP: practically unlimited, cheap and durable. Keep the file in object storage and its metadata (with the key) in the database.
+
+The hook: where do the videos go?
+allcsvideos.com keeps growing. Every lecture is a video of about 2 GB.
+
+Idea 1: videos as BLOBs inside Postgres, next to the lesson rows.
+
+10,000 videos × 2 GB = 20 TB, all inside a database built for small rows.
+Backups take a whole day. Replicas fall behind, busy copying video bytes. The database cache fills with video, pushing out the rows queries actually need.
+Idea 2: the app server's own local disk. Fast and simple, until traffic grows and you add a second app server behind the load balancer.
+
+A student lands on the second server, and half the videos are missing: they only exist on the first server's disk.
+Module 4's rule: app servers should stay stateless. So where should files live?
+Intuition: three ways to keep things
+Analogy	How it works	Storage kind
+Warehouse floor with numbered squares	"Put this box in square 42." The floor doesn't know what's inside; you keep track yourself	Block storage
+Filing cabinet	Drawers, folders inside folders, a path to every document: finance / invoices / march	File storage
+Valet parking	Hand over your keys, get a ticket. Show the ticket, get your whole car back. You never see the parking lot	Object storage
+Block storage
+The lowest level. A disk is split into fixed-size blocks (say 4 KB each), and every block has a number.
+The disk only understands simple commands: read block 7, write block 23. No files, no rows: just numbered blocks.
+Structure comes from above: a file system, or a database like Postgres (tables and indexes), decides which blocks hold what.
+It can jump straight to any block, in any order: random access, exactly what a database needs.
+A block volume is usually attached to one server at a time, like a disk plugged into that machine. Another server can't attach it too.
+Fast: often under 1 ms on an SSD, with high IOPS (input/output operations per second).
+Used for: databases and VM boot disks. Examples: a local SSD, AWS EBS, a SAN (storage area network).
+
+Limits:
+
+One server at a time.
+You pay for the size you provision, even if it's empty.
+Each volume has a maximum size.
+File storage
+Adds the structure everyone knows: directories, files and paths, like /courses/42/notes.pdf.
+Programs use POSIX operations: open, read, write, seek and lock. Any ordinary program works with it, unchanged.
+The big difference: it's shared. Many servers mount the same file system over the network, using NFS or SMB. App server A writes notes.pdf, and app server B can open it right away.
+Good for: shared folders, home directories, and lift-and-shift apps (older apps moved to the cloud without a rewrite).
+
+The limit: at huge scale, every open, rename and lock hits shared metadata and locking. With billions of files, that becomes the bottleneck.
+
+Examples: a NAS box in an office, AWS EFS (Elastic File System).
+
+Object storage
+Back to the parking ticket: object storage is a flat collection of objects, each found by a unique key, read or written over HTTP.
+
+Part of an object	What it is
+Key	a unique name, like the ticket
+Data	the bytes themselves: video, image, PDF
+Metadata	content type, size, custom tags
+Objects live in containers called buckets.
+
+Keys, not folders
+A key like videos/course-42/lesson-3.mp4 looks like a path, but the slashes are just characters in the key.
+There are no real folders. When a console shows you a folder, it's only grouping keys that share a prefix.
+What is stored is flat: videos/course-42/lesson-3.mp4, thumbnails/course-42/lesson-3.jpg, notes/course-42/lesson-3.pdf.
+A small HTTP API
+PUT an object, GET it, DELETE it, and LIST the keys that start with a prefix (see the Code tab).
+
+Immutable
+You can't change byte 500 in place. To change a file, you upload a whole new object under the same key, and it replaces the old one.
+
+What you get, and what it costs
+Property	Value
+Scale	practically unlimited: billions of objects
+Cost	≈ 2¢ per GB per month (S3 Standard)
+Latency	tens of ms to the first byte, far slower than a block disk. Built for big transfers, not tiny random reads
+Consistency	strong read-after-write on Amazon S3 since 2020: write an object, and the very next request sees it
+Events: object stores can emit events like object created. A thumbnail worker can make the thumbnail as soon as a video lands: the event-driven style from module 8.
+
+Durability: eleven nines
+S3 is designed for 99.999999999% durability (eleven nines). Store 10 million objects, and you'd expect to lose one about every 10,000 years.
+
+Replication vs erasure coding
+Replication (module 7): keep 3 full copies on different devices, in different zones (A, B, C). Simple, survives losing 2, but costs 3 × the storage.
+Erasure coding: split the object into 6 data pieces (D1-D6) and compute 3 parity pieces (P1-P3). Spread all 9 across devices and zones. Any 6 rebuild the object, so you can lose any 3, even a whole zone.
+Replication	Erasure coding (6 + 3)
+Storage overhead	3 ×	9 ÷ 6 = 1.5 ×
+Survives losing	2 copies	any 3 pieces
+Cost	more bytes	extra computation and network to write and repair
+Big object stores use both techniques.
+
+Storage classes
+Not every file is hot.
+
+Class	Storage cost	Reading	For
+Standard	highest	instant	files read often
+Infrequent access	lower	a fee per read	files read rarely
+Archive (Glacier)	lowest	minutes to hours to get data back	files kept just in case
+Lifecycle rules move objects for you. Raw recordings: Standard at day 0 → infrequent access after 30 days → archive after 90 days.
+Versioning: an overwrite or a delete keeps the old versions (a delete leaves a delete marker), so an accidental delete can be undone.
+The standard pattern
+1
+Files → object storage, under keys like videos/course-42/lesson-3.mp4. Thumbnails, notes and avatars go there too.
+2
+The database stores only the metadata: title, key, size, content type, owner. A small row, not 2 GB.
+Column	Example
+title	Intro to caching
+storage_key	videos/course-42/lesson-3.mp4
+size	2 GB
+content_type	video/mp4
+owner	ravi
+Upload flow: the client sends the video → the app server writes it to object storage → then saves the metadata row. (Uploading big files well, with multipart upload, is the next lesson.)
+
+Download flow:
+
+1
+The client asks the app server for a lesson. It looks up the row and returns a CDN link built from the key.
+2
+The client fetches the video from the CDN. On a miss, the CDN pulls it from object storage, its origin (module 5), and caches it at the edge.
+text
+Copy
+Student → App server → Postgres (metadata + key)
+Student → CDN (edge cache) → Object storage (origin, on a miss)
+App servers keep nothing on local disk. Add a third server, and every video is still there: stateless again.
+The database itself runs on block storage, because it needs fast random access. Each kind of storage does the job it's best at.
+Block vs file vs object
+Block	File	Object
+Unit	fixed-size blocks	files in directories	objects, each with a key
+Access	block number, via the OS	POSIX paths, NFS / SMB	HTTP API
+Sharing	one server, usually	many servers	any client with permission, anywhere
+Latency	< 1 ms	a few ms	tens of ms to the first byte
+Scale	max size per volume	large, until metadata limits	practically unlimited
+Cost per GB	pay for what you provision	usually the highest (managed)	the cheapest
+Changes	edit any byte	edit any byte	replace the whole object
+Typical uses	databases, boot disks	shared folders, older apps	media, backups, logs, data lakes
+How to choose
+Ask: what is the data, and who needs to touch it?
+
+Data	Why	Use
+Database data files, VM disks	low latency, small random writes	Block storage
+A folder many servers share, a lift-and-shift app	normal file operations, no rewrite	File storage
+Uploads, videos, images, backups, logs, a data lake, static assets	big, many, read over the network	Object storage
+Every choice trades latency, scale, cost and semantics.
+
+Object storage surprises
+Object storage is not a file system. Know these limits and design around them.
+
+No append. Adding one line to a log object means rewriting the whole object, so logs are written as many small objects instead.
+No real rename. Renaming a "folder" means copying every object under the prefix, then deleting the originals.
+List by prefix, one page at a time, up to 1,000 keys per page on S3. It's not a query engine: keep the keys in your database.
+Consistency varies. S3 is strongly consistent today, but a CDN or cache in front of it can still serve an old copy for a while.
+In the real world
+Cloud	Block	File	Object
+AWS	EBS	EFS	S3
+Google Cloud	Persistent Disk	Filestore	Cloud Storage
+Azure	Managed Disks	Azure Files	Azure Blob Storage
+Run it yourself: MinIO gives you object storage with an S3-compatible API; Ceph can provide all three.
+Data lakes keep huge analytics datasets as files in object storage, and query engines scan them in place.
+Video platforms keep media in object storage and serve it through a CDN: exactly the pattern above.
+How an object store like S3 works inside is a full design problem later: Design Object Storage (S3) in module 20.
+Tip
+The interview answer in one sentence: videos and thumbnails go to object storage under keys like videos/courseId/lesson; the database only stores the metadata and the key; users download through a CDN; and the database itself runs on block storage. Expect follow-ups: how is the data kept safe (durability), how do you cut costs (storage classes, lifecycle rules), and how do big uploads work (next lesson).
+
+Common mistakes
+Storing video BLOBs in the database: 20 TB of bytes, day-long backups, lagging replicas, and a cache full of video.
+Storing files on an app server's disk: the second server can't see them, and the app is no longer stateless.
+Treating object storage like a file system: appending to objects, renaming "folders", or using LIST as a query engine.
+Forgetting the cache in front: S3 is strongly consistent, but a CDN may still serve a stale copy.

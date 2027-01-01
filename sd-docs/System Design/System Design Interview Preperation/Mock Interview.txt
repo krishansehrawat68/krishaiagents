@@ -1,0 +1,245 @@
+Three full mock interviews, back to back, under a real clock: Tinder (high-level, medium, 45 minutes), search for posts on a social network (high-level, hard, 45 minutes) and a library management system (low-level, Java, 60 minutes). Rahul pushes back in every round, and Meera scores each one with the six-area rubric from Lesson 2.
+
+Key idea
+Own the clock (a plan in the first minute, a check-in before the deep dive, a summary at the end), treat pushback as the best part (pause, restate, acknowledge, evaluate, adjust or defend), and let numbers decide the design: 10 GB/s chose a CDN, 400 GB of index a day chose time-based shards, and one compareAndSet kept two kiosks from sharing a copy.
+
+How each mock works
+The clock: 45 minutes per high-level round, 60 for the low-level one. The step tracker has ten parts for HLD (scope, requirements, estimation, API, data model, high-level, deep dives, bottlenecks, trade-offs, follow-ups) and seven steps for LLD.
+Pushback: watch Asha use the five steps every time.
+The scorecard: problem exploration, high-level design, technical depth, trade-offs, communication, and driving the interview, each rated Weak, Fair, Good or Strong.
+Tip
+When Rahul asks a question, pause and answer it yourself first. That's the closest thing to a real mock.
+
+Mock 1: design a dating app like Tinder
+"Users see nearby profiles, swipe left or right, and get a match when both swipe right." Asha opens with a plan: 5 minutes requirements, 5 estimate, 10 API and data model, 10 high-level, 10 deep dive, 5 wrap-up, checking the clock at minutes 5, 20, 30 and 40.
+
+Requirements
+Asha asks	Rahul answers
+Profile with photos, preferences, a stack of nearby profiles to swipe on?	yes: preferences are age, gender and a maximum distance
+Both swipe right → a match, both notified right away. Chat too?	chat is out of scope: profiles, swipes and matches
+Should someone you've swiped ever appear again?	no: once you've swiped, that profile never comes back
+Scale?	50 million DAU, about 100 swipes each a day
+Non-functional: the stack loads in under 200 ms; swipes are never lost; a match is created exactly once (never missed, never doubled), the one place that needs strong consistency. Profile edits can be eventually consistent.
+Out of scope: chat, payments, moderation.
+Estimation
+Quantity	Working	Result
+swipes / day	50 M × 100	5 B
+average	5 B ÷ 100,000 s	50,000 / s
+peak (evenings)	2 × average	100,000 / s
+one swipe	2 IDs + direction + time	≈ 50 B
+per day	5 B × 50 B	250 GB
+per year	250 GB × 365 days	≈ 90 TB
+photos / day	50 M × 100 × 200 KB (first photo)	1 PB
+bandwidth	1 PB ÷ 100,000 s	10 GB / s
+matches	1% of 5 B = 50 M / day	≈ 500 / s
+Takeaways: a write-heavy swipe store (a wide-column store like Cassandra, not one SQL leader), object storage + a CDN for photos, and a modest match rate.
+
+API and data model
+Method	Endpoint	Purpose
+GET	/feed?limit=20	the next 20 profiles, photo links pointing at the CDN
+POST	/swipes { targetId, direction }	returns { matched, matchId }. Idempotent: the key is swiper + target, so a retry gives the same result
+PUT	/location { lat, lng }	sent when the app opens
+Matches reach the phone by push notification, or over a WebSocket if the app is open.
+
+Store	Contents	Size and access
+Postgres	users and profiles	100 M × 2 KB = 200 GB: one leader + read replicas
+Object storage	photos	100 M × 5 × 200 KB = 100 TB, served through the CDN
+Cassandra	swipes: partition = swiper, clustering = target → direction, time	"did A swipe B?" is one row
+Matches table	key = user → match, other user, time	listing your matches is one partition read
+Geo index (Redis)	geohash cell → active users	Module 18
+Pushback: "Why not keep swipes in Postgres too?" One leader takes ~10,000 writes/s and we need 100,000 at peak, so it would be sharded by hand. Cassandra shards and replicates for us, and its LSM trees are built for heavy writes. "I choose Cassandra for swipes because of the write rate. I give up joins, and swipes never need them."
+
+High-level design
+text
+Copy
+Phone → Load balancer → API gateway (login token, rate limit)
+  swipe → Swipe service (stateless) → Cassandra
+          right swipe + mutual → match → Kafka
+                → Notification service → push or WebSocket
+  open app → Location service → geo index (geohash cell)
+  GET /feed → Feed service → Redis ready stack (~50 per user)
+  profiles → Profile service → Postgres · photos → CDN
+The notification system from Module 8, reused as a building block.
+The feed service finds candidates in your cell and the 8 around it, filters by both people's preferences, drops anyone you've swiped, ranks the rest, and keeps a ready stack of ~50 in Redis. GET /feed just pops the next 20: well under 200 ms.
+Asha checks in, then picks two deep dives: the match (exactly once is the hardest guarantee) and the feed (the never re-show rule).
+Deep dive 1: a match exactly once
+The race: Priya and Lukas swipe right on each other in the same millisecond, on two servers. Each writes its own swipe, then reads the other's, but Cassandra replicas catch up a moment later. Neither sees a mutual swipe (the match is lost), or with different timing both do (two matches).
+
+The fix: make both swipes meet in one place. The pair of users, smaller ID first, is one Redis key: pair 17, 42. A tiny Lua script records my right swipe and checks the other's in one atomic step; Redis runs one script at a time, so exactly one call sees both swipes and creates the match. The match ID is derived from the pair, so a retried insert lands on the same row.
+
+Pushback: "What if that Redis node crashes?" Asha pauses, restates, acknowledges: Redis replicates asynchronously, so a failover can drop the last second of writes. The swipes are safe in Cassandra (the source of truth), but the pair state isn't, so a mutual swipe in that second could go unmatched, breaking "never missed". Adjust: a reconciliation job scans the last few minutes of right swipes in Cassandra every minute and creates any missing match. Pair-derived IDs make a double create harmless. A match is delayed by a minute at worst, never lost, and only during a failover.
+
+Deep dive 2: the feed, never showing a profile twice
+1
+Candidates: 5-character geohash cells are ≈ 4.9 km wide; search your cell + the 8 around it, then filter by exact distance.
+2
+Preferences in both directions: you fit their age and gender, and they fit yours.
+3
+Drop everyone already swiped: a heavy user may have swiped 10,000 people. Each user gets a Bloom filter (Module 14): at a 1% false-positive rate, ≈ 10 bits per person, so 10,000 swipes fit in ≈ 12 KB. It never says no for someone you did swipe, so a swiped profile never comes back; a false positive only hides 1 in 100 unseen profiles.
+Pushback: "Why a Bloom filter? Just check Cassandra." It could: one row lookup per candidate. But each stack checks ~200 candidates, with 2 stacks per user per day: 1,000 builds/s, 2,000 at peak → 400,000 extra reads/s on the busiest cluster. The filter replaces that with one 12 KB fetch. Across 50 M users, ≈ 600 GB of Redis: a small cluster. If a filter is lost, rebuild it from Cassandra: a cache, not the source of truth. Asha defends.
+
+Wrap-up
+Summary: gateway → swipes in Cassandra, a Redis pair key decides each match exactly once with a reconciliation job as the safety net; matches via Kafka to notifications; ready stacks from the geo index, filtered by preferences and a Bloom filter; photos from the CDN.
+Bottlenecks: swipe writes peak at 100,000/s; at ~10,000 per Cassandra node that's 10 nodes, 30 with 3 replicas. Dense cities on a Friday night make some geo cells hot: split busy cells and cache their candidate lists.
+Trade-offs: ready-made stacks over building per request, because loads must be fast (cost: a stack can be a few minutes stale); strong consistency only for matches, eventual everywhere else, which keeps it available and cheap.
+With more time: chat (the WhatsApp design), a ranking model, fake profile detection.
+Meera's scorecard: strong hire
+Area	Score	Why
+Problem exploration	Strong	features, the re-show rule and scale before any box
+High-level design	Strong	every feature had a path; the CDN came from 10 GB/s
+Technical depth	Strong	found the match race herself, fixed with one atomic key
+Trade-offs	Good	Cassandra over Postgres with the cost said, but the Redis crash was Rahul's catch
+Communication	Strong	signposted every step, checked in before the deep dive
+Driving	Strong	her plan, her deep dives, done at 45 minutes
+Pushbacks: the Redis crash was a real flaw (fixed with a reconciliation job); the Bloom filter was a stress test (defended with numbers).
+To improve: the photo math could have been one line; she never mentioned monitoring: a match-rate dashboard would catch a broken pair store in minutes.
+The moment: she named the race before Rahul did, then admitted the gap under pushback and added a safety net.
+Mock 2: design search for posts on a social network
+"Users type keywords and see matching posts." Same plan, with a 10-minute deep dive on the hardest part.
+
+Requirements
+Asha asks	Rahul answers
+All posts, or only friends'?	every post is public; privacy is out of scope
+Sorted by recency or popularity?	both: recent, or top (most liked)
+How fresh must the index be?	searchable within a minute
+Scale?	1 B users, 1 B posts/day, 10 B likes/day, 500 M searches/day
+Functional: keyword search, sorted recent or top, in pages; new posts searchable within a minute.
+Non-functional: search in under 500 ms, high availability, eventual consistency is fine.
+Out of scope: privacy, personal ranking, searching photos or video.
+Estimation
+Quantity	Working	Result
+posts	1 B ÷ 100,000 s	10,000 / s
+peak	2 × average	20,000 / s
+likes	10 B ÷ 100,000 s	100,000 / s (10× the post rate)
+searches	500 M ÷ 100,000 s	5,000 / s
+peak	2 × average	10,000 / s
+index per post	50 words × 8 B post ID	400 B
+index per day	1 B posts × 400 B	400 GB
+index per year	400 GB × 365 days	≈ 146 TB
+146 TB won't fit in memory on one machine, or ten: the index must be sharded, and older parts can live on cheaper storage. Likes are the heaviest write stream, and hot queries come in spikes.
+
+API and data model
+GET /search?q=world+cup&sort=recent|top&cursor=… returns 25 posts per page (snippet, author, like count) plus the next cursor.
+Writes don't go through search. The post and like services already exist; search listens to their events.
+Posts stay in the post store (the source of truth), each with a Snowflake ID (Module 7), which sorts by time.
+The index is an inverted index (Module 9): word → posting list of post IDs. For recent, each list is kept newest first, so the first 25 matches are the 25 newest. For top, a second, much smaller list per word: its top 1,000 posts by likes.
+Two Kafka topics feed the index: new posts and likes.
+Asha falls behind here, and says so: "I'm a little behind, so I'll keep the high-level design tight and save the full 10 minutes for the deep dive."
+
+High-level design
+1
+Write path: the post service publishes each post to Kafka. Ingestion workers split the text into words, lowercase them, strip punctuation, and append the post ID to each word's posting list on the index shards: a few seconds, inside the one minute.
+2
+Likes: their own Kafka topic → a like counter aggregates them and updates the top lists.
+3
+Read path: load balancer → search service, which splits the query, fetches each word's list from the index shards and intersects them ("world cup" = posts with both words). It hydrates the top 25 from the post store through a cache. Popular queries are cached as whole result pages for 30 seconds.
+Deep dive she proposes: sharding a 146 TB index, and keeping the top sort fresh under 100,000 likes/s.
+
+Deep dive 1: sharding the index
+Option	Pros	Cons
+By word (each word's whole list on one shard)	a 2-word query touches 2 shards	a 50-word post writes to 50 shards; on World Cup night the shard holding "cup" melts
+By post (each shard indexes its own posts, for every word)	writes stay local, load spreads evenly	every query asks every shard
+Asha shards by post and by time: Snowflake IDs sort by time, so each group of shards holds one day of posts. A recent query asks today's shards first and stops at 25 results; most queries never touch older days.
+
+Pushback: "Won't scatter-gather to all those shards kill 500 ms?" A real risk: with fan-out, the slowest shard sets the latency. She sizes it: today's 400 GB at 64 GB per node ≈ 7 nodes per day. Fan-out to 7 is fine; to every day of a year is not. Adjust: rare words stop early (at the cursor, or after 30 days), and each shard has a replica, so the service sends a backup request if one shard is slow. Hot data stays in memory: the last 7 days = 2.8 TB ≈ 44 nodes, 88 with replicas; older days move to SSD and may be slower.
+
+Deep dive 2: the top sort under 100,000 likes/s
+1
+Batch: a stream processor counts likes per post and flushes every 30 seconds: 500 likes in a window → 1 update.
+2
+Powers of 2: update the index only when a count crosses 1, 2, 4, 8, … A post with a million likes crosses about 20, so 20 updates, not a million.
+3
+Re-rank at query time: the index counts are slightly stale, so take the top 100 candidates, fetch exact counts from the like store, re-rank, return the top 25.
+Pushback: "10 million people search world cup in the same minute?" ≈ 170,000 searches/s for one query: 17× the total peak. The results cache absorbs repeats until the entry expires, then every request misses at once: a cache stampede (Module 5). Adjust: request coalescing (one request refreshes, the rest get the cached page), and refresh hot entries just before they expire. Rahul: "That's what I was looking for." With 30-second caching, a new post may appear up to 30 seconds late: inside the minute.
+
+Wrap-up
+Pushback: "A user deletes or edits a post. Your index still has the old words." Asha admits the gap: she only handled new posts. Rewriting 50 posting lists per delete is expensive, but hydration already fetches every result. So a delete publishes an event, each shard keeps a small set of deleted posts that filters results at query time, hydration drops anything missing as a final check, an edit is a delete plus a new version, and compaction cleans the lists every night.
+
+Bottlenecks: hot words on World Cup night, Kafka lag during spikes. Alert if ingestion lag goes over a minute, since that's the promise.
+Trade-offs: time-based shards over sharding by word, because most searches want recent posts (cost: no cheap all-time queries, which use the top lists instead); batched like counts over exact ones, because likes are 10× the post rate (cost: top lists lag ~30 seconds; re-ranking fixes the order).
+With more time: privacy filters, typo tolerance, personal ranking.
+Meera's scorecard: hire
+Area	Score	Why
+Problem exploration	Strong	privacy, sorting, freshness, scale; wrote down what was out of scope
+High-level design	Good	clear write and read paths, but fell behind at the data model and compressed
+Technical depth	Strong	time shards, early stopping, powers of 2: senior-level ideas
+Trade-offs	Strong	compared both shardings, said what each gives up
+Communication	Strong	said out loud she was behind and protected the deep dive
+Driving	Good	picked the deep dive, but Rahul had to raise deletes and edits
+Pushbacks: fan-out was a real risk (adjusted), the World Cup search a hint in disguise (coalescing), deletes a real flaw (deleted set + hydration). Same five steps for all three.
+To improve: ask about deletes and edits in the requirements; size the like counter: 100,000 events/s needs its own partitions.
+The moment: sizing the index at 400 GB a day, and using that number to choose time-based shards.
+Mock 3: design a library management system (LLD, Java)
+"I'd like working Java for the core classes." Asha's 60-minute plan, from Module 22, Lesson 4: 5 requirements, 5 entities, 10 class diagram, 5 patterns, 25 code, 5 demo, 5 extensions.
+
+Requirements
+Asha asks	Rahul answers
+A limit on loans?	up to 5 books at a time, 14 days each
+Every copy out: can a member place a hold and get notified?	yes, holds are first come, first served
+Fine for late returns?	₹10 a day; collecting the money is out of scope
+Several desks and kiosks at once, so thread-safe?	yes: two people must never borrow the same copy
+The list: borrow, return with a fine, holds with a notification, search by title or author; thread-safe and easy to extend. Out of scope: payments, e-books, the user interface.
+
+Entities and class design
+Class	Responsibility
+Book	a title, with an ISBN and an author
+BookCopy	one physical item on a shelf: a barcode and a status
+Member	holds the active loans
+Loan	one copy, one member, an issue date and a due date
+HoldQueue	the waiting members for each book
+FinePolicy	computes the fine
+The key decision: a book and its copies are separate. Holds attach to the book (any copy will do); loans attach to one copy.
+CopyStatus is an enum: AVAILABLE, LOANED, ON_HOLD. A full State pattern would be overkill for three states.
+text
+Copy
+Library «facade»  borrow · giveBack · placeHold
+  ├─▶ Catalog       findCopy(barcode) · search(text)
+  │     └─▶ Book ◆ 1..* BookCopy
+  └─▶ LoanService   active 0..* ──▶ Loan ──▶ BookCopy
+        ├─▶ «interface» FinePolicy ◁┄ PerDayFine
+        └─▶ HoldQueue   place · next · subscribe
+              └─▶ «interface» HoldListener ◁┄ SmsNotifier
+Member ── loans 0..5 ──▶ Loan
+◆ composition (a book owns its copies), ──▶ association, ◁┄ realization.
+Patterns: Facade (Library hides the catalog, loans and holds behind three methods); Strategy (FinePolicy: per-day today, maybe capped or waived for staff later, each a new class); Observer (HoldQueue publishes "hold ready", notifiers subscribe: SMS today, email tomorrow); and no singleton (the library is created once in main and passed in, so tests can build their own).
+
+Code and the concurrency pushback
+Book and Loan are records (immutable). BookCopy.status is an AtomicReference: the heart of thread safety.
+tryLoan is one atomic step: on hold for this member → ON_HOLD to LOANED, otherwise AVAILABLE to LOANED. compareAndSet succeeds for exactly one thread, so two kiosks grabbing the last copy → one wins, the other gets false.
+Pushback: "The copy is safe, but the member? Same member with 4 loans, two kiosks, both check the limit at once: now she has 6." Asha traces it: the limit is a separate check, a check-then-act race (Module 23, Lesson 5). Two kiosks rarely serve the same member at once, so contention is tiny: synchronized on the member guards the limit check and the loan list together. Simple and correct.
+
+borrow (inside synchronized (m)): check the limit of 5, tryLoan, create a loan due in 14 days, add it to the member's list, record it in a ConcurrentHashMap by barcode.
+giveBack: remove the active loan and take it off the member's list; if HoldQueue has someone waiting, put the copy on hold for them and notify; otherwise release it. Return the fine from the injected policy.
+PerDayFine: days between due and return, never below zero, × ₹10.
+"Why return the fine as a long?" Money should never be a double. Whole rupees here; in a real system, the smallest unit or a money type.
+HoldQueue is a concurrent map from ISBN to a queue of members; next takes the first, notifyReady calls every listener.
+Demo run
+One copy of Clean Code, barcode C1.
+
+Date	Event
+Oct 1	Lukas borrows C1, due Oct 15
+Oct 3	Priya places a hold: the copy is out, she joins the queue
+Oct 18	Lukas returns it 3 days late → 3 × ₹10 = ₹30
+Oct 18	the queue has Priya: the copy goes on hold for her, the SMS notifier says it's ready
+Oct 18	Meera's tryLoan fails (on hold for Priya); Priya borrows it
+Pushback: "Students may borrow 3 books for 7 days. Staff 10, with no fines. How much code changes?" Asha finds 5 and 14 hard-coded in borrow. The limit, loan length and fine always change together, so they belong in one object: a LoanPolicy record. Students 3 and 7, standard members 5 and 14, staff 10 and 14 with a fine that's always zero. borrow reads the member's policy; a new type is just a new policy.
+
+Extensions: e-books with unlimited copies (a new kind of copy), renewals only if nobody is waiting, and holds that expire after 3 days, with a scheduled job passing the copy to the next member.
+
+Meera's scorecard: strong hire
+Area	Score	Why
+Requirements	Strong	limits, holds, fines and thread safety in the first 5 minutes
+Class design	Strong	book vs copy keeps holds simple
+Patterns	Strong	Facade, Strategy, Observer, each with a reason; singleton skipped on purpose
+Working code	Strong	short, readable; the demo proved it down to the ₹30 fine
+Concurrency	Good	compareAndSet from the start, but the member race was Rahul's catch
+Communication and driving	Strong	a 60-minute plan, every time box kept
+Pushbacks: the member race was a real flaw (synchronized on the member); students and staff a stress test of extensibility (one LoanPolicy object).
+To improve: trace the member's side of every check, not just the shared object; name one unit test per requirement while coding.
+The moment: when the rules changed, she saw that three values change together and turned them into one object.
+What the three mocks teach
+Lesson	In the mocks
+Own the clock	a plan in the first minute, a check-in before the deep dive, a summary at the end. Behind in mock 2? She said so and protected the deep dive
+Pushback is a gift	seven pushbacks, all handled with the same five steps; each made the design better or the reasoning clearer
+Numbers decide	10 GB/s chose a CDN; 400 GB/day chose time-based shards; one compareAndSet kept two kiosks apart
+The whole course: foundations, building blocks, distributed systems, design case studies, low-level design, and interview prep: 25 modules, 81 lessons and 41 design problems, 122 videos. What's next: the 30-question practice sheet (time and score every one), mock interviews with friends (push back at least three times a round), and the cheat sheet (Module 25, Lesson 1) the night before any interview.

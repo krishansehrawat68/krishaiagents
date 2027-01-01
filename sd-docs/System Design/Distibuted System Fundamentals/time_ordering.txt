@@ -1,0 +1,149 @@
+Wall clocks lie: they drift, get corrected in jumps, and disagree across servers. So how does a distributed system decide what happened first? This lesson walks two paths: physical clocks (NTP, the monotonic clock, Spanner's TrueTime) and logical clocks (happens-before, Lamport timestamps, vector clocks, hybrid logical clocks), then shows which one to reach for.
+
+Key idea
+Don't let wall-clock timestamps silently pick a winner. Measure durations with the monotonic clock. Order by cause and effect: Lamport timestamps give one total order that respects causality, vector clocks also detect concurrency, so conflicts are kept instead of lost. Hybrid logical clocks stay near real time, TrueTime bounds the uncertainty and waits it out, and within one partition a leader's sequence numbers beat them all.
+
+The hook: the later write loses
+Two instructors fix the same course title at almost the same moment. The title lives on two replicas, Mumbai and Frankfurt, and conflicts are settled by last write wins (newest timestamp wins).
+At 10:00:00.000 by Mumbai's clock, Asha renames the course to Kafka Basics.
+50 ms later, in Frankfurt, Lukas renames it to Kafka for Beginners. But Frankfurt's clock is 200 ms behind, so his write is stamped 09:59:59.850.
+The replicas sync; Asha's stamp looks newer. Lukas's title silently disappears. No error, no warning. His write came later, and it lost.
+Merged logs lie the same way: sort two servers' logs by timestamp, and a reply can appear before the message it answers.
+Intuition: two watches
+Asha's watch runs 3 seconds fast. She sends Lukas a letter and writes down 10:00:05. Lukas replies and writes 10:00:04. Sorted by the watches, the reply comes first.
+Fix 1: better watches. If you know exactly how wrong each watch can be, you can still sort events that are far enough apart.
+Fix 2: a different meaning of "before": cause and effect. You can't reply to a letter you haven't received, so the reply comes after the letter, whatever the watches say. If neither had seen the other's letter, there's no true order: they're concurrent.
+Physical clocks
+Every server has a time-of-day clock driven by a quartz crystal ticking at a fixed rate.
+Drift: heat and age make it run fast or slow. 20 parts per million sounds tiny, but it's about 1.7 seconds a day.
+NTP (Network Time Protocol): servers regularly correct against time servers. Over the internet that typically keeps a clock within a few ms, sometimes tens of ms. Never exact, because the network delay itself is uncertain.
+Corrections can jump: if a clock is far off, NTP may step it, even backwards. That's how the unique ID generator saw its clock go back 5 ms (timestamps repeat).
+Leap seconds: an extra second, 23:59:60. Many clouds now smear it across several hours instead.
+Two clocks in every server
+Clock	Behavior	Use it for	Java
+Time-of-day (wall) clock	gives the date and time, but can jump forwards or backwards	timestamps for display	System.currentTimeMillis()
+Monotonic clock	only ever moves forward; one value means nothing, but the difference between two readings is reliable	durations and timeouts	System.nanoTime()
+With the wall clock, if NTP steps it back 2 seconds mid-request, a half-second request measures −1.5 seconds.
+Never compare monotonic readings across machines.
+What clock skew breaks
+When clocks disagree, that's clock skew.
+
+What breaks	How
+Last write wins	a clock that runs behind makes newer writes lose, silently (the hook)
+Event order	merged logs sorted by timestamp: events closer together than the skew can swap
+Leases and locks	a server believes its lock lasts until 10:00 by its own clock; if that clock is slow, it keeps writing after the lock has passed to someone else. Fix: fencing tokens (next lesson, and the distributed lock problem)
+Google Spanner's TrueTime
+Stop pretending clocks are exact, and measure how wrong they might be.
+
+The TrueTime API returns an interval: earliest and latest. The true time is guaranteed to be inside.
+GPS receivers and atomic clocks in every data center keep the interval small, usually a few ms.
+Commit wait: a transaction takes the latest end as its timestamp, then waits until even the earliest possible time has passed it.
+After the wait, any transaction that starts later is guaranteed a bigger timestamp. That's external consistency (last lesson), bought with special hardware and a few ms of waiting per write.
+Happens-before
+Most systems don't have atomic clocks. In 1978, Leslie Lamport asked a different question: forget what time it was; what could have caused what?
+
+On a space-time diagram, each lane is a node (Mumbai, Frankfurt, Singapore), each dot an event, each arrow a message.
+
+Rule	Meaning	Example
+1. Same node	events happen in sequence	M1 → M2
+2. Messages	sending happens before receiving	M2 → F2
+3. It chains	transitivity	M1 → M2 → F2 → F3 → S2, so M1 → S2 across three nodes
+Concurrent	no chain connects them, either way	M3 and F3: neither could have known about the other
+Concurrent doesn't mean at the same instant; it means unrelated. Happens-before is exactly the cause and effect behind causal consistency.
+
+Lamport timestamps
+One number per event. Each node keeps a counter starting at 0.
+
+1
+Each event: add 1 to the counter.
+2
+Send: attach the counter to the message.
+3
+Receive: set the counter to max(local, received) + 1.
+Dry run
+Event	Node	Calculation	Lamport
+M1	Mumbai	local event	1
+M2	Mumbai	sends to Frankfurt (carries 2)	2
+M3	Mumbai	local event	3
+F1	Frankfurt	local event	1
+F2	Frankfurt	receives 2: max(1, 2) + 1	3
+F3	Frankfurt	sends to Singapore (carries 4)	4
+S1	Singapore	local event	1
+S2	Singapore	receives 4: max(1, 4) + 1	5
+Guarantee: if A → B, then L(A) < L(B). Along every chain the numbers rise: 1, 2, 3, 4, 5.
+Not the reverse: M3 has 3, F3 has 4. Smaller, and yet they're concurrent. A Lamport timestamp can't detect concurrency: a smaller number might mean "before" or "unrelated".
+Total order: sort by (counter, node ID). M3 and F2 both have 3; Mumbai is node 1, Frankfurt node 2, so M3 goes first. Every node computes the same order, with no wall clock and no coordinator, and it never contradicts cause and effect. Some lock and replication algorithms rely on exactly that.
+Vector clocks
+To detect concurrency, keep one counter per node: [Mumbai, Frankfurt, Singapore].
+
+Local event: +1 on your own entry only.
+Receive: take the element-wise maximum, then +1 on your own entry.
+Compare: A happened before B if every entry of A ≤ B's and they're not identical; otherwise they're concurrent.
+Dry run
+Event	Calculation	Vector
+M1	local	[1, 0, 0]
+M2	send to Frankfurt	[2, 0, 0]
+M3	local	[3, 0, 0]
+F1	local	[0, 1, 0]
+F2	receive [2, 0, 0]: max → [2, 1, 0], then own +1	[2, 2, 0]
+F3	send to Singapore	[2, 3, 0]
+S1	local	[0, 0, 1]
+S2	receive [2, 3, 0]: max → [2, 3, 1], then own +1	[2, 3, 2]
+M2 [2, 0, 0] vs S2 [2, 3, 2]: every entry ≤ → M2 happened before S2.
+M3 [3, 0, 0] vs F3 [2, 3, 0]: Mumbai ahead in the first entry, Frankfurt in the second → concurrent. That's what Lamport couldn't tell you.
+Back to the course title
+1
+Each stored value carries a version vector, one counter per replica. The title starts at [1, 0, 0] on both.
+2
+Asha's edit in Mumbai → [2, 0, 0]. Lukas's edit in Frankfurt, made before Asha's arrived → [1, 1, 0].
+3
+Mumbai is ahead in one entry, Frankfurt in another: concurrent. The conflict is detected, with no clock involved.
+4
+Instead of silently dropping one, the store keeps both as siblings (the quorum lesson).
+5
+The app merges them, or asks the user which title to keep. The resolved write gets [3, 1, 0], newer than both.
+Amazon's Dynamo did exactly this for shopping carts: concurrent carts became siblings, and the merge kept every item added.
+
+The cost: the vector grows with the number of nodes, and if every client gets its own entry, with the number of clients (possibly millions). So real systems:
+
+keep one entry per replica (version vectors),
+use refinements like dotted version vectors,
+and prune old entries, which can occasionally report a conflict that isn't real, but never hides one.
+Hybrid logical clocks
+Vector clocks capture causality but say nothing about real time, and Lamport numbers mean nothing to a human. A hybrid logical clock (HLC) is a pair: physical time + a small logical counter.
+
+1
+It follows the wall clock when it can: Mumbai reads 10:00:00.000, so its event is stamped (10:00:00.000, 0).
+2
+It sends a message to Frankfurt, whose wall clock still reads 09:59:59.850 (200 ms behind).
+3
+Frankfurt takes the larger time, 10:00:00.000, and bumps the counter: (10:00:00.000, 1). The reply sorts after the message, even with the skewed clock.
+It never goes backwards, stays close to real time, and if A causes B, A's stamp is smaller. But like Lamport clocks, it can't detect concurrency.
+CockroachDB uses HLCs for transaction timestamps.
+Side by side
+Clock	Causality	Concurrency	Size	Real time	Typical use
+Wall clock	no	no	one number	yes, ± skew	display, human logs
+Lamport clock	yes	no	one counter	no	a total order
+Vector clock	yes	yes	one per node	no	conflict detection
+Hybrid logical	yes	no	time + counter	close, ± skew	DB timestamps
+TrueTime	yes	no	an interval	yes, bounded	global transactions (if you have the hardware)
+Choosing
+You need to	Use	Note
+Measure a duration or a timeout	monotonic clock	always, never the wall clock
+Order the events of one log	leader sequence numbers, or Lamport when there's no leader	like Kafka offsets in a partition: skip clocks entirely
+Detect concurrent, conflicting updates across replicas	vector clocks / version vectors	keep siblings, then merge
+Real-time order across the globe	TrueTime-style clocks, or one central sequencer	the first costs hardware and waiting; the second is a bottleneck and a round trip for everyone far away
+Trade-offs
+Metadata vs correctness: a timestamp is 8 bytes; a vector clock grows with every node. But only the vector can tell you a conflict happened.
+Simplicity vs data loss: last write wins is one comparison with nothing to merge, but with concurrent writes or a skewed clock it silently drops data. Fine for watch progress, wrong for a cart.
+Real vs logical time: logical clocks are cheap and never wrong about cause and effect, but can't tell you when. Sorting by real time needs very good clocks, and the price is waiting.
+In the real world
+Details evolve, so check the docs.
+
+System	Approach
+Amazon Dynamo	vector clocks; concurrent carts returned as siblings for the app to merge
+Riak	dotted version vectors: accurate siblings without pile-up
+Cassandra	client or coordinator timestamps, last write wins: simple and fast, so keep clocks in sync
+Google Spanner	TrueTime (GPS + atomic clocks) plus commit wait
+CockroachDB	hybrid logical clocks with a maximum allowed clock offset: a node that drifts too far shuts itself down
+Kafka	avoids the problem: within a partition, the leader assigns offsets, one total order

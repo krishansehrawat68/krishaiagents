@@ -1,0 +1,246 @@
+Design a real-time leaderboard: on Sunday night on allcsvideos.com, Priya finishes a quiz and earns 120 XP. On the weekly leaderboard Asha is #1 with 9,840 XP, and Priya is #48,213, and she wants that number to move the moment she earns points, not tomorrow. Behind that one screen: 50 million players, up to 50,000 score updates a second, and a rank that must be right for every one of them. Mobile games, coding contests and fitness apps all need the same thing; it's a classic interview question.
+
+Key idea
+A rank needs order plus counting. A Redis sorted set (a hash map + a skip list with spans) gives top N, my rank and my neighbours in O(log N), even for last place. The database is the truth and Redis is a view you can rebuild; event IDs make every point count exactly once. Scale by splitting smartly: replicas, a key per week, country boards, merged shard tops, and percentiles for the tail.
+
+The plan and callbacks
+The same ten-part plan, this time with eight deep dives: why not SQL, sorted sets, ties + windows, sharding, friends, write path, live updates, anti-cheat.
+
+From	Idea reused	Used for
+M05 · L04	Redis sorted sets: in-memory serving	data model
+M11 · L04	redundancy, failover: a replica takes over	write path
+M07 · L02-03	sharding, hot keys: split the board	sharding
+M08 · L02-03	Kafka, idempotent consumers: count each point once	write path
+M14 · P02	top-K merging: merge shard tops	sharding
+M14 · P03	contest leaderboard: pack two values in a score	ties + windows
+M03 · L06	WebSockets, SSE: a live top 10	live updates
+M15 · L01	fan-out, push vs pull	the friends board
+Requirements
+Scope questions
+Question	Answer	What it changes
+What earns points?	Lessons, quizzes and daily streaks → XP	points come from many events
+What does a learner see?	The top 10, my rank, and the 5 above + 5 below me	top N, rank, neighbours
+What scale?	50 M active learners, 10 M daily; score updates 5,000 / s average, 50,000 / s peak	size for the 50,000 / s peak
+How real-time?	My rank updates within a second or two	near real-time, not batch
+Ties?	Same score → whoever got there first ranks higher	break ties by time
+Does it reset?	Weekly, monthly and all-time boards; per country; among friends; past weeks kept as history	many boards + history
+Cheating?	Server-authoritative: the app never sends its own score	the server decides the score
+The classic interview version is a mobile quiz game with 50 million players: same design, different points. The shape: millions of fast-changing scores, ranks served in milliseconds, and no point ever lost.
+
+Functional
+Update score: +XP when a learner finishes a lesson, quiz or streak.
+Top N: the best players of a board.
+My rank: my rank and my score.
+Around me: 5 players above, 5 below.
+All of it per board: weekly, monthly, all-time, per country, among friends.
+Non-functional
+Low latency: reads in < 50 ms.
+Fresh: a new score shows up within ~1 s.
+Highly available: the board sits on the home screen, so if it breaks, everyone notices.
+Scalable: to tens of millions of players.
+Durable: no earned point is ever lost, so the source of truth lives in a database.
+Estimation
+Quantity	How	Result
+Per player	16 B user ID + 8 B score + ~50 B skip list and hash table overhead	≈ 80 B
+One board	50 M × 80 B	≈ 4 GB (a few GB)
+All boards	4 (all-time) + 4 (monthly) + 2 (weekly) + 6 (country) GB	≈ 16 GB: fits in memory
+Writes	5,000 / s average → peak	50,000 / s (10 × the average)
+One Redis node	simple ops per second (order of magnitude)	~100,000 / s
+Reads	rank lookups at peak	100,000 / s
+Plan	reads + writes > one node	read replicas + a cached top 10
+Peak writes alone fit on one node, with little room to spare. Memory is easy; throughput on one hot board is the hard part.
+
+API
+One write, four reads.
+
+Method	Endpoint	Purpose
+POST	/v1/scores	{ userId, delta, eventId }. Internal: sent by the lesson service, so apps can't post scores
+GET	/v1/leaderboards/{board}/top?n=10	[ { rank, userId, name, xp } … ]; everyone reads it, so cache it
+GET	/v1/leaderboards/{board}/rank/{userId}	→ { rank, xp }: my own row
+GET	/v1/leaderboards/{board}/around/{userId}?k=5	5 above · me · 5 below: a slice by rank
+GET	/v1/leaderboards/{board}/friends/{userId}	my rank among the people I follow
+eventId makes the write idempotent: the same event twice is counted once (the delivery guarantees lesson).
+{board} names the board, like weekly:2026-W41 or IN:weekly (India weekly).
+Data model
+Two layers: a durable source of truth and a fast serving copy.
+
+Source of truth (a database)
+Table	Fields	Notes
+score_events	event_id (unique), user_id, points, reason (quiz / lesson / streak), created_at	append only: every award
+user_scores	user_id, period (e.g. 2026-W41), xp, reached_at	each player's running total per period
+Postgres works, or Cassandra if write rates grow huge.
+
+Serving copy (Redis sorted sets)
+One sorted set per board. The key names the board and period, like lb:weekly:2026-W41. The member is the user_id, the score is the XP.
+Ties need care: on equal scores, a sorted set orders members by name, which isn't fair. So fold time into the score: XP in the high part, inverted time in the low part. Same XP → earlier wins.
+Profile cache: user_id → name, avatar, so every rank comes back as a readable row.
+High-level design
+text
+Copy
+Priya → Lesson service → API gateway → Score service
+                                        ├→ Score DB (the truth)
+                                        └→ Kafka (score events)
+Kafka → LB updaters → Redis sorted sets
+          (weekly · monthly · all-time · IN weekly)
+Priya → Query service ─┬→ Redis (ZREVRANGE, ZREVRANK)
+                       └→ Profile cache (names, avatars)
+Live push (WebSocket) → Priya
+Write path (Priya earns 120 XP)
+
+1
+The lesson service, not her phone, decides she earned 120 XP.
+2
+It calls the score service through the API gateway (auth, limits). The score service validates the event and drops it if the event ID was seen before.
+3
+It writes the event to the database, and publishes it to a Kafka topic.
+4
+Leaderboard updaters consume the topic and run ZINCRBY on each board: weekly, monthly, all-time and her country.
+5
+Each one is O(log N); Priya's new score is live within milliseconds.
+Read path (Priya opens the board)
+
+1
+The query service asks Redis for the top 10 with ZREVRANGE,
+2
+and for her own rank with ZREVRANK: #48,213.
+3
+It turns user IDs into names and avatars from the profile cache and returns the page.
+4
+The top 10 is pushed live over a WebSocket, so the board moves without a refresh.
+Notice the split: the database is the truth; Redis is a fast view you can always rebuild.
+
+Deep dive: Why not just SQL?
+One players table with user_id, score and an index on score.
+
+The top 10 is easy: ORDER BY score DESC LIMIT 10 walks the index and stops after ten rows. Cheap, and easy to cache.
+My rank is the problem. A rank means: count everyone with a higher score, then add one. For Priya, the database counts 48,212 rows; for a player near the bottom, ~50 M rows, for one lookup.
+That's O(N) per lookup. At 100,000 lookups a second, the database melts.
+A normal B-tree keeps order, not counts, so it can't tell you a position cheaply. Meanwhile 50,000 writes a second keep moving rows around it.
+You need a structure that knows, at every step, how many players it skips. That's the sorted set.
+
+Deep dive: Inside a sorted set
+Two structures holding the same members:
+
+A hash map member → score (asha → 9,840, kai → 8,990, rahul → 8,215): O(1) score lookups (ZSCORE).
+A skip list in score order, highest first: a sorted linked list with express lanes on top. Each higher lane skips over more players.
+Redis stores a span on every link: how many players it jumps. Add up the spans along the path and you get the rank.
+
+text
+Copy
+top      head ──────────(4)──────────→ Kai ────────(4)─────────→ Ana
+express  head ──(2)──→ Lukas ──(2)───→ Kai ─(2)──→ Rahul ─(2)──→ Ana
+base     head → Asha → Lukas → Meera → Kai → Zoe → Rahul → Ben → Ana
+Find Rahul (8,215 XP):
+
+Step	Lane	Jump	Span	Running rank
+1	top	head → Kai (8,990)	4	4
+2	top	Kai → Ana would overshoot	-	drop a lane
+3	express	Kai → Rahul	2	4 + 2 = 6
+Rahul is #6. Each lane roughly halves the work, so a lookup takes O(log N) steps: for 50 M players, a few dozen steps, not 50 million.
+
+Command	Does	Cost
+ZINCRBY	add points	O(log N)
+ZREVRANK	my rank	O(log N)
+ZREVRANGE	top N / a slice	O(log N + M) for M results
+ZSCORE	my score	O(1)
+That's why a rank stays fast, even for the player in last place.
+
+Deep dive: Ties and time windows
+Ties: Meera and Rahul both reach 7,500 XP. Rahul got there on Tuesday, Meera on Wednesday, so Rahul should rank higher. Build a composite score:
+
+text
+Copy
+score = XP × 2³² + (MAX_TIME − reached_at)
+An earlier time gives a bigger low part, so Rahul wins the tie.
+While XP stays under ~2 million, it fits exactly in a double's 53 bits.
+Same idea as the online judge (contest leaderboard), which packed solved count and penalty into one number.
+Windows: don't reset a weekly board by deleting millions of entries at midnight on Monday.
+
+A key per week: lb:weekly:2026-W41, then lb:weekly:2026-W42. New points simply go to the new key. No reset, just a new key.
+Old keys get a TTL of 4 weeks and expire on their own.
+One event updates every window in parallel: one pipeline of ZINCRBY calls (weekly, monthly, all-time, IN weekly), one round trip.
+When a week closes, snapshot its final ranks into the database, so history is kept forever (past weeks are read-only).
+Deep dive: Scaling beyond one node
+Step 1: read replicas. Writes go to the primary, rank reads go to the replicas. Replicas lag by a few ms, which is fine: eventual consistency is enough here. But writes and memory still live on one primary, so to grow further, shard.
+
+Option	How	Pro	Con
+Shard by score range	low scores on shard 1, middle on shard 2, top on shard 3	rank = players on higher shards + my rank on mine	players move up as they earn; the top shard gets crowded; rebalancing ranges is painful
+Shard by hash(user_id)	every shard gets an even, random slice of players	even load	each shard knows only partial ranks
+With hash sharding:
+
+Global top 10: ask every shard for its top 10 and merge, like the Top-K problem.
+My exact rank: my rank = Σ ZCOUNT(above my score) + 1. With 4 shards, that's 4 small queries in parallel.
+Often you don't need that: country boards partition naturally (IN weekly on shard A, BR weekly on shard C): one board, one shard, no merge.
+Approximate rank for a huge board: keep a histogram of scores in buckets and say "you're in the top 3%".
+Exact ranks near the top, where people compare; percentiles for the long tail.
+
+Deep dive: The friends leaderboard
+Priya follows 180 friends and wants her rank among them.
+
+Option	How	Cost
+Push (fan-out on write, lesson 1)	a sorted set per user for their friends; fan out every score change to each follower's set	a popular learner with 5,000 followers turns one quiz into 5,000 writes; every follow rebuilds a set
+Pull (on demand)	when Priya opens the tab, fetch her friend list and read all 180 scores in one call with ZMSCORE	sort 180 numbers in the service: microseconds
+Cache the result per user for a few seconds, so refreshing the tab is nearly free.
+Pull wins because friend lists are small and bounded. Push only fits a tiny fixed group, like a study squad of 10.
+Deep dive: The write path - never lose a point
+1
+Every award is an event with a unique event ID. The score service writes it to the database first: that's the truth.
+2
+Then the event goes to Kafka, and the updaters apply it to Redis.
+3
+Kafka delivers at least once: if an updater fails after updating Redis but before committing its offset, the same event arrives again.
+4
+ZINCRBY isn't idempotent: run it twice and the points double. So one atomic script records the event ID with SET NX and only increments if it's new (code in the Code tab). Each point counts exactly once.
+Recovery:
+
+If Redis loses everything, rebuild it from the database totals, or replay the Kafka events from a saved offset.
+To make that rare, Redis keeps an append-only file (AOF) and snapshot files (RDB) on disk, and a replica takes over if the primary fails.
+A failover can drop the last second of updates. The database still has them, so a reconcile job compares totals and fixes the gap.
+Deep dive: Real-time updates
+Say 2 million people are looking at the weekly top 10 right now.
+
+Naive: push every score change to every viewer: 50,000 changes/s × 2 M viewers = 100 billion messages a second. Impossible.
+Better, throttled snapshots: the top 10 rarely changes. A publisher checks it once a second; only when it changed does it broadcast one snapshot (unchanged → send nothing).
+The snapshot goes over pub-sub to the WebSocket servers, and each forwards it to its own viewers. Server-sent events (SSE) work too, because data flows one way, server → app.
+My own rank is different: it changes constantly and only I care. The app asks for it when I earn points, and every few seconds while the screen is open.
+Shared view → broadcast a throttled snapshot. Personal view → poll.
+
+Deep dive: Anti-cheat
+1
+The server decides: the app says "I finished quiz 17"; the server checks the answers and decides the points.
+2
+Rate limits per user (the limiter, module 11): nobody finishes 200 quizzes in a minute.
+3
+Anomaly detection: a streaming job flags impossible patterns, like a jump from rank 90,000 to #1 in an hour.
+Flagged players are hidden from public boards while a human reviews. Bad points are reversed with a negative event, never by editing history.
+
+Scaling and bottlenecks
+#	Bottleneck	Problem	Fix
+1	The hot key	everyone reads and writes one global board	replicas, a cached top 10, shard as writes grow
+2	The weekly reset	Monday's first quizzes all hit a brand new key	pre-create the keys, batch updates in the consumers
+3	Memory for big boards	tens of millions of members per set	compact numeric user IDs, active players only, expire old weeks
+4	Low-ranked players	last place was the worst case in SQL	a sorted set costs the same O(log N) for last place as for first
+5	Cross-region latency	users are far from one central board	regional boards close to users, merging their top lists into the global board every few seconds
+Trade-offs
+Decision	Choice	Why	Alternative
+Where ranks live	Redis sorted sets for serving, the DB as truth	fast and proven	SQL: durable, but O(N) per rank. A custom in-memory service (an order statistic tree): flexible, but you build and run it
+Exact or approximate	Both: exact near the top, percentiles for the tail	approximate ranks (buckets) are cheap	exact everywhere: a fan-out on huge sharded boards
+Shard by	User (+ natural country boards)	even load; needs a merge for top N	By score: ranks stay local, but rebalancing pain
+Push or poll	Push the shared top 10, throttled; poll my own rank	push keeps open connections, worth it for one shared top 10; polling is simple per user, with a little delay	Push every change to every viewer: 100 billion messages a second
+Follow-up questions
+Leagues (bronze, silver, gold)? Split players into groups of ~30, each its own small sorted set. At week's end the top 5 move up, the bottom 5 move down.
+Past leaderboards? Read them from the weekly snapshots in the database. They never change, so cache them for a long time.
+Rewards at week end? Freeze the snapshot, then pay each winner exactly once: a saga with one reward ID per user and week, so a second attempt never pays twice.
+Privacy? Let learners hide from public boards. They still see their own rank and can still appear to friends.
+The mobile game with 50 M players? Same design: score events, sorted sets per board, sharded by user, with country and friends boards. Only the points change.
+Final design
+1
+Learners' apps reach the API gateway, and the lesson service awards XP.
+2
+The score service checks the event ID, writes the database, and publishes to Kafka.
+3
+Idempotent updaters apply each event to Redis sorted sets (weekly, monthly, all-time, per country), with replicas for reads; a key per week with a TTL.
+4
+The query service reads top N, ranks and neighbours, adds names from the profile cache, and fetches friends' scores on demand (ZMSCORE).
+5
+A publisher pushes the top 10 over WebSockets, once a second.

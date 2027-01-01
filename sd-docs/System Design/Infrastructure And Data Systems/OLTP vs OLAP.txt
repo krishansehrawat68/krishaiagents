@@ -1,0 +1,186 @@
+OLTP (online transaction processing) and OLAP (online analytical processing) are two very different workloads over the same data. This lesson covers why one database can't serve both, how column stores, data warehouses and data lakes serve analytics, and how time-series databases handle metrics. It opens Module 20, Infrastructure and Data Systems.
+
+Key idea
+Match the storage engine to the workload. Keep user-facing transactions on an OLTP database (Postgres, MySQL), stream changes out with change data capture (CDC), and run analytics on a columnar warehouse partitioned by date. Metrics go to a time-series database with downsampling and retention. Never run analytics on the transactional primary.
+
+The hook: one query slows checkout
+7 PM on allcsvideos.com. Students are enrolling and paying, and every request hits one Postgres database.
+Priya, an analyst on the finance team, asks: revenue by country, for the last 3 years. She runs one SQL query right on the production primary (in the Code tab).
+The payments table has 2 billion rows. No index helps, so the database scans all of them.
+For 20 minutes it reads row after row from disk. It hogs the I/O and pushes the hot data out of the memory cache.
+Checkout slows down: a payment that took 40 ms now takes 3 s, and students give up.
+Two workloads are fighting over one database. One wants tiny, fast transactions. The other wants to read everything.
+
+Module 20 has four design problems: a distributed job scheduler, a metrics and monitoring system, ad click aggregation, and object storage like S3. All four lean on this lesson's idea.
+
+Intuition: a supermarket
+In the supermarket	Workload	What it does
+Checkout counter: a cashier serves one customer at a time (scan, pay, receipt, next)	OLTP	thousands of tiny transactions a day, each done in seconds. Each touches a few items and must be exactly right: the price, the change, the stock count
+Head office: an analyst with a year of receipts asks "which product sells best in which region?"	OLAP	ignores any single receipt. Scans millions of them, but only 3 fields from each: product, region and amount
+Same data, completely different questions.
+
+OLTP vs OLAP
+OLTP is the app's own database, like Postgres or MySQL (module 6). Many short reads and writes, each by a key: get enrollment 42, insert a payment, update the seats left. It works a row at a time, answers in milliseconds, needs ACID transactions, uses a normalized schema and holds the current state.
+OLAP is the opposite. A few analysts run long queries that scan millions or billions of rows and aggregate just a few columns: sum, count, average, grouped by country or by month. It looks at years of history. New data mostly arrives as appends, and the schema is denormalized, so queries need fewer joins.
+OLTP	OLAP
+Query pattern	read or write a few rows by key	scan + aggregate millions of rows
+Data per query	kilobytes	gigabytes or more
+Latency	milliseconds	seconds to minutes
+Users	millions of customers, via the app	a handful of analysts and dashboards
+Schema	normalized	denormalized
+Freshness	always current	minutes to a day behind
+Row stores vs column stores
+Why can't one database do both well? The answer is in how the bytes sit on disk. Take a payments table with 6 rows:
+
+id	user	course	country	amount	date
+41	asha	sysdesign	IN	499	10-01
+42	lukas	dsa	DE	799	10-01
+43	priya	sysdesign	IN	499	10-02
+44	rahul	webdev	IN	299	10-02
+45	meera	dsa	US	799	10-03
+46	kabir	sysdesign	US	499	10-03
+Row store (Postgres, MySQL): writes each row's fields together, one row after another. Perfect for OLTP: to fetch payment 42, the database jumps to one place and reads the whole row in one read.
+Column store: flips it around. All the ids are stored together, then all the users, the courses, the countries, the amounts and the dates.
+Now run the analyst's query. A real payments table has about 20 columns, and her query needs only 2: country and amount.
+
+What it reads	Data read
+Row store	every row, all 20 columns, to pick out 2	100%
+Column store	only the country and amount columns	≈ 10% → ≈ 10 × less disk I/O
+The column store also streams long runs of similar values, packed side by side, which is exactly what disks and CPUs are fastest at.
+
+Columns compress well
+A column holds one type of value, often the same values again and again. Take the country column: IN, IN, IN, US, US, DE.
+
+Encoding	How	The country column
+Raw strings	one string per value	IN IN IN US US DE
+Dictionary encoding	replace each string with a small number	IN = 0, US = 1, DE = 2 → 0 0 0 1 1 2
+Run-length encoding	on a sorted column, store each value once with its count	IN × 3, US × 2, DE × 1
+Bit-packing	store small numbers in only the bits they need	3 values fit in 2 bits each, not a 64-bit integer: 00 00 00 01 01 10
+A million payments from India in a row shrink to one tiny pair: (IN, 1,000,000).
+Together, columns often compress several times better than rows, commonly 5-10 ×. Less to store, and less to read.
+How column engines compute
+Row at a time (a classic engine): fetch a row, check it, add it, then the next. There's overhead on every single value.
+Vectorized execution: grab a batch of, say, 1,024 amounts and run one tight loop over them. With SIMD, one CPU instruction adds several values at once.
+Late materialization: work on columns and row positions for as long as possible, and stitch full rows together only at the end, for the few rows in the result:
+Filter on country → row positions.
+Fetch amount at those positions → just those values.
+Add them up → one number.
+Stitch full rows together → last, only if needed.
+The catch: single-row writes. Inserting or updating one row touches every column file, each one compressed. That's slow. So column stores load data in big batches, and they're not built for OLTP. You'd never run checkout on one.
+
+Column stores you'll meet: Snowflake, Google BigQuery, Amazon Redshift, ClickHouse, Apache Druid, and DuckDB on your laptop. On a data lake, the same idea lives in the file formats: Parquet and ORC store each column in its own chunks inside the file.
+
+The data warehouse
+Analytics live in a separate system: a data warehouse. Getting the data in:
+
+1
+Extract it from the OLTP databases: with nightly dumps, or continuously with CDC, which tails the database's log (module 8).
+2
+ETL (the classic way): extract, transform on separate servers, then load.
+3
+ELT (the modern way): extract, load the raw data first, then transform it inside the warehouse with SQL. Tools like dbt manage those SQL models.
+The result is usually a star schema:
+
+Table	Kind	Columns
+fact_payments	fact table, one row per payment: huge, billions of rows	date_key, course_key, country_key, user_key, amount
+dim_course	dimension (small)	course_key, title, category
+dim_country	dimension	country_key, name, region
+dim_date	dimension	date_key, month, quarter, year
+dim_user	dimension	user_key, signup, plan
+Revenue by course, by country, by month becomes: scan the fact table, join the small dimensions, GROUP BY.
+Dimensions are denormalized on purpose. The date table already holds month, quarter and year, so nothing is computed at query time. It's the read-model idea from module 7.
+The data lake and the lakehouse
+A data lake is just raw files, usually Parquet, in object storage like S3 (module 9). It's cheap, and it holds everything: events, logs, exports (files like events/date=2026-10-11/part-000.parquet).
+There's no database server. Query engines like Spark, Trino and Presto read the files directly and run SQL on them.
+The weakness: no transactions. Two jobs writing at once can leave a half-written table.
+A lakehouse fixes that with a table format on top, like Delta Lake or Apache Iceberg. A transaction log gives you atomic commits, schema changes, and even time travel to old versions.
+System	Holds
+Warehouse	clean, modelled business data, fast SQL
+Data lake	everything, raw and cheap, just files
+Lakehouse	lake files + a table format: tries to be both
+Making warehouse queries fast
+Even a column store shouldn't scan 3 years of data when you ask about last week. Four tricks:
+
+1
+Partition by date. Each day lives in its own partition, so a query for last week reads 7 partitions out of 1,095.
+2
+Clustering (sort keys) + min/max. Inside each partition, rows are sorted by country, and each block records its min and max. For WHERE country = 'US', blocks with range DE … DE and DE … IN can't match, so the engine skips them and reads only IN … US and US … US.
+3
+Materialized aggregates (rollups). Revenue by day by country is computed once and stored as a small table, revenue_by_day. Dashboards hit the rollup, not 2,000,000,000 rows.
+4
+Separate storage from compute. Snowflake and BigQuery keep data in cheap object storage and run queries on compute that scales up and down on its own. Finance and data science can each get their own cluster, on the same data.
+Freshness is a choice too: daily batch → hourly batch → streaming through Kafka (seconds, module 12). Batch loads are simpler and cheaper; streaming is fresher.
+
+Time-series data
+A third kind of data, which you met in module 13: metrics are time series. Each point is a metric name, a set of tags, a timestamp and a value:
+
+metric	tags	timestamp	value
+cpu_usage	host=web-7	19:00:10	63 %
+Every server sends a point every 10 s. Every video player reports views every minute. The points pour in nonstop. The workload has a clear shape:
+
+Appended only, in time order. Nobody updates last Tuesday's CPU.
+Recent ranges, aggregated: average CPU over 5-minute windows for the last hour. Windows, like in the top-K design (module 14).
+Old data matters less. Nobody needs 10-second detail from last year.
+Downsampling and retention
+Downsampling keeps the raw points for a while, then rolls them up into 1-minute averages, then 1-hour averages. Retention policies drop data past an age. For one server's CPU:
+
+Tier	Kept for	Points
+raw, every 10 s	7 days	60,480
+1-minute averages	30 days	43,200
+1-hour averages	1 year	8,760
+Detail where it's useful, and cheap history. Storage is split into time chunks, say one per day. Dropping old data means deleting a whole chunk, not millions of single rows.
+
+Squeezing time series: Gorilla compression
+The third trick comes from Facebook's Gorilla paper (2015):
+
+Timestamps, delta of delta. Points arrive at a steady 10 s: 19:00:00, 19:00:10, 19:00:20, … The deltas are +10, +10, +10, so the delta of the delta is almost always 0, and a 0 takes a single bit.
+Values, XOR with the previous. Values change slowly, so XOR each value with the previous one. Most bits cancel out, and only the few bits that changed are stored.
+Result: around 1-2 bytes per point, instead of 16 bytes raw.
+Underneath, many time-series databases use LSM-style storage (module 6), because it's built for heavy writes. Examples: Prometheus (module 13), InfluxDB, TimescaleDB (a Postgres extension), and for event analytics, Druid and ClickHouse.
+
+Watch out
+Cardinality. Every unique combination of tags is its own series. Put a user id in a tag, and a million users become 1,000,000 series. Problem 2 (metrics and monitoring) designs all of this properly.
+
+Which one, when?
+Workload	Pick	Examples
+User-facing transactions: enrollments, payments	OLTP database	Postgres, MySQL
+Business analytics over years of history	warehouse / column store	Snowflake, BigQuery, Redshift
+Metrics, monitoring, IoT sensors	time-series database	Prometheus, InfluxDB, TimescaleDB
+Real-time dashboards over event streams, fresh within seconds	real-time OLAP	Druid, ClickHouse, Pinot, fed by Kafka
+Counting ad clicks live, at huge scale, is exactly that last row: problem 3.
+
+allcsvideos.com, end to end
+text
+Copy
+App servers → Postgres (OLTP primary) → CDC → Kafka
+Kafka ─┬→ Warehouse (Snowflake · BigQuery) → Finance · BI
+       ├→ Real-time OLAP (ClickHouse) → Live dashboard
+       └→ Data lake (Parquet · object storage)
+App servers → Prometheus (time series · alerts)
+1
+The app writes enrollments and payments to Postgres, the OLTP primary. Checkout stays fast, because nothing heavy runs here.
+2
+CDC streams every committed change into Kafka.
+3
+One path loads the warehouse (Snowflake or BigQuery) for finance and BI reports.
+4
+A second path feeds a real-time OLAP store, ClickHouse, for live dashboards: enrollments in the last 5 minutes.
+5
+The raw events also land in the data lake as Parquet files in object storage. Cheap, and kept for years.
+6
+Separately, every server exposes metrics that Prometheus scrapes into its time-series database, to drive alerts.
+Priya's question now runs on the warehouse in seconds, and checkout doesn't even notice.
+
+Trade-offs
+Trade-off	The tension	What to do
+Freshness vs cost	streaming gives data seconds old but costs more to run and operate; a nightly batch is cheap but a day behind	pick the freshness you need
+One more copy	the warehouse lags the primary, so the two can disagree	label the lag: finance should know the numbers are, say, 15 minutes behind
+Flexibility vs pre-aggregation	rollups make dashboards instant but only answer the questions you planned for; raw data answers anything, just slower	keep rollups + raw
+Storage vs compute	storing everything is cheap; scanning it is what costs money	partition, cluster and roll up, so you scan less
+In the real world
+As publicly described (details vary by company):
+
+Most companies keep OLTP and analytics strictly separate, with CDC or batch jobs in between.
+Columnar warehouses sit behind most BI dashboards and reports.
+Facebook Gorilla (2015) kept recent metrics compressed in memory. Its compression ideas are used in many time-series databases, including Prometheus.
+Netflix described its data lake on Amazon S3 and created Apache Iceberg for it. Uber built Apache Hudi for its own data lake.

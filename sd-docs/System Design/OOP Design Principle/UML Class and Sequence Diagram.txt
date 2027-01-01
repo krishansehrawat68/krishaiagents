@@ -1,0 +1,17 @@
+Two diagrams: class = structure (the floor plan); sequence = behaviour over time for one scenario (the recipe). Usually one of each.
+Class box: name, attributes (- seatsLeft: int), operations (+ reserveSeat(): void). Visibility + public, - private, # protected, ~ package. Static is underlined; «abstract» and «interface» stereotypes.
+Has-a: association (solid line, a field), aggregation (hollow diamond, parts passed in and shared), composition (filled diamond, parts created inside, die with the whole).
+Is-a: inheritance (solid + hollow triangle, extends), realization (dashed + hollow triangle, implements). One dash is the difference.
+Uses: dependency (dashed open arrow): only a parameter, local or return type.
+Multiplicities: 1, 0..*, 1..*. A composition's diamond end is always 1.
+Sequence: lifelines, activations; sync = solid + filled head, return = dashed, async = solid + open head. Frames: alt ([guard], if/else), opt (if, no else), loop.
+In an interview: nouns → classes, verbs → methods, key members only, relationships + interfaces, one sequence diagram, about 5 minutes. Don't over-detail (40 boxes) or under-detail (no direction, no multiplicities).
+Note
+Up next: module 22, lesson 4, how to approach an LLD (machine-coding) round: a step-by-step plan for the round. State machine diagrams return with the State pattern (module 23) and the vending machine (module 24).
+
+Interview questions
+Aggregation or composition: how do you decide? Ask whether the parts go when the whole goes. An invoice creates its lines and never hands them out, so deleting it deletes them: composition (filled diamond). A course's lessons are passed in and shared with other courses: aggregation (hollow diamond).
+When is a relationship a dependency instead of an association? If the class keeps the other in a field, it's an association (or aggregation or composition). If it only appears as a parameter, a local or a return type, like Money price = c.price(), it's a dependency: a dashed open arrow.
+How do you show extends vs implements? Both use a hollow triangle on the parent. A solid line means extends a class; a dashed line means implements an interface.
+What does a sequence diagram add that a class diagram can't? Who calls whom and in what order for one scenario: sync calls, returns, async messages, and frames like alt for the payment success or failure branch.
+How much UML should you draw in an LLD interview? One class diagram with key fields and methods, interfaces, relationships and multiplicities, plus one sequence diagram for the main flow: the happy path and the one failure that matters, in about 5 minutes.

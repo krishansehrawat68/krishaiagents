@@ -1,0 +1,18 @@
+HLD vs LLD: HLD is the floor plan (boxes and arrows); LLD is the wiring of one room (classes and code).
+Encapsulation: private state, changed only through methods that guard the invariant (reserveSeat() keeps seatsLeft ≥ 0). Getters yes, setters no.
+Immutable value objects: Money in integer paise (₹499 = 49,900), final fields, validated once, plus() returns a new object. Safe across threads and as map keys.
+Abstraction: callers depend on PaymentMethod.pay(Money); provider details (HTTP, signatures, retries, idempotency keys) live inside UpiPayment.
+Inheritance: only for a true is-a (Receipt extends Notification). Traps: fragile base class, deep hierarchies, broken promises (Square extends Rectangle: 16, not 20).
+Polymorphism: dynamic dispatch picks the method at runtime from the real class; one method.pay(amount) replaces an if-else chain in 5 files. Overloading is chosen at compile time.
+Composition: NotificationService has an injected List<Notifier>. 3 channels would need 7 subclasses (15 with WhatsApp); with composition WhatsApp is 1 class. When in doubt, prefer composition.
+Costs: YAGNI. Add an interface for a second implementation or a test fake; a plain function is fine for 18% tax.
+Note
+Up next: the SOLID principles, five rules that turn these tools into designs that stay easy to change. Liskov substitution (the Square and Rectangle trap) is the L.
+
+Interview questions
+What is an invariant, and how does encapsulation protect it? A rule that must always hold, like seatsLeft ≥ 0. Make the field private and change it only through a method like reserveSeat() that checks the rule first, so only the class can change it and the class alone guarantees it.
+Why make value objects like Money immutable? Final fields, no setters and validation in the constructor mean a bad Money can never exist and nobody can change one underneath you, so it is safe to share between threads and to use as a map key.
+How does polymorphism remove an if-else chain on a payment type? Put each branch in a class implementing PaymentMethod and call method.pay(amount). Dynamic dispatch picks the right version at runtime, so adding a wallet is one new class and no caller changes.
+Overloading vs overriding? Overloading is same name, different parameters, picked at compile time from the argument types. Overriding replaces a parent or interface method and is picked at runtime from the object's real class.
+When do you choose composition over inheritance? Use inheritance only when "X is a Y" is true and the child can keep the parent's promises. When behaviour has to mix and match, like notification channels, compose small injected parts: 3 channels as subclasses need 7 classes, with composition each channel is one class.
+

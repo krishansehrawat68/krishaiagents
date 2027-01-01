@@ -1,0 +1,145 @@
+What to build
+qps(per_day) divides by 100,000. Units are powers of ten.
+storage multiplies items, size, days and copies. bandwidth is bytes per second. to_bits multiplies by 8.
+servers_needed is peak x (1 + headroom) / per server, rounded up. Guard against float noise.
+series, parallel and downtime_hours handle availability.
+error_budget_minutes, budget_left and deploys_left handle the SLO.
+plan(Assumptions) returns every number from the assumptions. Nothing is typed by hand.
+
+
+ Each formula is its own small function, in bytes. 2. Rounding up subtracts a tiny EPS first. 3. series uses math.prod, and parallel is 1 - (1 - a) ** copies. 4. plan follows the lesson order and returns a frozen dataclass.
+
+Every function is O(1) arithmetic
+estimate.py
+Python
+Copy
+"""Back-of-the-envelope capacity and availability planner."""
+import math
+from dataclasses import dataclass
+ 
+KB, MB, GB, TB, PB = 10**3, 10**6, 10**9, 10**12, 10**15
+DAY_SECONDS = 100_000  # 86,400 rounded up, so dividing is easy
+EXACT_DAY_SECONDS = 86_400
+HOURS_PER_YEAR = 8_766  # 365.25 days
+EPS = 1e-9  # so 60.000000001 does not become 61
+ 
+ 
+def qps(per_day: float, exact: bool = False) -> float:
+    """Requests per day -> requests per second."""
+    return per_day / (EXACT_DAY_SECONDS if exact else DAY_SECONDS)
+ 
+ 
+def storage(items_per_day: float, item_bytes: float, days: float, replicas: int = 1) -> float:
+    """Bytes kept: items per day x size x days kept x copies."""
+    return items_per_day * item_bytes * days * replicas
+ 
+ 
+def bandwidth(rate_qps: float, item_bytes: float) -> float:
+    """Bytes per second flowing for this many requests per second."""
+    return rate_qps * item_bytes
+ 
+ 
+def to_bits(bytes_per_second: float) -> float:
+    return bytes_per_second * 8
+ 
+ 
+def servers_needed(peak_qps: float, per_server_qps: float = 1_000, headroom: float = 0.3) -> int:
+    """Peak traffic / what one server handles, plus headroom, rounded up."""
+    return math.ceil(peak_qps * (1 + headroom) / per_server_qps - EPS)
+ 
+ 
+def cache_size(reads_per_day: float, item_bytes: float, hot_share: float = 0.2) -> float:
+    """80/20 rule: keep the hottest share of a day's reads in memory."""
+    return reads_per_day * hot_share * item_bytes
+ 
+ 
+def series(*availabilities: float) -> float:
+    """Every part must work, so the chances multiply."""
+    return math.prod(availabilities)
+ 
+ 
+def parallel(availability: float, copies: int = 2) -> float:
+    """Down only if every copy is down at once."""
+    return 1 - (1 - availability) ** copies
+ 
+ 
+def downtime_hours(availability: float, period_hours: float = HOURS_PER_YEAR) -> float:
+    return (1 - availability) * period_hours
+ 
+ 
+def error_budget_minutes(slo: float, days: int = 30) -> float:
+    return (1 - slo) * days * 24 * 60
+ 
+ 
+def budget_left(slo: float, outages_minutes: list[float], days: int = 30) -> float:
+    """Minutes still allowed this window. Negative means the budget is gone."""
+    return error_budget_minutes(slo, days) - sum(outages_minutes)
+ 
+ 
+def deploys_left(slo: float, used_minutes: float, minutes_per_deploy: float, days: int = 30) -> int:
+    left = error_budget_minutes(slo, days) - used_minutes
+    return max(0, math.floor(left / minutes_per_deploy + EPS))
+ 
+ 
+@dataclass(frozen=True)
+class Assumptions:
+    dau: int
+    views_per_user: int
+    upload_every_days: int
+    photo_bytes: int
+    meta_bytes: int
+    years: int
+    replicas: int = 3
+    peak_factor: float = 2
+    per_server_qps: int = 1_000
+    headroom: float = 0.5
+    hot_share: float = 0.2
+    cache_server_bytes: int = 100 * GB
+ 
+ 
+@dataclass(frozen=True)
+class Plan:
+    reads_per_day: float
+    writes_per_day: float
+    read_qps: float
+    write_qps: float
+    peak_read_qps: float
+    peak_write_qps: float
+    read_write_ratio: float
+    media_bytes: float
+    meta_bytes: float
+    ingress_bytes_s: float
+    egress_bytes_s: float
+    egress_bits_s: float
+    peak_egress_bytes_s: float
+    app_servers: int
+    cache_bytes: float
+    cache_servers: int
+ 
+ 
+def plan(a: Assumptions) -> Plan:
+    reads = a.dau * a.views_per_user
+    writes = a.dau / a.upload_every_days
+    read_qps, write_qps = qps(reads), qps(writes)
+    days = 365 * a.years
+    egress = bandwidth(read_qps, a.photo_bytes)
+    cache = cache_size(reads, a.meta_bytes, a.hot_share)
+    return Plan(
+        reads_per_day=reads,
+        writes_per_day=writes,
+        read_qps=read_qps,
+        write_qps=write_qps,
+        peak_read_qps=read_qps * a.peak_factor,
+        peak_write_qps=write_qps * a.peak_factor,
+        read_write_ratio=read_qps / write_qps,
+        media_bytes=storage(writes, a.photo_bytes, days, a.replicas),
+        meta_bytes=storage(writes, a.meta_bytes, days, a.replicas),
+        ingress_bytes_s=bandwidth(write_qps, a.photo_bytes),
+        egress_bytes_s=egress,
+        egress_bits_s=to_bits(egress),
+        peak_egress_bytes_s=egress * a.peak_factor,
+        app_servers=servers_needed((read_qps + write_qps) * a.peak_factor, a.per_server_qps, a.headroom),
+        cache_bytes=cache,
+        cache_servers=math.ceil(cache / a.cache_server_bytes - EPS),
+    )
+Finished this task?

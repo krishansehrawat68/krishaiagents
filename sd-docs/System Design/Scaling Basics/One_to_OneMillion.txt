@@ -1,0 +1,143 @@
+The apps you use every day serve hundreds of millions of people, and they didn't get there by buying one giant computer. They got there one bottleneck at a time. This lesson grows one course app, SkillPath, through 11 stages: at each one, what breaks, which number shows it, and the piece that fixes it. Then it weighs the trade-offs and shows where real companies did this.
+
+Key idea
+Scaling is a loop: measure, find the bottleneck, fix just that, repeat. And start simple. Scale the compute: separate the database, put stateless app servers behind a load balancer, auto-scale them, and run in more than one region. Scale the data: replicas and caches for reads, a CDN for files, queues for slow work, and shards when writes outgrow one primary. And watch it all.
+
+The hook: 50 students to 50,000
+You launch SkillPath, an online course app, on one small server. 50 students sign up in the first week, and every page loads in a blink.
+A popular creator shares one of your courses. By evening, 50,000 people try to sign in at the same time.
+The CPU sits at 100%. Pages take 10 seconds to load, then stop loading at all.
+This is the start of Level 2, the building blocks. In Lesson 1 a photo app grew in three quick versions; this time it goes much deeper, one stage at a time.
+
+Intuition: the narrowest pipe
+Picture water flowing through a chain of pipes. However wide the others are, the flow is limited by the narrowest one: the bottleneck. Widen it, and the flow goes up, but now a different pipe is the narrowest.
+
+Measure → find the bottleneck → fix just that → repeat. At every stage, three questions:
+
+1
+How many users? When does it start to hurt?
+2
+What breaks? And which number shows it?
+3
+The fix: the piece that removes the bottleneck.
+Watch out
+The user counts are rough orders of magnitude for an app like SkillPath. A heavier app hits each wall sooner, a lighter app later.
+
+All 11 stages at a glance
+#	Users (≈)	What breaks	The fix
+1	a few hundred	nothing yet	one server
+2	1,000	app and DB fight over CPU (95%) and memory (90%)	separate the database
+3	10,000	app server CPU 100%, p99 200 ms → 2 s	load balancer + stateless app servers
+4	100,000	DB CPU 90%, p99 query 20 ms → 800 ms	read replicas
+5	250,000	same reads again and again	cache
+6	500,000	10 Gbps of video, 300 ms per file far away	CDN
+7	1 million	traffic swings 4 → 20 servers through the day	auto-scaling
+8	2 million	far-away users, one data center	multiple regions
+9	5 million	slow tasks tie up app servers	message queue
+10	10 million	10,000 writes/s vs one primary's ≈ 5,000	sharding
+11	10 million +	hundreds of machines, always something failing	logs, metrics, alerts, automation
+Stage 1: one server
+One machine runs everything: a web server that accepts connections, the app code and the database. A student's phone sends a request, the app reads the database on the same machine, and the answer comes straight back.
+
+Why start here: for a few hundred users it's perfect: cheap, simple, one thing to deploy.
+
+Stage 2: separate the database (≈ 1,000 users)
+What breaks: the app code and the database fight over the same CPU and memory. CPU climbs to 95%, memory is 90% full, and one heavy database query slows down every page.
+The fix: move the database onto its own machine. Each machine is sized for its job: lots of CPU for the app server, lots of memory and fast disks for the database.
+Cost: the app now talks to the database over the private network, adding about +0.5 ms per query. A small price.
+Stage 3: scale the app tier (≈ 10,000 users)
+What breaks: the single app server is the narrow pipe. CPU pinned at 100%, and p99 latency (the time within which 99 of 100 requests finish) climbs from 200 ms to 2 s.
+Vertical scaling	Horizontal scaling
+Idea	one bigger machine: 8 → 64 cores, 32 → 512 GB	more app servers, side by side, with a load balancer spreading the requests
+Pro	no code changes	one dies → the load balancer stops sending it traffic, users barely notice
+Con	a hard ceiling, and near the top the price grows faster than the power. Still one machine: if it fails or restarts for a deploy, everyone is offline	needs stateless servers
+The catch: Priya logs in, and server 1 keeps her session in its own memory. Her next request lands on server 2, which asks "who is Priya?", and she's logged out.
+
+The fix: stateless app servers. Sessions move out of the servers into a shared session store, like Redis. Now any server can handle any request.
+
+text
+Copy
+Phone → Load balancer → App servers ×3 (stateless) → Database
+                              ↓
+                        Session store (Redis)
+Vertical vs horizontal scaling and stateless services are the next lesson (M04-L02). Load balancers get their own lesson right after (M04-L03).
+
+Stage 4: database replication (≈ 100,000 users)
+What breaks: with three app servers, the bottleneck moves to the database: CPU 90%, p99 query time 20 ms → 800 ms.
+Look at the queries: students mostly read (browse courses, open lessons, check progress). 90% reads, 10% writes.
+The fix: replication. One primary takes all the writes and copies every change to read replicas, full copies of the data (here, two). The app sends writes to the primary and spreads reads across the replicas. As reads grow, add more replicas.
+Bonus: if the primary fails, a replica can be promoted to take its place.
+The catch: replication lag. A replica can be ≈ 100 ms behind, so a student might save her progress and, for a moment, not see it.
+Stage 5: add a cache (≈ 250,000 users)
+What breaks: the same few things are read again and again: the home page, the top courses, the course catalog. The top courses query alone runs 5,000 times a minute and returns the same answer every time.
+The fix: a cache, an in-memory store like Redis beside the app servers:
+Check the cache first. A hit takes ≈ 1 ms.
+On a miss, read the database (≈ 10 ms) and save the answer in the cache.
+A 90% hit rate means 10 × fewer database reads.
+Downside: cached data can go stale, so you decide how long it may live and when to clear it. That's all of Module 5.
+Stage 6: add a CDN (≈ 500,000 users)
+What breaks: the heaviest load isn't queries, it's bytes: video lessons, images, scripts. The servers push out 10 Gbps of video, and a student in New York waits ≈ 300 ms per file, because the servers are in Mumbai.
+The fix: a CDN (content delivery network): servers spread around the world that keep copies of static files close to users. The New York student now gets each file from a nearby edge server in ≈ 20 ms, and your own servers never see that traffic.
+About 95% of the bytes now come from the CDN. CDN design closes out Module 5.
+Stage 7: auto-scaling (≈ 1 million users)
+What breaks: traffic swings through the day. At 4 am you need 4 app servers; at the evening peak, 20. Run 20 all day and you waste money all night. Run 4 and the evening crowd melts them.
+The fix: auto-scaling. A rule watches the servers:
+average CPU > 70% → add servers
+average CPU < 30% → remove servers
+This only works because of stage 3: the servers are stateless, so a new one takes traffic the moment it starts, and an old one can leave without logging anyone out. Every app server is a disposable copy, started from the same image.
+Stage 8: multiple regions (≈ 2 million users)
+What breaks: students on several continents. A student in London spends ≈ 200 ms per round trip to Mumbai. And if the one data center loses power, the app is offline everywhere.
+The fix: run in 2 regions, Mumbai and Frankfurt, each a full copy of the stack.
+Geo DNS (from the DNS lesson) sends each user to the nearest healthy region: London → Frankfurt, Delhi → Mumbai.
+If a whole region goes down, DNS sends everyone to the other.
+The hard part is the data: the regions must copy data to each other across thousands of kilometers and stay consistent. That's Level 3.
+Stage 9: a message queue (≈ 5 million users)
+What breaks: slow tasks tie up the app servers. A finished course triggers a certificate PDF + email: ≈ 3 s. Inside the request, that's a 3 s spinner. Converting an uploaded video into every quality takes minutes.
+The fix: a message queue. The app server drops a small message ("make a certificate for user 42") into the queue and replies right away, in ≈ 50 ms. Separate worker servers pull messages and do the slow work in the background.
+Bursts wait in the queue, and if work piles up you add workers without touching the app servers. Queues and their guarantees are Module 8.
+text
+Copy
+App server → Message queue → Workers (PDF, email, video)
+Stage 10: database sharding (≈ 10 million users)
+What breaks: writes. Every student watching a video saves progress every 10 s. With 100,000 watching at once, that's 10,000 writes per second.
+Replicas can't help with writes: every write still goes to the one primary, which tops out at ≈ 5,000 writes/s.
+The fix: shard the database. Split the data across 4 primaries (shards 0 to 3), each holding a slice of the users.
+Shard rule: user ID ÷ 4, and the remainder picks the shard. User 42 → remainder 2 → shard 2.
+Each shard now handles ≈ 2,500 writes/s, well under the limit, and still has its own replicas.
+The most painful step: cross-shard queries get harder, and adding shards later means moving data. That's Module 7.
+Stage 11: logs, metrics and alerts (10 million + users)
+Past 10 million users, SkillPath runs on hundreds of machines, and something, somewhere, is always failing. You can't log in to every machine, so you add four things:
+
+Piece	What it does
+Logging	every server sends its logs to one central, searchable place
+Metrics	numbers collected every few seconds (requests/s, error rate, p99 latency) on dashboards
+Alerts	if p99 > 500 ms for 5 min, page the on-call engineer
+Automation	a pipeline tests and deploys every change, and servers are created from scripts, not by hand
+Without these, every other stage is flying blind: measuring is how you found each bottleneck in the first place.
+
+The full picture
+1
+Geo DNS sends each student to the nearest region. Videos and static files come from the CDN.
+2
+Everything else enters through the load balancer, which spreads requests across stateless app servers that scale up and down on their own.
+3
+The servers keep sessions in a shared store and check the cache before the database.
+4
+Behind the cache, the data is split into 4 shards, each with one primary and 2 replicas for reads.
+5
+Slow work goes through a queue to background workers.
+6
+Logs, metrics and alerts watch all of it, and the whole stack runs in 2 regions (Mumbai and Frankfurt).
+Every piece is here because, at some point, something broke without it.
+
+None of this is free
+Cost	What it means
+Money	more machines, and more services to pay for
+Complexity	more parts to deploy, to monitor, and to break in the middle of the night
+Freshness	replicas lag, caches go stale, queued work finishes later
+The golden rule: don't build stage 10 on day one. A startup with 500 users needs one server, not shards and three regions. Scale when the numbers tell you to: measure, find the real bottleneck, fix that one thing. And the order isn't fixed: a video app may need a CDN in its first month, a chat app may need a queue early. Your bottlenecks decide the order.
+
+In the real world
+Instagram reached 14 million users with just 3 engineers, using exactly these pieces: load balancers, database replicas, caches and a sharded database.
+Netflix runs in several cloud regions at once and can shift all its traffic away from a region that fails.
+Stack Overflow is the famous counter-example: for years it served millions of developers from a small number of powerful servers, scaling mostly vertically, with heavy caching.

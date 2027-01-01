@@ -1,0 +1,16 @@
+Design: Cache<K,V> interface → InMemoryCache = a HashMap<K, CacheEntry<V>> + one EvictionPolicy<K> (keys only: added, accessed, removed, evict()). New policy = one new class.
+LRU in O(1): a doubly linked list with head and tail sentinels + a map from key to node. Access → moveToFront; evict → removeTail. Mention the LinkedHashMap(cap, load, true) + removeEldestEntry shortcut.
+LFU in O(1): freq (key → count), buckets (count → LinkedHashSet), minFreq. A new key resets minFreq to 1; an emptied min bucket bumps it; evict the first key of the min bucket (ties by recency).
+One exclusive lock: a get is a write (policy order, hits++), so no read-write lock; ConcurrentHashMap alone can't keep map and policy in step. Keep listeners fast, they run under the lock.
+TTL: expiresAt == 0 = never. Lazy expiry on access + purgeExpired once a minute on a scheduled executor (Redis does both). Inject a Clock for tests.
+Patterns: Strategy (eviction), Builder (defaults: 100, LRU; validates capacity ≥ 1), Observer (EvictionListener), Factory (policyFor). Decorator later; Singleton skipped. Never share a policy between caches.
+Demo: capacity 3. LRU evicts B (least recent): 1 hit, 1 miss, 1 eviction. LFU evicts B (least often): 3 hits, 1 miss, 1 eviction.
+Note
+Follow-ups: lock striping (16 segments, roughly LRU), Caffeine's Window TinyLFU, a loader for read-through with write-back on evict, maximum weight instead of count, a LoggingCache decorator, and a distributed cache with consistent hashing (→ HLD, Modules 5 and 10). Next up: design movie ticket booking (LLD).
+
+Interview questions
+How do you make LRU O(1) for both get and put? A hash map from key to node for O(1) lookup, plus a doubly linked list in order of use with sentinel head and tail. An access moves the node to the front; eviction removes the node before the tail.
+How do you make LFU O(1)? Keep key → frequency, frequency → a LinkedHashSet of keys, and the current minFreq. An access moves the key to the next bucket and bumps minFreq if its bucket emptied; evict the first key in the minFreq bucket, which also breaks ties by recency.
+Why not use a read-write lock, since get only reads? In an LRU or LFU cache a get mutates the policy (moves a node, bumps a counter) and the hit counter, so concurrent "readers" could corrupt the list. One exclusive lock guards the map, the policy and the stats together.
+How do entries expire if nobody reads them? Lazy expiry only removes an entry when it's accessed, so add a background purgeExpired sweep on a scheduled executor (once a minute), in small batches on a big cache, like Redis does.
+How would you scale the cache to many cores? Lock striping: split it into, say, 16 segments, each with its own lock and policy, chosen by the key's hash. Eviction becomes per segment, so it is only roughly LRU.

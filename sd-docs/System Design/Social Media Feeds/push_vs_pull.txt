@@ -1,0 +1,137 @@
+A home feed shows the latest posts from everyone you follow. You can build it when someone reads (pull, fan-out on read) or when someone writes (push, fan-out on write). This lesson covers both, the cost of each, the celebrity problem, and the hybrid that real social feeds use.
+
+Key idea
+People read feeds about 100 × more often than they post, so fan out on write: a post goes to a queue, and workers push its ID into each follower's cached feed, making every read one cache lookup. Accounts above a follower threshold (say 100,000) skip fan-out and are merged in at read time, and inactive users get their feed rebuilt on demand.
+
+The hook: Asha's feed
+Asha opens Community on allcsvideos.com, where students and instructors post updates and follow each other. She follows 300 people; her home feed should show the latest 20 posts from all of them.
+The obvious way is one SQL query (Code tab): posts whose author is one of her 300 follows, newest first, limit 20.
+Fine on one small database. But at scale, posts are sharded by author (module 7), so her 300 authors live on many shards and every open is a scatter-gather: ask every shard, wait for the slowest, then merge.
+Scale it: 300 million daily users opening, refreshing and scrolling ≈ 50 billion feed reads a day, nearly 600,000 a second, each a scatter-gather. The database melts.
+So precompute it instead: keep every user's feed ready, so a read is instant.
+But then Meera, a popular instructor with 2 million followers, posts. Now 2 million feeds must be updated.
+Do the work when someone reads, or when someone writes? That's the question behind every feed. Module 15 designs a news feed, Instagram and a real-time leaderboard; this lesson is the technique they share.
+
+Intuition: newspapers
+Home delivery	The newsstand
+How	when the paper is printed, a copy is dropped at every subscriber's door	nothing is delivered; you walk over and pick up the latest from each publisher you like
+In the morning	you just open the door	you collect them yourself
+Feeds	push: the work happens when the paper is printed	pull: the work happens when you read
+A paper with 2 million subscribers: printing and delivering 2 million copies at once takes a long time. That's the celebrity problem. Spreading one post out to many readers is called fan-out.
+
+Pull: fan-out on read
+Every post is stored once, in its author's own timeline: that author's posts, newest first.
+When someone posts, nothing else happens: one write, done.
+When Asha opens her feed, the feed service looks up who she follows, then fetches the latest posts from each of those timelines and merges them.
+The k-way merge
+Four of her timelines, each already sorted by time:
+
+Author	Timeline (newest first)
+Lukas	10:40, 10:15, 9:50
+Priya	10:42, 10:05, 9:30
+Rahul	10:31, 10:20, 9:12
+Meera	10:38, 9:55, 9:40
+Look only at the head of each list: 10:42, 10:40, 10:38, 10:31.
+
+Step	Heads (Lukas, Priya, Rahul, Meera)	Take	New head
+1	10:40, 10:42, 10:31, 10:38	Priya 10:42	Priya 10:05
+2	10:40, 10:05, 10:31, 10:38	Lukas 10:40	Lukas 10:15
+3	10:15, 10:05, 10:31, 10:38	Meera 10:38	Meera 9:55
+Repeat until you have 20 posts. With the heads in a heap, each step costs O(log k).
+
+But Asha follows 300 people: that's 300 timeline lookups and a 300-way merge, on every single open.
+
+Pull: the trade-offs
+What pull gets right	What it gets wrong
+Cheap writes: one post = one write, however many followers	Slow, expensive reads: 300 lookups + a merge, on every open
+No wasted work: nothing is done for followers who never open the app	Latency spikes: a feed is only as fast as the slowest lookup
+Celebrities are fine: Meera's post is stored once, like anyone else's	Ranking is hard: you must gather and score every candidate at read time, on a tight latency budget
+Reads outnumber posts: users read their feed about 100 times for every post they make. Pull puts the heavy work on the side that happens 100 × more often.
+
+Push: fan-out on write
+Flip it: do the work when someone posts.
+
+Every user gets a precomputed home feed: a list of post IDs, kept in a cache like Redis (module 5).
+text
+Copy
+Lukas posts → Post service → Posts DB (saved once)
+            → Queue (fan-out jobs) → Fan-out workers
+            → each follower's home feed in Redis
+Asha opens her feed → 1 cache read, a few ms
+1
+Lukas posts. The post is saved once, and a fan-out job goes onto a queue (the messaging module).
+2
+Fan-out workers pick up the job, look up Lukas's followers, and push the new post ID onto the front of each follower's feed.
+3
+Asha follows Lukas, so the post lands in her feed, and in every other follower's feed too.
+4
+Each feed is capped, say at 800 entries; the oldest fall off the end. Almost nobody scrolls that far.
+5
+When Asha opens the app, her feed is one cache read: already merged, already sorted, a few milliseconds.
+It's asynchronous: Lukas gets his response right away, and the fan-out finishes in the background.
+
+The cost of push
+The work didn't disappear: it moved to the write side.
+
+Write amplification: an average user has 200 followers, so one post becomes 200 feed writes.
+Quantity	How	Result
+Posts per day	assumption	500 million
+Feed inserts per day	500 million × 200 followers	100 billion
+Inserts per second	100 billion ÷ 86,400 s	≈ 1.16 million / s
+One feed	800 IDs × 8 bytes	≈ 6.4 KB
+All feeds	6.4 KB × 300 million users	≈ 2 TB of cache
+It scales out: heavy, but each insert is tiny and independent, so you split the work across many workers and Redis shards.
+Wasted work: many followers are inactive. Their feeds get filled, and nobody ever looks at them.
+Push buys fast reads by paying on every write.
+
+The celebrity problem
+Meera has 2 million followers: one post means 2 million feed inserts.
+
+Say her fan-out job gets a worker pool doing 50,000 inserts/s: 2,000,000 ÷ 50,000 = 40 seconds. The last follower sees her post 40 s after the first, while replies from early readers are already arriving.
+The queue backs up: her job hogs it, and normal users' posts wait behind it.
+Hot key: millions of feeds then fetch the same post at once (the celebrity problem from module 7).
+Celebrities post often: 10 posts a day × 2 million = 20 million inserts from one account.
+Big platforms have accounts with over 100 million followers. For them, push alone doesn't work.
+The hybrid: push for most, pull for celebrities
+Pick a follower threshold, say 100,000 (tunable; some systems use 10,000).
+Below it (like Lukas): fan out on write, exactly as before.
+Above it (like Meera): skip fan-out; posts just go into their own timeline.
+At read time, the service reads Asha's precomputed feed plus the recent posts of the few celebrities she follows (here 3: Meera, Arjun, Sara), and does a k-way merge of 4 lists, not 300. The result interleaves them by time: Meera, Lukas, Arjun, Priya, Sara, Rahul.
+Celebrity timelines are cached heavily: millions of readers share them, so one cached copy serves them all (module 5).
+Meera's post is visible to all 2 million followers as soon as it's saved. No 40-second wait.
+Skip inactive users
+Only fan out to followers active recently, say in the last 30 days; skip the rest.
+When an inactive user comes back, rebuild their feed on demand: one pull from the people they follow, then push takes over again.
+That removes a big share of the wasted writes.
+Practical details
+Detail	How	Why
+IDs, not posts	the feed holds post IDs; on read, fetch the 20 posts in one batch from a post cache (read scaling, module 7)	an edit changes one post, not millions of feed copies
+Cursor pagination	"after the last post you saw", not a page number (module 3)	new posts arriving don't shift the pages
+Lazy filtering	deletes and unfollows are filtered at read time: skip deleted posts and authors you no longer follow	no scrubbing millions of feeds
+Order by time	here, newest first	ranking (scoring posts by how likely you are to engage) comes in the next video
+Kafka + idempotent workers	the fan-out queue is a Kafka topic partitioned by author	if a worker runs a job twice, adding the same post ID to a sorted set changes nothing (delivery guarantees, messaging module)
+Pull, push, hybrid: side by side
+Pull	Push	Hybrid
+Write cost	1 write per post	1 write per follower	per follower, except celebrities
+Read latency	slow: many lookups + a merge	fast: 1 cache read	fast: 1 read + a few cached timelines
+Storage	posts only	a feed copy per user	capped copies, active users only
+Celebrities	fine	painful	fine: they're pulled
+Freshness	always current	delayed by fan-out lag	celebrities instant, small lag otherwise
+Complexity	simple	moderate: queue + workers	highest: two paths + a merge
+Best for	write-heavy, few readers	read-heavy, modest follower counts	large social feeds
+Fan-out is everywhere
+Whenever one event must reach many receivers, you face the same choice:
+
+Feeds: one post → many home feeds.
+Notifications: a campaign in the notification system fans out to millions of devices.
+Group chat: a message to a group of 500 is pushed into each member's inbox, or read from one shared group log (module 16, WhatsApp).
+Activity streams ("people you follow liked this") and email newsletters: one send, many inboxes.
+How to choose:
+
+Read-to-write ratio: read-heavy → push; write-heavy or huge audiences → pull.
+Latency vs cost: push buys fast reads with extra writes and storage.
+Consistency: feeds are eventually consistent; a post appearing a few seconds late for some followers is fine (module 10).
+In the real world
+System	How
+Twitter (now X)	described a hybrid like this in public talks around 2012-2013: tweets fan out on write into in-memory, Redis-based timelines for most users, while accounts with huge followings are merged in at read time
+Instagram, Facebook	gather candidate posts, then rank them instead of pure time order. Gathering candidates is still fan-out; ranking is built in the news feed design

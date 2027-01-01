@@ -1,0 +1,17 @@
+Why SOLID: it's about how code is shaped and whether it's easy to change. The hook: 6 edits in 1 file for 2 features, a label change that broke card payments, tests that need real email and MySQL.
+S: one reason to change. Split InvoiceService (tax, PDF, email, database: 4 people) into calculator, renderer, repository and mailer, with a small coordinator.
+O: open for extension, closed for modification. Replace the if-else on a type with PaymentMethod + WalletPayment and a Map lookup: zero existing classes edited. That's the Strategy pattern.
+L: any subtype must work without surprises (Barbara Liskov, 1987). FreeLesson extends PaidLesson throwing on refund is a lie; split into Lesson + a Refundable capability interface.
+I: no client depends on methods it doesn't use. A fat 4-method Notifier forces empty stubs; one send() means nothing to stub.
+D: policy and details both depend on abstractions. Inject PaymentGateway and EnrollmentRepository through the constructor; fakes make tests run in milliseconds.
+Costs: over-engineering, YAGNI, KISS. Apply where change is likely or has happened; one implementation and no fake is noise.
+In Java: Comparator (O), InputStream (L), Spring (D).
+Note
+Up next: module 22, lesson 3, UML class and sequence diagrams: the language for drawing designs like this one. The Strategy pattern behind open-closed comes properly in module 23.
+
+Interview questions
+What does "one reason to change" mean in practice? One group of people who can ask for changes. An InvoiceService that does tax, PDF, email and storage changes for finance, design, operations and backend, so split it into four classes and keep a small coordinator.
+How do you add a new payment type without editing existing code? Put each type behind a PaymentMethod interface and look it up from a Map<String, PaymentMethod>. A wallet is one new class plus one line of wiring: open for extension, closed for modification.
+Give an example of a Liskov violation and its fix. FreeLesson extends PaidLesson but throws UnsupportedOperationException from refund, so a refund loop blows up. Make Lesson the base and Refundable a separate interface only PaidLesson implements; the refund job takes Refundable, so the compiler enforces it.
+What is dependency inversion, and why does it help testing? The business rule depends on interfaces (PaymentGateway, EnrollmentRepository) that the details implement, and receives them through the constructor. In tests you pass FakeGateway and InMemoryEnrollmentRepo: no network, milliseconds.
+Can you over-apply SOLID? Yes: an interface for every class, factories for factories, dozens of tiny files. Use YAGNI and KISS, and extract an interface when a second implementation or a test fake actually appears.

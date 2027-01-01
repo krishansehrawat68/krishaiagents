@@ -1,0 +1,180 @@
+The same view events can be needed a day later, a minute later or a few seconds later. Batch processing handles data in big, scheduled chunks. Stream processing handles each event as it arrives. This lesson covers both, from MapReduce and Spark to windows, watermarks and checkpoints, and the two architectures that combine them: Lambda and Kappa.
+
+Key idea
+Choose by how fresh the answer must be. Batch works on bounded data: high throughput, high latency (minutes to hours), and easy to rerun. Stream works on unbounded data: milliseconds to seconds, but you must handle windows, late data and long-lived state. Need both? Lambda runs a batch layer plus a speed layer; Kappa uses one stream job and replays the log.
+
+The hook: one stream of events, three freshness needs
+Meera teaches System Design on allcsvideos.com. Every morning her instructor dashboard shows yesterday's numbers: 1.2 million minutes watched, and her payout.
+Behind it, every play, pause and seek in the video player is a view event: about 50 million a day.
+At 2 a.m. a job counts all of yesterday's events and writes the report. For payouts, a day late is perfectly fine.
+Marketing wants a "trending right now" shelf on the home page. Yesterday's numbers are useless; they need the last few minutes.
+Payments has a harder problem: someone is using Lukas's stolen card. It must be blocked within seconds, not tomorrow morning.
+Same events, very different freshness needs: a day, a minute, or a few seconds.
+
+Intuition: laundry, dishes and the news
+Picture	Style	Trade-off
+Laundry: wait until the basket is full, wash one big load once a week	batch	efficient, but your favourite shirt waits for days
+Dishes: wash each plate right after you use it	stream	the sink is always clean, but you do a little work every time
+Morning paper: printed once a day, complete and checked	batch	complete
+Live ticker: each headline the moment it happens	stream	fast
+Big loads on a schedule → batch. Each item as it comes → stream.
+
+Batch processing
+Batch processing runs a job over a bounded set of data, all at once, usually on a schedule.
+
+Bounded means it has an end. Yesterday is exactly 24 hourly files, and the job knows when it has seen them all.
+The files live in object storage, as a data lake: raw events, written once and never changed (module 9, lesson 1).
+Every night at 2 a.m., the job scans about 50 million events and computes each instructor's payout.
+Built for throughput, not latency: huge amounts of data processed efficiently, but the answer arrives minutes or hours later. Here it takes 40 minutes, done by 2:40.
+Easy to fix: found a bug in the payout logic? Fix the code and rerun the job over the same files. The input never changed, so the new answer is right.
+The problem: "top courses this month" means 30 days × 50 million = 1.5 billion events. One machine is far too slow, so you must spread the work.
+
+MapReduce
+The classic answer. Google described it in a paper in 2004, and Hadoop made it open source.
+
+The job: count the views of each course. 9 view events, split into 3 chunks, one per machine.
+
+1
+Map: each mapper reads its own chunk and, for every event, emits a pair: (course ID, 1). Mapper 1 emits (sys-design, 1), (kafka, 1), (sys-design, 1); the other mappers do the same for their chunks.
+2
+Shuffle: the framework groups the pairs by key, across machines. Every System Design pair goes to reducer 1; Kafka and Python go to reducer 2.
+3
+Reduce: each reducer adds up the values for its keys.
+Chunk (machine)	Events	Map output
+1	sys-design, kafka, sys-design	(sys-design, 1), (kafka, 1), (sys-design, 1)
+2	python, sys-design, kafka	(python, 1), (sys-design, 1), (kafka, 1)
+3	sys-design, python, sys-design	(sys-design, 1), (python, 1), (sys-design, 1)
+Reducer	Keys	Totals
+1	sys-design	System Design: 5
+2	kafka, python	Kafka: 2, Python: 2
+9 events in, 3 totals out. Scale it to 1.5 billion events on a thousand machines, and the code stays the same.
+
+Two ideas made it work:
+
+Move the computation to the data. Each mapper runs on the machine that already stores its chunk, so the data doesn't cross the network.
+Fault tolerance by running tasks again. If a machine goes down, the framework reruns its task on another machine. The input is still there, so the result is the same.
+Apache Spark
+MapReduce has a cost: real jobs chain many steps, and MapReduce writes every intermediate result to disk, then reads it back for the next step.
+
+Spark keeps intermediate data in memory, across steps. For multi-step jobs, and for machine learning that loops over the same data, that's often many times faster.
+You describe the job as a chain of transformations: read, filter, group, count. Spark turns them into a DAG (a graph of steps) and plans how to run it.
+If a machine is lost, Spark recomputes just the missing pieces, from the steps that produced them.
+With Spark SQL, an analyst writes "top courses this month" as one query: group the views by course, count them, keep the top 10 (the query is in the Code tab).
+Spark can also stream by running tiny batches back to back: micro-batching.
+Orchestration and ETL
+Who starts these jobs, in the right order, every night? An orchestrator like Apache Airflow. It runs a graph of tasks: wait for the files → run the Spark job → load the results, and retries on failure.
+
+This extract, transform, load pattern is called ETL: raw view events → clean, join, count → into tables. It often feeds a data warehouse (module 20).
+
+Stream processing
+Stream processing handles an unbounded stream of events continuously, updating results as each event arrives.
+
+Unbounded means it never ends. There is no last event to wait for, so the job is never "done"; it just keeps running.
+The source is usually a log like Kafka (module 8, lesson 2). The player publishes every view event to a views topic.
+A stream processor consumes the topic, updates its results with every event, and writes them out within milliseconds to seconds.
+text
+Copy
+Video players → Kafka (views topic) → Stream processor → results
+For marketing: a live "watching now" count per course. System Design: 1,204 people watching now.
+For payments: it checks every card payment. Lukas's card is used 5 times in 1 minute, from 3 countries. The stream job spots it, and the card is blocked within 2 seconds.
+Windows: slices of time
+"Count the views" never finishes on an endless stream, so you count inside windows. The example uses view events from 10:00 to 10:06.
+
+Window	Shape	Example	Use it for
+Tumbling	fixed size, no overlap; every event lands in exactly one window	1 minute each: 10:00-10:01, then 10:01-10:02. When a window closes it emits: System Design, 412 views, 10:00-10:01	per-minute counts
+Sliding (hopping)	fixed size, windows overlap	5 minutes, moving every 1 minute: 10:00-10:05, then 10:01-10:06 → a smooth trend for the last 5 minutes, updated every minute	trends
+Session	no fixed size; groups one user's events until they go quiet (say 30 minutes)	Asha watches for 40 minutes, takes a long break, comes back → two sessions	user behaviour
+Event time vs processing time
+Which clock decides the window? Take a quarter of an hour, 10:00 to 10:15.
+
+Event time: when the view actually happened, stamped by the phone.
+Processing time: when the event reaches the stream processor.
+Asha watches on a train at 10:02. Her phone is offline, so the event waits on the phone and reaches Kafka at 10:12, 10 minutes late.
+
+Count by	Her view lands in	Result
+Processing time	the 10:12 window	wrong minute, wrong trend
+Event time	the 10:02 window	where it belongs
+Device clocks aren't perfect (module 10, lesson 5), but they're much closer to the truth.
+
+Watermarks and late data
+How long should a window wait for stragglers? Forever isn't an option.
+
+A watermark is the processor's estimate of progress: "I've probably seen every event up to 10:05." When the watermark passes the end of a window, the window closes and emits.
+Events behind the watermark are late. You can set an allowed lateness, say 15 minutes, and update the result.
+Anything later still goes to a side output, for a batch fix-up.
+The dial: wait longer → more complete, but slower. Wait less → faster, but may miss events.
+State and checkpoints
+Stream jobs remember things. The running count for each course is called keyed state.
+
+It's kept locally, next to the processing, in memory or on local disk, so each update is fast with no database round trip.
+If the machine goes down, those counts would be lost. So Flink takes checkpoints.
+1
+Say every minute, Flink snapshots all its state to durable storage, together with the Kafka offsets it has processed. Here: System Design at 1,204, at offset 8,800.
+2
+The machine goes down.
+3
+Flink restores the last checkpoint, rewinds Kafka to offset 8,800, and processes those events again.
+4
+Every event affects the state exactly once, as if the failure never happened: the effectively-once idea from module 8, lesson 3.
+Watch out
+Checkpoints protect the state, but outputs leave the system. A count written twice to a database must not double, so writes to the sink must be idempotent (like an upsert by key) or transactional.
+
+Stream engines
+Engine	What it is	Notes
+Apache Flink	true streaming, event by event	event time, watermarks and large state (checkpoints) built in; the go-to for stateful streaming
+Kafka Streams	a library, not a cluster	runs inside your own Java service; Kafka in, Kafka out
+Spark Structured Streaming	tiny micro-batches, back to back	same API as batch Spark; simple if you already use Spark, with a little more latency
+Latency scale: Flink and Kafka Streams handle each event as it comes → Structured Streaming in small batches → a nightly Spark job once a day.
+
+The Lambda architecture
+What if you need both exact numbers and fresh ones? The first famous answer, named by Nathan Marz.
+
+Batch layer: keeps all the raw events and recomputes accurate views from scratch, say every night.
+Speed layer: streams the same events, but covers only what happened since the last batch run. Fast, and may be approximate.
+Serving layer: merges both: last night's exact total + today's live part. System Design: 41,000 from batch + 3,200 from the stream = 44,200.
+When the next batch run finishes, it replaces the speed layer's numbers, so small streaming errors get corrected every night.
+You've seen this before: in the typeahead design (module 9), a daily batch built the trie and a streaming overlay added trending searches.
+
+The downside: the same logic is written twice, once for batch and once for streaming. Two codebases that must always agree, and two systems to run.
+
+The Kappa architecture
+Jay Kreps, one of Kafka's creators, asked: why not just one pipeline?
+
+Everything is a stream: one stream job, one codebase, consuming from Kafka and writing the serving table.
+To reprocess (after a bug fix or a logic change), you don't need a batch layer:
+Start version 2 of the job and play the log again from the very beginning (offset 0).
+Version 2 writes to a new table (table v2) while the dashboard still reads table v1.
+When v2 catches up to now, switch the reads over and retire version 1.
+The catch: Kafka must keep the whole history: long retention, or tiered storage, which moves old log segments to cheap object storage.
+Replaying months of events through a stream job can be slow. Some heavy recomputes are still easier as batch jobs.
+The line is blurring: Flink and Spark each run both batch and streaming jobs, and Apache Beam offers one model for both, which runs on Flink, Spark or Google Dataflow.
+
+Batch vs stream, side by side
+Batch	Stream
+Data	bounded: a day, a month	unbounded: never ends
+Latency	minutes to hours	milliseconds to seconds
+Throughput and cost	most out of every machine; can run when the cluster is quiet	always on; every event as it comes
+Complexity	simpler: no windows, no late data, no long-lived state	windows, late data, long-lived state
+Reprocessing	rerun the job	replay the log; exactly-once takes real care
+Tools	Spark, Hadoop MapReduce	Flink, Kafka Streams, Spark Structured Streaming
+On allcsvideos.com	payouts, top courses this month	watching now, fraud checks
+How to choose
+Ask: how fresh must the answer be?
+
+Question	Answer	Examples
+Can it wait hours?	Batch: cheaper and simpler	payouts, monthly reports, training a recommendation model
+Must it be seconds?	Stream	fraud detection, live counters, alerts, fresh features for real-time recommendations
+Need both, and one stream job can do it all (and you can replay the log)?	Kappa	play the log again
+Heavy recompute really needs a batch engine?	Lambda	accept two codebases
+The trade-offs underneath
+Freshness costs money. A stream job runs around the clock, with state, checkpoints and monitoring. The batch job runs for 40 minutes a night.
+Correctness is easier in batch. Rerun it and it's right. Exactly-once in a stream needs checkpoints plus idempotent or transactional sinks, and late data never fully goes away.
+Operations. A failed batch job? Debug it and rerun it in the morning. A failing stream job is a live system that pages someone at 3 a.m.
+In the real world
+System	How it's used
+Hadoop MapReduce	started the big data era; for new batch work, largely replaced by Spark
+Apache Flink	stateful streaming: fraud detection, live metrics, real-time features
+Kafka Streams	lightweight stream apps that live inside ordinary services
+In the cloud	AWS EMR runs managed Spark and Flink clusters, Google Dataflow runs Apache Beam pipelines, Amazon Kinesis carries event streams
+Later in the course, Top-K Trending (module 14) and Ad Click Aggregation (module 20) build on exactly these ideas.
+

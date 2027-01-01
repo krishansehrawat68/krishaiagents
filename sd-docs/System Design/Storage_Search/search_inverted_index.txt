@@ -1,0 +1,167 @@
+A LIKE query can't search 50,000 courses well: it scans every row, misses word forms and typos, and can't rank. Search needs a different data structure, the inverted index. This lesson builds one, answers queries with it, ranks the matches with BM25, scales it with Elasticsearch, and keeps it in sync with the database.
+
+Key idea
+An inverted index maps each term to a sorted posting list of the documents that contain it. Text is analyzed into terms, an AND query intersects the lists with a merge walk, and BM25 ranks the matches. At scale, Elasticsearch shards the index and scatter-gathers each query; it is a derived read model, kept in sync by change data capture and about a second behind.
+
+The hook:
+LIKE
+on 50,000 courses
+allcsvideos.com has 50,000 courses and thousands of hours of transcripts. A student types kafka partitions. The first version is one SQL query (in the Code tab): WHERE description LIKE '%kafka partition%'.
+
+Slow: the leading wildcard means no B-tree index can help. A B-tree is sorted by the start of the value (module 6), and here the start could be anything. So the database scans all 50,000 rows: 4 seconds for one search.
+Misses word forms: it finds "Kafka Partitions Explained" but misses "Partitioning in Kafka" (different word form, different order).
+No typo tolerance: "kafak partitions" → 0 results.
+No ranking: 20 matches, and LIKE has no idea which one is best.
+Intuition: the index at the back of a book
+You want every page of a 900-page textbook that mentions partitions.
+Read all 900 pages front to back: that's the LIKE query, a full scan.
+Or flip to the index at the back: "partition: pages 112, 140, 388". It's sorted by word, and each word points to its pages. You look up a word; you don't read the book.
+A search engine builds exactly that: an inverted index, word → documents instead of document → words.
+
+Building the index
+Four course titles from the catalog:
+
+Doc ID	Title	Terms after analysis
+1	Kafka Partitions Explained	kafka, partition, explain
+2	Partitioning in Kafka	partition, kafka
+3	Redis Cache Basics	redis, cache, basic
+4	The Kafka Consumer	kafka, consumer
+The analysis pipeline
+Document 2, "Partitioning in Kafka":
+
+Step	What it does	Result
+1. Tokenize	split the text into words	Partitioning, in, Kafka
+2. Lowercase	capital-K Kafka and small-k kafka become the same word	partitioning, in, kafka
+3. Stop words	drop tiny words like the, in, of: they appear everywhere and say almost nothing	partitioning, kafka
+4. Stemming	cut each word to its root: partitioning and partitions → partition	partition, kafka
+Lemmatization does the same job as stemming using a dictionary, so it also handles irregular words.
+The same pipeline runs on every document, and later on every query.
+The inverted index
+The term dictionary is a sorted list of every term. Each term points to a posting list: the IDs of the documents containing it.
+
+Term	Posting list
+basic	3
+cache	3
+consumer	4
+explain	1
+kafka	1, 2, 4
+partition	1, 2
+redis	3
+Posting lists are sorted by document ID. That makes merging fast.
+Each posting also stores the term frequency (how many times the term appears in that document; here just once) and the positions where it appears.
+Document 1: kafka at position 0, partition at position 1.
+Document 2: partition at position 0, kafka at position 2.
+Answering queries
+Single term: analyze it the same way, look it up in the dictionary, return its posting list. No scan at all.
+
+AND: the merge walk
+For kafka AND partition you need the documents in both lists. Using longer lists from the real catalog:
+
+kafka: 3, 8, 12, 19, 27, 40
+partition: 5, 8, 19, 33, 40
+Both lists are sorted, so walk them together with two pointers: compare the two IDs and advance the smaller.
+
+Step	kafka	partition	Compare	Action
+1	3	5	3 < 5	move top
+2	8	5	8 > 5	move bottom
+3	8	8	8 = 8	match
+4	12	19	12 < 19	move top
+5	19	19	19 = 19	match
+6	27	33	27 < 33	move top
+7	40	33	40 > 33	move bottom
+8	40	40	40 = 40	match
+Result: 8, 19, 40. Each list is read only once, so the cost grows with the list lengths, never with the catalog size.
+
+More kinds of query
+OR (union): walk both lists the same way and keep every ID from either list.
+Phrase ("kafka partition" in quotes): the same lists, plus positions. Doc 1 has kafka@0, partition@1: next to each other, a match. Doc 2 has partition@0, kafka@2: wrong order, no match.
+Fuzzy (typos): "kafak" is one edit away from kafka (two letters swapped). An edit is inserting, deleting, changing or swapping a letter, and the engine matches terms within an edit distance of 1 or 2.
+Prefix (kaf*): matches every term that starts with those letters. Suggesting completions as you type is its own problem: the very next video.
+Ranking the matches
+Matching finds which documents; ranking decides in what order. Users rarely look past the first few results.
+
+TF-IDF
+TF (term frequency): the more often a term appears in a document, the more that document is probably about it. Course A mentions it once; course B mentions it a lot and is probably about it.
+IDF (inverse document frequency): rare terms are worth more. "the" appears in 40,000 of 50,000 courses, so it tells you almost nothing. "partition" appears in only 500, so a match on it means a lot.
+score = sum over the query terms of TF × IDF.
+BM25
+The refinement modern engines use; it's the default scoring in Lucene, and so in Elasticsearch.
+
+Term frequency saturates. The 10th mention of kafka adds much less than the 2nd, so repeating a word 50 times doesn't win. (TF-IDF keeps growing; BM25 levels off.)
+Length normalization. A match in a 6-word title counts for more than the same match buried in a 5,000-word transcript: short fields win.
+Your own rules
+Field boosts: a title match is worth, say, 3 × a transcript match.
+Business signals: rating, enrollments, recency. These usually come in a second stage that re-ranks only the top 100 BM25 results.
+Matching words isn't matching meaning: semantic search with vector embeddings would also find "splitting a topic across brokers". That's module 21.
+
+Elasticsearch: scaling the index
+Lucene is an open-source Java library that builds and searches inverted indexes. Elasticsearch is a popular search engine built on it, with a REST API, running as a cluster of nodes.
+
+Shards and replicas
+The courses index is split into 3 shards (0, 1, 2). Each shard is a complete Lucene index of its own, with a replica on a different node (like module 7's replicas). If a node dies, a replica takes over; replicas also serve searches.
+
+Node	Primary	Replica
+A	shard 0	shard 2
+B	shard 1	shard 0
+C	shard 2	shard 1
+Routing: a course's ID picks its shard: hash(ID) mod number of shards. Course 42 → hash(42) mod 3 → shard 2 (node C).
+That's why the primary shard count is fixed at creation. Changing it later usually means reindexing.
+Scatter, then gather
+1
+A search can't know which shard holds the matches, so the coordinating node scatters the query to every shard.
+2
+Each shard searches its own data and returns its own top 10 with scores.
+3
+The coordinator gathers the 30 results, merges them by score, and keeps the global top 10.
+That's scatter-gather, from the sharding lesson in module 7.
+
+Near-real-time, and segments
+A new course isn't searchable the instant it's written. It's indexed into a memory buffer and becomes visible after the next refresh, by default about once every 1 second.
+Each refresh writes a new, small segment. Segments are immutable and get merged into bigger ones in the background, like LSM trees and compaction (module 6).
+Because segments never change, a delete only marks the document deleted (a tombstone), and an update is a delete plus a new copy. The space comes back when segments merge.
+Keeping search in sync
+The database stays the source of truth (with transactions). The search index is a derived copy, a read model (module 7): it can always be rebuilt.
+
+The trap: a dual write
+The app writes to Postgres, then to Elasticsearch: two systems, no shared transaction. If the second write fails, the course exists but search never finds it, and the two copies quietly drift apart.
+
+The fix: change data capture into an indexer
+text
+Copy
+App server → Postgres (write-ahead log) → Change data capture
+  → Kafka (courses topic) → Indexer (consumer) → Elasticsearch
+No dual write: the app writes only to Postgres. CDC reads every committed change from the write-ahead log and publishes it to a Kafka topic (module 8).
+Never loses its place: if the indexer falls behind or restarts, it resumes from its last offset, and nothing is lost.
+Idempotent updates: index each course under its own ID, so the same event applied twice gives the same document.
+Reindex with an alias swap
+1
+Sometimes you must rebuild the whole index, e.g. a mapping change (title: a new analyzer). Data already indexed can't be re-analyzed in place.
+2
+A reindex job reads the source of truth and builds courses_v2 in the background, while courses_v1 keeps serving.
+3
+The app always queries an alias, courses. When v2 has caught up, switch the alias in one atomic step: zero downtime, and v1 is kept for an easy rollback.
+LIKE vs Postgres full-text vs a search engine
+LIKE	Postgres full-text	Search engine
+Matching	substring only	words: stemming, stop words	+ fuzzy, synonyms, custom analyzers
+Ranking	none	basic ranking functions	BM25, boosts, tuning
+Speed	full table scan	a tsvector per row in a GIN index (itself an inverted index)	sharded across nodes
+Freshness	instant	instant, even in the same transaction	about 1 s behind
+Operations	nothing extra	nothing extra	a cluster to run, monitor and keep in sync
+Rule of thumb:
+
+Postgres full-text is enough if the data already lives in Postgres, it's up to a few million rows, and simple relevance is fine.
+Reach for a search engine when you need scale, typo tolerance, or serious relevance tuning.
+What a search engine costs
+Eventual consistency: the index trails the database, so a renamed course may show its old title for a moment.
+Storage overhead: posting lists, positions and replicas can add up to the size of the original text, or more.
+Operational complexity: shards to balance, memory to tune, upgrades to roll out, reindexes to plan.
+Relevance tuning is never done: users search in ways you didn't expect, so keep measuring clicks and adjusting boosts.
+Not a primary database: no multi-document transactions, and any index can be rebuilt. Keep the truth in your database.
+In the real world
+Elasticsearch and OpenSearch (an open-source fork), both built on Lucene.
+Apache Solr: an older search server, also on Lucene, still widely used.
+Managed services: Elastic Cloud, Amazon OpenSearch Service.
+Simpler options: Algolia (hosted), and lighter open-source engines Typesense and Meilisearch. All give typo tolerance with little setup.
+Where you find them: e-commerce product search (filters and facets), site search (like the course catalog), and log search: the ELK stack is Elasticsearch (index), Logstash (collect) and Kibana (dashboards).
+Tip
+The interview answer in one sentence: courses live in Postgres; a CDC pipeline streams changes through Kafka into an Elasticsearch index sharded by course ID; queries scatter to all shards, rank with BM25 plus a boost for title matches and ratings, and the index is about one second behind. Follow-ups: typos (fuzzy matching), changing a mapping (alias swap), and suggest-as-you-type (the next video).

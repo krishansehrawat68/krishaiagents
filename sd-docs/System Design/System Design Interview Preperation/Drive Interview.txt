@@ -1,0 +1,17 @@
+Rubric (6 areas): problem exploration, high-level design, technical depth, trade-offs, communication, driving. Only one is the diagram.
+HLD clock (45 min): requirements 5, estimation 5, API 5, data model 5, high-level 10, deep dive 10, wrap-up 5. Checkpoints at minutes 5, 20, 30, 40. Requirements always first; wrap-up never below 3 minutes.
+LLD clock (60 min): 5, 5, 10, 5, code 25, demo 5, extensions 5. In 45 minutes, shrink every step; keep the order.
+Behind schedule: say it out loud, then skip or compress (assume ~1,200 writes and 100,000 reads/s, or merge API and data model). Never cut the deep dive or the wrap-up.
+Think aloud: intent before drawing, signpost, check in. Announce short silences ("give me 30 seconds").
+Drive: propose the agenda, close and open each step, pick the riskiest part for the deep dive (biggest number, hardest guarantee, the component everything depends on), and follow when the interviewer steers.
+Pushback: pause, restate, acknowledge, evaluate, adjust or defend. Hint in disguise, real flaw or stress test: same five steps. Neither cave nor argue.
+Trade-off language: "I'd choose X because Y; the cost is Z, acceptable because W." Name the classic pair, avoid always / never / best. Wrap-up: summary, bottlenecks, failures and monitoring, future work.
+Note
+Up next: three full mock interviews, two high-level and one low-level, solved end to end with this clock.
+
+Interview questions
+You are at minute 14 and still estimating. What do you do? Say out loud that you're running behind, then skip or compress: assume the numbers that shape the design (about 1,200 writes and 100,000 reads per second) or sketch the API and data model together, so you're back on plan by minute 20.
+How do you choose the deep dive? Propose it yourself: the riskiest part of your own design, found by the biggest number, the hardest guarantee or the component everything depends on (for the URL shortener, the read path and hot keys). Then invite the interviewer to redirect you, and follow if they do.
+The interviewer asks "why not just use Postgres?" How do you respond? Pause, restate, acknowledge what Postgres offers, evaluate against the access pattern (one lookup by code, no joins, 182 TB that must be sharded anyway), then defend the key-value store with a reason and a condition for changing (sharded Postgres for billing transactions).
+What if traffic grows 10 times? Walk each layer: stateless app servers and the cache scale by adding nodes, but the database goes from 35,000 to 350,000 reads/s at a 90% hit rate, so that's where it breaks. Fix it with the CDN edge for hot codes, read replicas and more shards.
+What belongs in the wrap-up? A 30-second summary, the bottlenecks named before the interviewer does, failure points and monitoring (latency, errors, cache hit rate), and future work. Plan 5 minutes and never drop below 3.

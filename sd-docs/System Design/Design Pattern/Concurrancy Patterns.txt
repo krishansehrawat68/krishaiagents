@@ -1,0 +1,141 @@
+Three proven patterns turn raw threads and locks into safe, bounded concurrency: producer-consumer, the thread pool and the thread-safe singleton. This lesson builds each one in Java, on the certificate emails that took allcsvideos.com down.
+
+Key idea
+Put a bounded blocking queue between the code that makes work and the threads that do it, consume it with a fixed, right-sized thread pool with a rejection policy for overload, and create shared objects exactly once with the holder idiom or an enum, so you never lock on every call.
+
+The hook: certificates at 7 p.m.
+The seat count is safe now, but every enrollment also needs a certificate PDF, sent by email. Rahul didn't want students to wait, so his code starts a new thread for every request to do the slow part.
+
+On a quiet day that's fine. Tonight 5,000 students enroll within a few minutes: 5,000 threads, each with its own stack of up to 1 MB.
+Memory runs out, the CPU spends its time switching between threads, and the JVM can't create any more (OutOfMemoryError: unable to create native thread). The server goes down.
+Second bug: PdfRenderer is a lazy singleton. Under load, two threads both see instance == null and both create one: renderer A and renderer B, when a singleton should have exactly one.
+Problem	Pattern that fixes it
+a thread for every job	Thread pool
+no limit on waiting work	Producer-consumer
+one object created twice	Thread-safe singleton
+Intuition: a busy restaurant kitchen
+In the kitchen	Pattern	The idea
+The ticket rail: waiters pin tickets and go back to their tables; cooks take tickets whenever they're free; if the rail is full, waiters wait	Producer-consumer	a rail between the work and the workers
+A fixed team: 4 cooks, each taking the next ticket as soon as they finish one; no new hire per ticket	Thread pool	fixed team, reused
+One head chef: two managers appoint one at the same moment, and the kitchen still ends up with one	Thread-safe singleton	exactly one, even in a race
+Pattern 1: Producer-consumer
+Producers put jobs into a bounded queue. Consumers take them out, each at its own pace.
+
+text
+Copy
+request threads → [ bounded queue ] → worker threads
+   (producers)      put()    take()     (consumers)
+1
+Producers are the request threads. Each puts a certificate job in the queue and returns to the student right away.
+2
+Consumers are a few worker threads. Each takes the next job, renders the PDF, sends the email, then takes another.
+3
+In the picture the queue holds 8 jobs. When a burst fills it, a producer calling put simply waits until a consumer frees a slot.
+4
+That is back-pressure: a full queue slows the producers down instead of letting work pile up without limit. It's the queue from Module 8, inside one process.
+5
+When the burst ends, the consumers drain the queue. Once it's empty, take puts a consumer to sleep without burning CPU until the next job arrives.
+Result: producers and consumers are decoupled. They run at different speeds, and the number of threads stays fixed no matter how many students enroll.
+
+In Java: BlockingQueue
+You don't write the queue yourself. Use a BlockingQueue, here an ArrayBlockingQueue with a capacity of 100.
+
+Producer: one line, queue.put(new CertJob(e)). If the queue is full, put waits until there's room.
+Consumer: each worker loops. take() returns the next job and waits while the queue is empty, then the worker sends the certificate.
+put and take can be interrupted while they wait, so they throw InterruptedException. The worker catches it, restores the interrupt flag and exits cleanly.
+Rather not wait forever? offer returns false when the queue is full, and poll with a timeout gives up and returns null.
+Stopping the workers: a poison pill. A special job that means stop. Put one pill per worker, and each worker returns when it takes one. The queue is first in, first out, so every real job ahead of the pills is still processed before the workers stop.
+
+Inside a blocking queue
+A simplified version, built with wait and notifyAll:
+
+Both methods are synchronized, so only one thread is inside at a time.
+If the queue is full, put calls wait(), which releases the lock and sleeps.
+When take removes an item it calls notifyAll(), which wakes the waiting threads so they can check again.
+while, not if: a thread can wake without being notified (a spurious wakeup), or find another thread got there first. So it rechecks the condition every time.
+Watch out
+This is easy to get subtly wrong, so in real code use a BlockingQueue. The real ArrayBlockingQueue uses one lock with two conditions, notFull and notEmpty. Same idea.
+
+Pattern 2: The thread pool
+Keep a fixed set of worker threads alive, and hand them tasks through a queue.
+
+Creating a thread is expensive: it needs its own stack, and the OS has to schedule it. A pool creates its threads once and reuses them for thousands of tasks.
+In Java, that's an ExecutorService: Executors.newFixedThreadPool(8) gives you 8 workers.
+submit hands the pool a task and returns at once with a Future: a handle to a result that isn't ready yet. Calling get() on it waits for the result.
+Under the hood it's producer-consumer again: submit puts the task in the pool's queue, and each of the 8 workers loops: take a task, run it, take the next.
+So 5,000 enrollments no longer mean 5,000 threads. They mean 5,000 tasks, shared by 8 threads.
+Shutting down: call shutdown(). The pool accepts no new tasks but finishes the queued ones. Then awaitTermination, here for up to 30 seconds. If that times out, shutdownNow() interrupts the rest.
+
+Sizing the pool
+Work	Example	Size
+CPU-bound	rendering a PDF	about one thread per core: 8 cores → about 8 threads. Extra threads just fight over the same cores
+I/O-bound	sending an email	threads mostly wait, so run more: threads ≈ cores × (1 + wait / compute)
+The I/O rule of thumb is from Brian Goetz (Java Concurrency in Practice). An email call waits 90 ms and computes for 10 ms: 8 × (1 + 90 / 10) = 8 × (1 + 9) = 80 threads. Then measure, and tune.
+
+Bound the queue
+Executors.newFixedThreadPool(8) uses an unbounded queue (a LinkedBlockingQueue). Under overload, tasks pile up silently in memory until the server runs out.
+
+Better: build a ThreadPoolExecutor yourself: 8 threads, zero keep-alive, a bounded ArrayBlockingQueue of 500, and a rejection policy. When all 8 threads are busy and all 500 slots are full, the policy decides:
+
+Policy	What happens	Effect
+CallerRunsPolicy	the submitting thread runs the task itself	the producer slows down: back-pressure again
+AbortPolicy (the default)	throws RejectedExecutionException	you tell the client to try again later
+Discard policies	drop the task quietly	load shedding (Module 11)
+One pool per workload
+Give each kind of work its own pool. If PDF rendering gets stuck, it can't take the threads that send emails: a bulkhead (Module 11). Here, a PDF pool of 8 threads and a mail pool of 80.
+To chain async steps, use a CompletableFuture: render the PDF on the PDF pool, then email it on the mail pool, and handle any error at the end, without blocking a thread in between.
+Java 21 virtual threads (Executors.newVirtualThreadPerTaskExecutor()) are cheap enough to start one per task for I/O-heavy work. You stop sizing a pool for that, but you still limit scarce resources, like database connections.
+Pattern 3: The thread-safe singleton
+In lesson 1 you built an eager singleton, created when its class loads. PdfRenderer loads fonts and templates, so Rahul made it lazy: create it on first use. The bug is two lines, if (instance == null) then instance = new PdfRenderer(): check, then act, the same race as seatsLeft in the last lesson.
+
+Step	Thread 1	Thread 2
+1	checks: instance is null	
+2	(scheduler switches)	checks: instance is still null
+3	creates renderer A	
+4		creates renderer B, overwrites the field
+Now there are 2 renderers, each loading its fonts, and callers hold different copies. It only happens under load, so it's hard to reproduce.
+
+Four fixes
+#	Fix	How	Verdict
+1	synchronized getInstance	only one thread inside, so check and create happen together	correct, but every call takes the lock forever; only the very first call ever needed it
+2	Double-checked locking	check without the lock; only if null, lock and check again	no lock after the first call, but needs volatile and is easy to get wrong
+3	Holder idiom (initialization-on-demand holder)	an inner Holder class holds the instance	lazy · thread-safe · no locks in your code
+4	Enum singleton	enum PdfRenderer { INSTANCE; }	one instance · serialization-safe · reflection-safe
+Why double-checked locking needs volatile: creating an object is three steps: allocate memory, run the constructor, store the reference. Without volatile those can be reordered, so another thread may see a non-null reference to an object that isn't fully built yet, and use it. volatile forbids that reordering. It is correct since the Java 5 memory model; before that, double-checked locking was broken.
+
+Why the holder idiom works: the inner Holder class isn't loaded until getInstance first touches it. The JVM runs class initialization exactly once and makes other threads wait for it.
+
+Why the enum works: the JVM creates each enum constant exactly once, and it stays single through serialization and reflection, which can sneak a second instance past a private constructor. Joshua Bloch (Effective Java) calls it "often the best way to implement a singleton".
+
+The eager singleton from lesson 1 is already thread-safe for the same class-loading reason. It's just created at startup, used or not.
+
+Tip
+Which one? Use the holder idiom or an enum. Or, as in lesson 1, let your dependency injection container create one instance and pass it in.
+
+The three patterns side by side
+Pattern	What it does	In Java	Watch out for
+Producer-consumer	decouples making work from doing it	BlockingQueue · put() / take()	unbounded queues · workers that never stop
+Thread pool	reuses a fixed set of threads	ExecutorService · ThreadPoolExecutor + bounded queue	wrong pool size · forgetting shutdown()
+Thread-safe singleton	exactly one instance under concurrency	holder idiom · enum	check-then-act · DCL without volatile
+More concurrency patterns
+Pattern	Idea	In Java / where	Good for
+Read-write lock	many readers at once; a writer gets the lock alone	ReentrantReadWriteLock	many readers, rare writes
+Futures and promises	a placeholder for a result that arrives later	Future from submit(), CompletableFuture	results that arrive later
+Actor model	each actor owns its state and handles one message at a time from its mailbox	Akka, Erlang	no shared state, so nothing to lock
+Immutable objects	nothing changes after construction, so any thread can share them	final class Money (last lesson)	sharing freely
+Trade-offs
+Choice	Trade-off
+Queue size	a big queue absorbs bigger bursts, but uses more memory and hides overload for longer. A small one pushes back sooner
+Pool size	more threads → more throughput, up to a point. Past the peak, they fight over cores and locks, and context switches eat the gain
+Latency vs throughput	a queue smooths the load, but each job may wait in line. A certificate can wait a minute; a payment response can't
+Complexity	async code is harder to read, test and debug: stack traces jump between threads, bugs show only under load. Keep the concurrent part small and use the library tools
+In the real world
+Tomcat, the web server inside many Spring Boot apps, runs requests on a thread pool: 200 worker threads by default, with a queue for connections waiting their turn.
+Log4j2 async loggers put log events on the LMAX Disruptor, a very fast ring buffer, and a background thread writes them out (you met the Disruptor in the stock exchange design).
+Java's executors (java.util.concurrent) are the standard toolkit for pools, and Spring builds its async features on top of them.
+Kafka is producer-consumer across machines: producers append to a topic, and consumer groups pull at their own pace (Module 8).
+The online judge and job scheduler designs used the same shape: a queue of work and a pool of workers pulling from it.
+Interview answer
+Name the pattern and the reason together: "I'd hand certificate jobs to a bounded blocking queue consumed by a fixed thread pool sized for the workload, with a rejection policy for overload, and make the renderer a lazily initialised singleton using the holder idiom or an enum, so it's created exactly once without locking every call."
+
+Then show depth with the details: CallerRunsPolicy for back-pressure, a poison pill or shutdown() for a clean stop, and why volatile matters in double-checked locking.

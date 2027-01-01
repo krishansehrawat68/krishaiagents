@@ -1,0 +1,16 @@
+Behavioral patterns share out the work and communication between objects: the third GoF family.
+Strategy: Checkout (context) holds one PricingStrategy; FestivalDiscount (50%: 49,900 → 24,950), StudentDiscount (20%: 39,920), NoDiscount. Constructor injection, a setter to swap at runtime, lambdas for one-method rules, a registry for config. It's open/closed in practice. Skip it for 2 fixed rules.
+Observer: EnrollmentEvents keeps a list of EnrollmentListeners; enroll = save + publish. A new team = 1 class + 1 subscribe line. Observer is pub-sub in one process; Kafka is the distributed version.
+Observer pitfalls: listeners run in order on the same thread inside enroll. Don't rely on order, isolate failures (catch per listener or use an executor), unsubscribe to avoid leaks, beware cascades.
+Command: execute() + undo(); RenameCourseCommand saves the old title first. CommandHistory: run pushes to undo and clears redo; undo pops and pushes to redo.
+Command uses: undo/redo, a midnight queue, an audit log you can replay, retries and scheduling (Module 20 scheduler, Module 8 queues). Runnable/Callable are commands. Some actions, like email, can't be undone.
+Pick: several swappable algorithms → Strategy; react without the source knowing → Observer; actions as data → Command. Costs: more classes, harder-to-trace flows, undo bookkeeping.
+Note
+Up next: Lesson 4, Behavioral Patterns part 2 - State, Template Method and Chain of Responsibility.
+
+Interview questions
+How does Strategy remove an if/else chain on pricing rules? Each rule becomes a class implementing PricingStrategy.apply(price, student), and Checkout holds one strategy and just calls apply. A new sale is one new class (or a lambda), picked at runtime with a setter or a registry keyed by sale code.
+What problem does Observer solve in enroll? enroll no longer calls 5 teams directly: it saves the enrollment and publishes one event, and each team subscribes its own listener. New reactions don't touch enroll, and it's testable without 5 fakes.
+What are the risks of an in-process Observer? Listeners run synchronously, in subscription order, inside enroll: a slow or throwing listener blocks the rest. Catch errors per listener or run them on an executor, don't depend on order, unsubscribe to avoid memory leaks, and avoid event cascades.
+How would you implement undo and redo for admin edits? Make each edit a Command with execute and undo that saves the old value before changing it. A CommandHistory keeps two stacks: run executes and pushes to undo (clearing redo), undo pops, reverses, and pushes to redo.
+Why is Command useful beyond undo? A request as an object can be queued for a worker (midnight bulk actions), logged for an audit trail and replayed to rebuild state, retried or scheduled, like Module 20's job scheduler. In Java, Runnable and Callable are commands.

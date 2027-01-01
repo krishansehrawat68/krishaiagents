@@ -1,0 +1,222 @@
+Design a distributed lock: one owner at a time, even when machines pause and networks split. At 2 a.m. the allcsvideos.com nightly payout job pays every instructor; it runs on two workers so one failure can't stop payday. Tonight a network blip makes worker 2 think worker 1 is down, both run the job, and Meera (Kafka class, ₹12,000 earned) is paid twice: ₹24,000 leaves the bank. The key-value store chose availability; here only consistency will do.
+
+Key idea
+A lease alone is never safe: a pause or a clock jump can let it expire while the holder still runs. A TTL prevents deadlock, not double holders. The fix is to fence at the resource: every grant gets a strictly increasing token from a consensus log (etcd, ZooKeeper), and the protected resource rejects any write with a token lower than the highest it has seen.
+
+The plan
+The same ten-part plan: scope, requirements, estimation, API, data model, high-level design, seven deep dives, bottlenecks, trade-offs, follow-ups. Mostly callbacks:
+
+From	Lesson	Used for
+M10 · L01	CP + linearizability: locks lean CP	Scope
+M10 · L04	Failure detection: can't tell slow from dead	Lease expiry
+M10 · L05	Clocks: monotonic vs wall clock	Clocks
+M10 · L06	Consensus: Raft, leases, fencing tokens	Consensus
+M05 · L04	Redis: set if not exists, with an expiry	Single Redis
+M06 · L03	Transactions: version checks, row locks	Trade-offs
+M07 · L01	Split brain: fencing, higher term wins	Fencing tokens
+M08 · L03	Idempotency: pay once, even if run twice	Trade-offs
+Requirements
+Scope questions
+Question	Answer	What it tells you
+What are we protecting?	jobs and resources that need one owner at a time: the nightly payout, a daily digest email, one hold per seat, the leader of the job scheduler	one owner per job or resource
+How long is it held?	seconds to minutes, never forever	short holds → a lease with a TTL
+What if the holder dies?	released automatically, no human needed	the expiry frees it
+Efficiency, or correctness?	efficiency: avoid duplicate work; a rare double digest is tolerable. Correctness: two holders corrupt data, or pay Meera twice	correctness → fencing tokens
+What's the scale?	thousands of different locks, ≈ 5,000 acquires/s at peak	5,000/s across thousands of locks
+Reentrant? Fair?	nice to have; first come, first served is a plus, not a must	fair queueing is optional
+The shape: a small, critical service where being correct matters far more than being fast.
+
+Functional
+Acquire a lock by name, with a TTL → a token, or a clear no.
+Release it, but only if you still own it.
+Renew it, to extend the lease while the work is still running.
+Optionally wait in line for it, or check who owns it right now.
+Non-functional
+Safety (mutual exclusion): at most one holder at any moment. Not negotiable.
+Deadlock-free: if a holder goes down, its lock is freed when the TTL runs out. Never stuck forever.
+Fault tolerant: the lock service keeps working when one of its nodes goes down.
+Low latency: a few milliseconds to acquire, inside one data center.
+Fencing: for correctness locks, the protected resource can reject a stale holder.
+Nice to have, not required: reentrant locks, fair queueing, read-write locks (see the follow-ups).
+
+Estimation
+Assumptions: 100,000 different locks, 5,000 acquire or release operations/s at peak, ≈ 200 bytes per lock, 10,000 held at once, renewed every 3 s.
+
+Quantity	How	Result
+Writes	5,000 acquires + releases/s, each a consensus write (the leader waits for a majority)	5,000/s
+Capacity	a 3- or 5-node etcd or ZooKeeper cluster	1,000s - 10,000s writes/s → fits, with headroom
+Per lock	name + owner + lease + token	≈ 200 B
+All locks	200 B × 100,000	20 MB, fits in memory on every node
+Renewals	10,000 held ÷ every 3 s	≈ 3,300/s
+Latency	majority round trip in one data center (consensus lesson)	1-2 ms
+Scale is easy; correctness is hard.
+
+API
+Four calls, used by the job workers inside your network (signatures in the Code tab).
+
+Call	What it does
+acquire(name, ttl = 10 s, wait = false)	returns acquired true or false; if true, also a fencing token (like 34) and a leaseId. wait = true → queue until it's free
+renew(leaseId)	pushes the expiry forward: now + 10 s. Called every few seconds while the job runs
+release(name, token)	token matches → lock deleted. Token differs → nothing happens
+watch(name)	notifies you when the lock is released, so waiters don't keep asking (no polling)
+Why does release check the token? Without it, a worker whose lock already expired could delete someone else's newer lock.
+The contract: every write the holder makes to the protected resource carries its token.
+Data model
+Each lock is one small record.
+
+Field	Example	Notes
+name	payout-nightly	the lock's name
+owner	worker-2	who holds it
+lease	lease ID, expires in 10 s	unless renewed
+fencing token	34	only ever grows
+waiters	worker-1 → worker-3	in arrival order
+Where the token comes from:
+
+etcd: the revision, a counter that rises with every change to the store.
+ZooKeeper: the zxid (the transaction ID), or the znode's sequence number.
+Both are assigned by the consensus log, so they are strictly increasing, even across leader changes.
+All of it lives in the lock service's replicated store: in memory, backed by its log on disk.
+
+High-level design
+Three parts:
+
+Clients: the job workers. Workers 1, 2 and 3 all want to run the payout.
+Lock service: 5 nodes running Raft, with one leader (the consensus cluster from lesson 6).
+Protected resource: the payouts database. It checks the fencing token on every write.
+text
+Copy
+Workers 1, 2, 3 → Lock service (Raft, 5 nodes, one leader)
+Worker 2 (holder) → Payouts DB (checks the fencing token)
+One run:
+
+1
+Worker 2 asks to acquire payout-nightly for 10 seconds.
+2
+The leader appends the request to its log and a majority stores it. Granted, with token 34.
+3
+Workers 1 and 3 ask too. The lock is held, so they watch it and wait.
+4
+Worker 2 writes Meera's payout with token 34. The database has seen nothing higher, so it accepts and remembers 34.
+5
+While the job runs, worker 2 renews its lease every few seconds.
+6
+When it's done, it releases with token 34. Every watcher is notified, and the next one can take over.
+Deep dive: One Redis server
+The simplest lock is one command:
+
+SET lock:payout worker-2 NX PX 10000
+NX: set it only if the key doesn't exist. PX 10000: expire in 10,000 ms = 10 s.
+Redis runs commands one at a time, so only one worker's SET succeeds (worker 2 → OK). The others get nothing back and try again later.
+Release needs care. A plain delete could remove worker 3's lock: worker 2's lock may have expired and now belong to worker 3. So release with a small Lua script, which Redis runs atomically: if the value is still mine, delete the key; otherwise do nothing. In practice the value is a random string, unique per acquire, so nobody can release a lock they don't hold.
+
+Problem 1: a single point of failure. If that Redis server goes down, nobody can take any lock.
+
+Adding a replica makes it worse. Redis replication is asynchronous:
+
+1
+Worker 2 gets the lock on the primary.
+2
+The primary goes down before the write reaches the replica.
+3
+The replica is promoted. It has never heard of that lock.
+4
+Worker 3 asks and gets it. Two holders.
+A single Redis lock is fine for efficiency (the daily digest), not enough for Meera's payout.
+
+Deep dive: The lease expiry problem
+A TTL prevents deadlock: if the holder goes down, the lock frees itself after 10 s. But a holder can stop without going down: a long GC pause, a frozen VM, a very slow network, just like the worker in the ID generator problem.
+
+Time	Event
+0 s	worker 2 takes the lock: 10 s lease, token 33, starts the payout
+1 s	worker 2 freezes in a 15-second GC pause
+10 s	the lease expires; the service can't tell slow from dead, so it frees the lock
+11 s	worker 3 acquires it, token 34, and pays Meera
+16 s	worker 2 wakes up, still believes it holds the lock, and pays Meera again
+Renewal doesn't save you: a frozen process can't renew.
+Checking the lease just before writing doesn't help: the pause can strike right after the check.
+A longer lease only shrinks the risk: any pause longer than the lease breaks mutual exclusion. A lease alone is never safe.
+Deep dive: Fencing tokens
+Every successful acquire gets a token, and every new token is larger than the last.
+
+1
+Worker 2 holds token 33. After its lease expires, worker 3 gets token 34.
+2
+Worker 3 writes Meera's payout with token 34. The payouts database remembers the highest token seen: 34.
+3
+Worker 2 wakes up and writes with token 33. 33 < 34 → rejected.
+Meera is paid once. The stale holder is stopped at the resource, where timing can't fool anyone. Same idea as term 7 vs term 8 in the replication lesson, and tokens 33 vs 34 in the consensus lesson.
+
+The catch: the resource must take part. It stores the highest token and checks it on every write, atomically: for example a conditional update in the same transaction.
+Resource can't check tokens (an outside payment provider)? Send an idempotency key instead, so a repeated payout is ignored.
+Tokens must never go backwards. A counter on one Redis server can lose updates in a failover. A consensus log can't.
+Deep dive: A consensus lock service
+Don't build Raft yourself. Use etcd or ZooKeeper.
+
+etcd
+
+1
+Grant a lease with a 10-second TTL.
+2
+In one transaction, create the key /locks/payout only if it doesn't exist yet, attached to that lease.
+3
+The key's create revision (say 34) is the fencing token. etcd also ships a ready-made lock API that does exactly this.
+4
+If the holder stops renewing, the lease expires and the key is deleted with it.
+ZooKeeper
+
+1
+Each client creates an ephemeral sequential znode under /locks/payout: worker 2 gets lock-0001, worker 1 lock-0002, worker 3 lock-0003.
+2
+The lowest number holds the lock: worker 2.
+3
+Each waiter watches only the znode just before it: worker 1 watches 0001, worker 3 watches 0002.
+4
+Worker 2 finishes and its node is deleted. Only worker 1 is notified; it's now the lowest, so it holds the lock.
+Why not all watch the holder? Every release would wake every waiter at once, and they'd all rush the service: the herd effect. Watching your predecessor means one release wakes exactly one waiter.
+Ephemeral: the node lives only as long as the client's session. Worker down → session expires → node vanishes. No stuck lock.
+Both are CP. During a partition the minority side can't reach a majority, so it refuses to grant any lock rather than give a wrong answer.
+Deep dive: Redlock and the debate
+Redlock is an algorithm from the author of Redis. It takes a lock across several independent Redis servers, say 5, with no replication between them.
+
+The client sets the same key, with the same random value and TTL, on all 5. Winning a majority (3 of 5) in much less time than the TTL means it holds the lock.
+Valid time = TTL − time to acquire − clock drift allowance.
+The debate:
+
+Martin Kleppmann (2016): unsafe for correctness. It depends on timing: bounded network delays, bounded pauses, and clocks that run at about the right rate. A long pause or a clock jump on one Redis server can give two holders, and Redlock has no fencing token to stop the stale one.
+Salvatore Sanfilippo (antirez), the author of Redis, replied in its defense: its assumptions hold in practice when clocks and operations are managed carefully.
+Both posts are worth reading. The practical takeaway: for efficiency, a single Redis lock is simple and fine. For correctness, use a consensus system plus fencing tokens.
+
+Deep dive: Clocks and leases
+Measure the lease with the monotonic clock, which only moves forward. The wall clock can jump (time lesson): if NTP steps a holder's wall clock back by 5 s, the lease looks 5 s longer than it really is.
+Never compare timestamps across machines. The lock service's 10 seconds and the worker's 10 seconds don't start at the same moment.
+Play it safe: the client starts counting before it sends the request and treats the lease as over early, say after 8 of the 10 seconds.
+That's the self-fencing from the ID generator. It helps, but a pause can still outlast the margin. Fencing tokens remain the real guarantee.
+Deep dive: Waiting and fairness
+Option	How	Cost
+Polling	try → fail → sleep → try again, with backoff + randomness so a crowd doesn't retry in lockstep (module 11)	wasted requests, added delay: the lock can sit free until someone's next try
+Watch and notify	the service tells you the moment the lock is released	fast, no wasted requests
+Fairness: queue the waiters. ZooKeeper's sequence numbers give first come, first served order for free.
+Avoid the thundering herd: wake only the next waiter, never all of them.
+Scaling and bottlenecks
+#	Bottleneck	Problem	Fix
+1	One consensus group	Every write waits for the leader and a majority, which caps the write rate	Shard lock names across several independent clusters: payment locks on one, scheduler locks on another, or hash the name to pick a cluster
+2	Hot locks	Hundreds of workers fight over one name	Watch, don't poll; queue the waiters; or split into finer locks, like one per instructor
+3	Renewal traffic	Thousands of holders renew every few seconds	One lease per client session, shared by all of its locks
+4	Cross-region locks	Mumbai ↔ Frankfurt: ≈ 150 ms per majority round trip (the latency side of PACELC)	Keep locks regional
+5	The lock service itself	It must stay up when a zone fails	5 nodes across 3 availability zones: lose a zone, keep a majority
+Trade-offs
+Decision	Choice	Why	Alternative
+Correctness lock (the payout)	etcd / ZooKeeper (the pick)	Consensus, leases and fencing tokens; costs a few ms more and one more cluster to run	Redlock: no single point of failure, but its safety rests on timing and it has no fencing; still debated
+Efficiency lock (the digest)	Single Redis	The fastest and simplest	One node and no real safety, so never for correctness
+Often, the best lock is no lock at all:
+
+Idempotent operations (module 8): a payout keyed by instructor + month can run twice and pay once.
+Optimistic concurrency (module 6): update the row only if its version is still 7. Compare and set, right in the database.
+A single writer: in Kafka (module 8) each partition goes to exactly one consumer in a group, so ownership comes for free.
+Row locks: if everything lives in one database, use its own row locking: SELECT … FOR UPDATE inside a transaction.
+Follow-up questions
+A reentrant lock (the same worker takes a lock it holds)? Store the owner and a hold count: +1 on acquire, −1 on release, freed at 0.
+Many readers, one writer? A read-write lock: readers share it, a writer needs it alone. In ZooKeeper, readers and writers create differently named sequence nodes, and each waits only for the conflicting node before it.
+How do long jobs avoid losing the lock? A client library auto-renews in the background, say every third of the TTL. If renewals keep failing, it tells the job to stop at once.
+Is leader election just a lock? Yes. The leader is whoever holds the lock on the leader key: same lease, same token, like db-1 and db-2 in the consensus lesson.
+What if the lock service itself is partitioned? The majority side keeps granting locks; the minority side refuses. Holders cut off from the majority can't renew, so their leases run out, and fencing stops any late write.

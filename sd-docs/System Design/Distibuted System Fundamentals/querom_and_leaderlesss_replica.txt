@@ -1,0 +1,129 @@
+Leaderless replication lets any replica accept a write and any replica answer a read, so there is no leader to lose and no failover. The catch is that replicas can disagree. A quorum fixes that: write to W of the N replicas, read from R, and when W + R > N every read overlaps the latest write. This lesson covers the rule, versions and conflicts, tuning W and R, repair, sloppy quorums, and why quorums are strong-ish but not linearizable.
+
+Key idea
+Store each key on N replicas, wait for W write acks and R read replies. If W + R > N, the write set and the read set must share a replica, so every read sees the latest write, and the version tells you which reply is newest. Quorums give strong-ish reads, not linearizability: for locks and seat counts you need consensus.
+
+The hook: the leader goes down
+Asha is learning Kafka on allcsvideos.com. Every few seconds the app saves her watch progress so she can resume on any device.
+In the replication lesson, data like this lived on a leader with two followers, and every write went to the leader.
+The leader goes down. Until failover picks a new leader, every progress save fails, for seconds or even minutes.
+What if there were no leader at all? No leader means no failover, but if replicas can disagree, how do you avoid reading stale progress? The quorum.
+Intuition: a class vote
+A class of 5 students votes on the next quiz date. You don't need all 5; a majority, any 3, decides.
+Monday: Asha, Lukas and Priya vote Friday.
+Tuesday: "What did we decide?" Any 3 answer: Priya, Rahul and Meera. Rahul and Meera weren't there, but Priya was, so she knows: Friday.
+Not luck: two groups of 3 out of 5 must share at least one person. 3 + 3 = 6, and there are only 5 students.
+Write to enough replicas, ask enough replicas, and the two groups are guaranteed to overlap.
+
+How a quorum write and read work
+Each key is stored on N = 3 replicas. There's no leader: the app sends requests to a coordinator, and any node can play that role.
+
+Write (W = 2):
+
+1
+The coordinator sends the new value, version 2: lesson 4, to all 3 replicas at once.
+2
+It waits for W = 2 acks, not everyone. Replicas 1 and 2 confirm, so the write succeeds and the app shows "saved".
+3
+Replica 3 was slow and still holds version 1: lesson 3. It will catch up, but not yet.
+Read (R = 2):
+
+1
+Asha opens the app on her laptop. The coordinator asks the replicas and waits for R = 2 replies.
+2
+Replicas 2 and 3 answer first: one says version 2, the other version 1.
+3
+The coordinator keeps the highest version: version 2, lesson 4. Asha resumes in the right place.
+The stale replica couldn't fool you, because one of the 2 replies came from a replica that had the write.
+
+The rule: W + R > N
+With N = 3, W = 2, R = 2: 2 + 2 = 4 > 3, so the 2 replicas you write to and the 2 you ask must share at least one. The write went to replicas 1 and 2:
+
+Read set	Shares with write set {1, 2}
+{2, 3}	replica 2
+{1, 3}	replica 1
+{1, 2}	both
+Every read set overlaps the write set, so every read sees at least one copy of the latest write, and the version number says which one it is.
+
+Break the rule: W = 1, R = 1 → 1 + 1 = 2, not > 3. The write lands on replica 1 only, the read asks replica 3, and Asha gets lesson 3, the old progress. Nothing forces the sets to overlap.
+
+With 5 replicas, the usual choice is W = 3, R = 3: 3 + 3 = 6 > 5, just like the class vote.
+That's the name: a quorum is a majority of the N replicas, 2 of 3 or 3 of 5.
+Versions and concurrent writes
+Every value carries a version: a counter that goes up with every write, or a timestamp. The read keeps the highest.
+That works when writes happen one after another. With no leader, two writes can happen at the same time, through different coordinators.
+Example: Asha's "my courses" list holds Kafka. On her phone she adds Redis; at the same moment on her laptop she adds Docker. Both writes succeed on different replicas, and neither saw the other: they are concurrent.
+
+Option	What happens	Result	Used by
+Last write wins	keep the later timestamp, drop the other	Redis silently disappears	Cassandra. Fine when a write replaces the whole value (watch progress), risky for a list
+Siblings	keep both versions, let the app merge	Kafka, Redis, Docker	Amazon's Dynamo for shopping carts: a merged cart can bring back a deleted item, but never loses an add
+To tell concurrent writes apart from writes that simply came later, you need vector clocks (lesson 5).
+
+Tuning W and R
+With N = 3:
+
+Setting	W + R	Reads	Writes	Writes survive	Reads survive
+W 3 · R 1	3 + 1 = 4 > 3	fast: 1 reply	all 3 must ack	0 down	2 down
+W 1 · R 3	1 + 3 = 4 > 3	must hear all 3	fast: 1 ack	2 down	0 down
+W 2 · R 2 (most common)	2 + 2 = 4 > 3	balanced	balanced	1 down	1 down
+W 1 · R 1	1 + 1 = 2	fastest, can be stale	fastest	2 down	2 down
+W 1 · R 1 doesn't satisfy the rule, so reads can be stale: that's eventual consistency.
+The failure rule: writes tolerate N − W replicas down; reads tolerate N − R. With W 2, R 2: 3 − 2 = 1 down, each side.
+Lower tail latency
+The coordinator sends a write to all 3 replicas. They reply after 4 ms, 9 ms and 85 ms; the third is having a slow moment, maybe a garbage collection pause.
+With W = 2, the coordinator waits only for the second reply: 9 ms. The slow one doesn't matter.
+With W = 3, every write would take 85 ms: one slow replica slows down everyone.
+You wait for the fastest W replies, not the slowest replica, so tail latency stays low even when one node struggles.
+
+Fixing stale replicas
+Replica 3 still holds version 1. Quorums tolerate that, but it shouldn't stay stale forever.
+
+Technique	How it works	Limit
+Read repair	during a read, the coordinator sees replica 3 reply version 1 while replica 2 says version 2, and writes version 2 back to replica 3 right then	cheap, but only fixes keys someone reads; an unread key can stay stale a long time
+Anti-entropy	a background process compares replicas and copies over anything missing, even for unread keys	comparing every key is slow, so it compares hashes with Merkle trees (lesson 4)
+Sloppy quorums and hinted handoff
+Each key has 3 home replicas: the first 3 distinct servers clockwise on the ring (the consistent hashing lesson).
+Say replicas 2 and 3 are unreachable. With W = 2, only 1 home replica can confirm, so the write would fail.
+A sloppy quorum writes to other healthy nodes for now: node 4 takes the write with a note, "this belongs to replica 2". The write succeeds and the app stays available.
+When replica 2 is back, node 4 hands the data over: hinted handoff (lesson 4).
+The cost: a write and a later read may land on completely different nodes, so W + R > N no longer guarantees the latest value.
+Sloppy quorums trade consistency for write availability. Dynamo used them to keep shopping carts always writable.
+
+Quorums are strong-ish, not linearizable
+W + R > N gives strong-ish reads. Three gaps:
+
+1
+A read during a write. The new value has reached replica 1 but not 2 or 3. Priya reads from 1 and 2 and sees the new value; a moment later Lukas reads from 2 and 3 and sees the old one. The value appeared, then disappeared: linearizability forbids that (last lesson).
+2
+A failed write isn't rolled back. If a write reaches only 1 replica, the client hears "failed", but that copy stays, and later reads may or may not return it.
+3
+Clock skew. Last write wins trusts timestamps. If one server's clock runs ahead, an older write can beat a newer one (clocks: lesson 5).
+Watch out
+For true linearizability, like a lock or a seat count, quorums aren't enough: you need consensus (lesson 6).
+
+Leaderless vs leader-based
+Leader-based	Leaderless
+Write availability	stops while the leader is down	keeps going while W replicas answer
+Failover	detect, then pick a new leader	none needed
+Conflicts	none: one leader orders writes	last write wins or siblings
+Read consistency	fresh from the leader	strong-ish; R 1 is eventual
+Latency	waits on the leader	fastest replies win; one slow node hurts less
+Examples	Postgres, MySQL	Cassandra, Riak, ScyllaDB
+Trade-offs
+Gains:
+
+Availability: no leader to lose; writes flow through node failures.
+Low tail latency: a slow replica doesn't hold up the request.
+Costs:
+
+Conflicts: concurrent writes need a policy, and last write wins can lose data.
+Repair work: read repair, anti-entropy and hinted handoff run all the time, using disk and network.
+N copies: with N = 3, every key is stored 3 times and every write sent 3 times.
+Across regions: Mumbai and Frankfurt each hold 3 replicas, so N = 6 and a majority is 4: every write must wait for Frankfurt, ≈ 150 ms away. Cassandra's LOCAL_QUORUM uses a majority of the replicas in your own region (2 of 3): fast, and the other region catches up in the background.
+
+In the real world
+Amazon's Dynamo paper (2007) popularized the design: a hash ring, N replicas, quorum reads and writes, read repair.
+Cassandra follows it: choose a consistency level per query, ONE, QUORUM, ALL or LOCAL_QUORUM.
+Riak and ScyllaDB are leaderless, Dynamo-style stores too.
+DynamoDB, despite the name, isn't leaderless inside: each partition has a leader replica that takes the writes.
+On your platform: watch progress and the "my courses" list fit well (written constantly, rare conflicts easy to resolve). Seats and payments stay on a leader, as in the CAP lesson.

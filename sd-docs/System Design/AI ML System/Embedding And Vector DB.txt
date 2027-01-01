@@ -1,0 +1,152 @@
+An embedding turns text, images, users or products into a vector of numbers, so that similar meaning gives nearby points. A vector database finds the nearest vectors fast, using approximate nearest neighbour (ANN) indexes like IVF, PQ and HNSW. This opens Module 21, AI and ML Systems: most of its designs (LLM apps, ML systems, ChatGPT, recommendations) are built on this block.
+
+Key idea
+Turn things into vectors, then find the nearest ones, fast. Embed documents and queries with the same model, normalize the vectors and rank by the cheap dot product. Exact search is too slow at millions of vectors, so trade a little recall for a huge speed-up with ANN: IVF clusters, PQ compresses, HNSW walks a layered graph. A vector database adds metadata, filters, hybrid search, sharding and re-embedding.
+
+The hook: keyword search misses the meaning
+Asha, in Mumbai, searches allcsvideos.com: "how do I stop my server from crashing under load?"
+The search box uses keyword search: the inverted index and BM25 ranking from module 9. It finds lessons that share her words: server matches "From One Server to a Million Users", load matches "Load Balancers".
+The perfect lesson never shows up: Circuit Breakers, Bulkheads and Backpressure (module 11). It's exactly her problem, and it shares no words with her question.
+Keyword search matches words, not meaning. "Crashing under load" and "backpressure" are about the same thing. You want search by meaning.
+
+Intuition: a library shelved by topic
+Library	Search
+Shelved alphabetically by title: Backpressure sits next to Bananas. You must know the exact title	keyword search
+Shelved by topic: databases in one aisle, networking in another, books on keeping systems up together in their own corner. Walk to the spot, grab the books around it	search by meaning
+Or picture a city map where near means similar: your question is a pin, and the best answers are its neighbours. Embeddings build that map. A vector database finds the neighbours, quickly.
+
+Embeddings
+An embedding model turns a piece of text into a vector, a list of numbers. The circuit breakers lesson's title and description become 768 numbers: 0.12, −0.48, 0.33, …
+Each number is one dimension. Models typically output hundreds to a few thousand: 384, 768 or 1,536 are common.
+Not just text: images, audio, users and products can all be embedded, each by a model trained for them.
+The model is trained so that similar meaning → nearby vectors. Drawn in 2D, database lessons cluster together, networking lessons together, ML lessons together, and reliability lessons (timeouts, rate limiting, circuit breakers) together.
+Embed Asha's question, and her vector lands right next to circuit breakers, with no words in common.
+Run an open source model (like sentence transformers) on your own servers, or call a hosted embedding API. Either way: text in, vector out.
+Watch out
+Use the same model for the documents and the queries. Vectors from two different models live in different spaces and can't be compared.
+
+Measuring "near"
+Measure	What it is	Similar means
+Cosine similarity	the angle between two vectors	same direction = 1, right angles = 0, opposite = −1
+Dot product	multiply matching numbers, add them up; grows with both the angle and the lengths	larger
+Euclidean distance	the straight-line distance between the points	smaller
+Worked example in 2D:
+
+Vector	Value	Dot product with Asha's query (0.6, 0.8)	Angle
+Circuit breakers	(0.8, 0.6)	0.6 × 0.8 + 0.8 × 0.6 = 0.96	≈ 16°
+SQL joins	(−0.6, 0.8)	−0.36 + 0.64 = 0.28	≈ 74°
+All three vectors have length 1. For normalized vectors, cosine = dot product, and Euclidean distance ranks results in the same order. So most systems normalize every vector once, then use the cheap dot product.
+
+Exact search and why it breaks
+Exact k-nearest neighbours: compare the query with every vector and keep the top k. For a few thousand lessons that's perfect: a few thousand dot products take less than a millisecond.
+
+Now the site grows to 10 million vectors (lessons, transcript chunks, forum questions) of 768 dimensions:
+
+Quantity	How	Result
+One query	10 M × 768	≈ 7.7 billion multiply-adds, reading ≈ 30 GB of vectors
+1,000 queries / s	7.7 billion × 1,000	≈ 7.7 trillion multiply-adds every second: too slow, too costly
+What about spatial indexes? k-d trees and quad trees (module 18) prune 2D space beautifully, but in 768 dimensions they break down: the curse of dimensionality. Almost every point is about the same distance away. Each split cuts just one dimension, so the search ball crosses almost every partition, and the tree visits nearly every leaf: brute force, with extra steps. So you give up on exact answers.
+
+Approximate nearest neighbour (ANN) search
+ANN trades a little accuracy for a huge gain in speed, the same deal as the probabilistic data structures in module 14 (a Bloom filter accepts a few false positives to save memory). Here you accept missing one or two of the true nearest neighbours.
+
+recall@10: take the true top 10 from brute force. If ANN returns 9 of them, recall@10 = 0.9.
+Good ANN indexes reach 95-99% recall while touching only a tiny fraction of the vectors.
+For search and recommendations that's fine: nobody notices that the eleventh best lesson showed up in place of the tenth.
+Three families: clustering (IVF, inverted file index), compression (PQ, product quantization), and graphs (HNSW).
+IVF: the inverted file index
+1
+Cluster all vectors with k-means into, say, 1,000 centroids.
+2
+Each vector goes into the list of its nearest centroid: like search's inverted index, but centroid → vectors instead of word → documents.
+3
+At query time, compare the query with the 1,000 centroids first. That's cheap.
+4
+Scan only the nprobe closest clusters, say 10: 10 of 1,000 lists, about 1% of the vectors, roughly 100,000 instead of 10 million.
+The catch: a true neighbour can sit just across a cluster border, in a list you didn't probe.
+nprobe is the knob: more clusters → recall, fewer → speed.
+IVF builds fast and adds little memory, and FAISS from Meta made it popular. But it still stores every full vector.
+PQ: product quantization
+A 768-dimension vector in 32-bit floats is 768 × 4 bytes ≈ 3 KB. A billion of them need ≈ 3 TB of RAM.
+PQ splits each vector into 96 chunks of 8 numbers. For each chunk position, it learns 256 typical patterns, and replaces each chunk with the ID of its closest pattern: one byte.
+The vector becomes 96 bytes, around 30 × smaller: a billion vectors fit in about 96 GB.
+Distances are computed straight from the codes with small lookup tables, so they're approximate. Systems often re-rank the top candidates with the full vectors.
+IVF + PQ is a classic for billion-scale search: probe a few clusters, scan compact codes.
+HNSW: hierarchical navigable small world graphs
+By Malkov and Yashunin, 2016: the main event.
+
+A graph: every vector is a point, linked to a few of its nearest neighbours.
+Greedy walk: start at any point, hop to the neighbour closest to the query, and repeat until no neighbour is closer.
+On one flat graph the walk takes many small hops: slow with millions of points.
+Layers fix it, like the skip list behind the leaderboard (module 15). Every point lives on the bottom layer; a random few are promoted to the layer above, fewer still to the top. The top layer is sparse, with long links for big jumps. The bottom layer is dense, for the fine search.
+Searching for Asha's query:
+
+1
+Start at the entry point on the top layer. A couple of long greedy jumps bring you to the right region, fast.
+2
+Drop down to the next layer at the same point and keep hopping, with shorter links.
+3
+On the bottom layer, search the neighbourhood carefully, keeping a list of the best candidates so far. Return the top k.
+Each layer narrows things down fast, so a search typically touches just a few thousand points, even among millions.
+
+Inserting: a new point gets a random top layer. Search down to find its nearest neighbours, and link it to M of them on each layer it belongs to.
+
+Knob	What it controls	Trade-off
+M	links per point, often 16	more links: better recall, more memory
+efConstruction	how wide the search is while building	larger: better graph, slower build
+efSearch	how many candidates a query keeps	the main dial: raise for recall, lower for speed, at query time, no rebuild
+Result: very fast, with high recall, often ≥ 95%. That's why HNSW is the default index in many vector databases.
+Costs: memory hungry (the graph and the full vectors live in RAM), slower inserts, and tricky deletes: points are marked deleted and the graph is rebuilt later.
+The vector database
+An index alone isn't a database. A vector database = index + records + metadata + API.
+
+A record: an ID (circuit-breakers), the vector, and metadata: module: reliability, level: intermediate, free: no.
+The API is small: upsert inserts or replaces a record; query takes a vector and returns the top k IDs with scores (in the Code tab).
+Filtering (only free lessons) is harder than it sounds:
+
+Strategy	How	Problem
+Post-filter	ANN search, then drop results that fail the filter	fast, but if only 1% of lessons are free, the top 10 can shrink to nothing
+Pre-filter	filter first, then search only the matching records	accurate, but can break the graph walk, or fall back to brute force
+Filter during the search	filter while walking + over-fetch candidates	best of both: what good vector databases do
+Hybrid search: keyword search with BM25 is great for exact terms (error codes, product names); vector search is great for meaning. Run both and merge the ranked lists with reciprocal rank fusion (RRF): in each list a result scores 1 / (60 + rank), and the scores are added. Now Asha's search finds Circuit Breakers first, and an exact term like HTTP 503 still matches.
+
+Scaling and freshness
+Shard the vectors by ID across machines (module 7), say shard A (ids a-h), B (i-p), C (q-z).
+A query fans out to every shard; each returns its local top 10, and a coordinator merges them into the global top 10: scatter-gather, like the top-k problem (module 14).
+Add replicas of each shard for more queries per second.
+Freshness: when a lesson's title or description changes, its old embedding is out of date. Use CDC (module 8): Postgres (lessons) → CDC queue (change events) → embed worker (re-embed) → vector DB (upsert).
+Model upgrade: every old vector becomes useless, because the new model's space is different. Re-embed everything into a new, versioned index v2 next to v1, switch queries over when it's ready, then drop v1.
+Cache the embeddings of popular queries (module 5), so the same question isn't embedded twice.
+Where the vectors live
+Kind	Examples	When
+Dedicated vector databases	Pinecone (managed); Weaviate, Milvus, Qdrant (open source)	built for vectors: sharding, replicas, filters and hybrid search included
+Libraries	FAISS (Meta), hnswlib	just the index, inside your own service; you build the database around it
+In stores you already run	pgvector (Postgres, with HNSW and IVFFlat indexes); Elasticsearch / OpenSearch k-NN; Redis	one less system to run
+Choose like module 6: if your data already lives in Postgres and you have a few million vectors, pgvector is often enough. Reach for a dedicated database at hundreds of millions.
+
+On allcsvideos.com
+Feature	Who	How
+Semantic search	Asha, Mumbai	"crashing under load" → Circuit Breakers
+Similar lessons	Lukas, Frankfurt	finishes Kafka Deep Dive → the nearest lessons in the sidebar
+Duplicate questions	Rahul	his forum question → near-identical ones already answered
+Recommendations	Meera	her watch history → a user vector → nearby lessons (lesson 3, problem 2)
+AI tutor	Priya	retrieve the most relevant transcript chunks → a language model: RAG, next lesson
+The four approaches compared
+Recall	Speed	Memory	Build	Updates
+Brute force	perfect	slow at scale	full vectors	none	instant
+IVF	high (depends on nprobe)	fast	low extra	quick (k-means)	easy, but clusters drift
+IVF + PQ	lower	very fast	tiny	needs training	suits mostly static data
+HNSW	very high	very fast	most (graph + vectors)	slow	inserts ok, deletes tricky
+Trade-offs
+Trade-off	The tension	What to do
+Recall vs latency vs memory	HNSW buys recall and speed with memory; PQ saves memory and pays in recall	measure, then tune per workload
+Freshness	embeddings lag the source data; a new model means re-embedding everything	CDC + versioned indexes
+Cost	every document and every query goes through the embedding model: real money and time at millions of documents	batch it, cache queries: embed once, reuse
+Filters with ANN	strict filters fight the index	filter during the search, partition by tenant, or over-fetch
+In the real world
+As publicly described (details vary by company):
+
+Semantic search and recommendations widely use embeddings at many large companies.
+Meta released FAISS in 2017: the library behind many systems, with IVF, PQ and HNSW indexes.
+HNSW is the default index in many vector databases, like Weaviate and Qdrant.
+pgvector supports both HNSW and IVFFlat indexes, right inside Postgres.

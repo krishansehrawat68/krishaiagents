@@ -1,0 +1,17 @@
+Structural = composition shapes: fit (adapter), layer (decorator), simplify (facade), guard (proxy).
+Adapter: implements the target interface and holds the adaptee (PayFastAdapter → PayFastSdk): converts paise to "499.00", bridges the callback with a CompletableFuture, waits at most 10 s. Object adapter (a field) over class adapter (one superclass only). Only translate, no business rules.
+Decorator: same interface, wraps one object, stacks at runtime. 3 extras would need 7 combinations × 3 methods = 21 subclasses; decorators need 3 classes.
+Decorator order: logging inside retry → 3 log lines for a 3-attempt payment; outside → 1. Metrics outside retry times the whole payment. Retries need an idempotency key.
+Facade: one simple front door (EnrollmentFacade.enroll) over 6 subsystems; GST becomes one change. The easy path, not the only path; don't let it grow into a god class. API gateway = facade at system level.
+Proxy: same interface, controls access. Virtual (40 cheap proxies, 1 video loaded), protection (hasAccess check), remote (gRPC stub), caching (computeIfAbsent).
+Proxy vs decorator: same shape, different intent: decorator adds behaviour and the client builds the stack; proxy controls access and is often invisible to the client.
+By name: Composite (tree answers like one object), Bridge (types × channels vary independently), Flyweight (Integer.valueOf caches −128..127).
+Note
+Up next: Lesson 3, Behavioral Patterns part 1 - Strategy, Observer and Command: how objects share work and talk to each other.
+
+Interview questions
+How do you integrate a third-party SDK with a different API? Write an adapter that implements your own interface and holds the SDK as a field. It only translates: converts the amount, bridges the callback into a returned result, and applies a timeout, so callers and tests don't change.
+Why decorators instead of subclasses for logging, retries and metrics? Subclasses explode: 3 extras give 7 combinations, × 3 payment methods = 21 classes. Decorators share the interface and wrap one object, so 3 small classes stack in any order at runtime.
+Does decorator order matter? Yes. With logging inside the retry layer a 3-attempt payment logs 3 lines; outside, 1. Metrics outside retry times the whole payment as the student feels it, inside it times each attempt. It compiles either way, so choose on purpose.
+What's the difference between a proxy and a decorator? Both implement the interface and hold the real object. A decorator adds behaviour and the client builds the stack deliberately; a proxy controls access (lazy loading, permission checks, remote calls, caching) and often creates the real object itself, invisibly.
+What's the risk of a facade? It can keep growing (refunds, coupons, reports) into a god class. Keep it a thin coordinator and split it by responsibility; subsystems should stay directly reachable for callers like a report job.

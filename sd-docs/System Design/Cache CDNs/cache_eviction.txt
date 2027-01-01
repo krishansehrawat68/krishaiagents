@@ -1,0 +1,17 @@
+Eviction = space (cache full, who leaves?). Invalidation = truth (data changed, stop the cache lying).
+Same 12 requests, 4 slots: LFU 6 hits, LRU 5, random 4 (one run), FIFO 3.
+LRU: evict the least recently used. Hash map + doubly linked list → O(1) get/put. Redis approximates it by sampling 5 keys (maxmemory-samples).
+LFU: evict the least used by count. Best for stable popularity, but old favourites stick (count 900), so add aging/decay. FIFO ignores usage. Random is almost free and surprisingly decent.
+TTL bounds age, not space. Combine it with LRU. Add jitter (1 h + up to 5 min) so 10,000 keys don't expire together (cache stampede).
+Five ways to invalidate: TTL expiry, delete on write (database first, then delete), write-through, event-driven (CDC → queue → each service deletes its copy), versioned keys (course:42:v7 → v8, app.v123.js cached for a year).
+Why it's hard: one record → many keys (50 pages), many layers (browser, CDN, Redis), races (a stalled read writes back 499 after the price became 399). Fixes: TTL safety net, delayed second delete, versions.
+Trade-off: freshness vs hit ratio vs complexity. Ask how stale is acceptable: view count a minute old is fine, checkout price and permissions must be fresh.
+Note
+Next up: cache failures, Redis and Memcached (Module 5, Lesson 4): what happens when caches go wrong (including the cache stampede), and how the two most popular caches compare. Queues come in module 8.
+
+Interview questions
+Which eviction policy would you use? LRU plus a TTL as the default: it bets that recently used items are used again, which fits most traffic, and runs in O(1) with a hash map and a doubly linked list. Use LFU with decay when popularity is stable and long-lived.
+What's wrong with LFU? Old favourites stick around: an item with a huge count from last month stays cached while today's trending item starts at 1 and keeps getting evicted. Aging (decay) shrinks counts over time. It also needs a counter per item and ordering by count.
+What is TTL jitter, and why add it? If many keys are cached at once with the same TTL, they all expire at once and their misses hit the database together, a cache stampede. Adding a small random amount (e.g. 1 h + up to 5 min) spreads the expiries out.
+How do you invalidate a cache that several services keep copies of? Event-driven invalidation: publish a "course 42 changed" event on a queue (often produced by change data capture from the database's change log), and every service that caches it deletes its own copy. The writer doesn't need to know who caches what.
+Describe a race that leaves stale data even when you delete the key on write. A read misses and loads a price of 499, then stalls. An admin sets 399 and deletes the key. The stalled read wakes up and writes 499 into the cache, which stays stale until it expires. Fix it with a TTL safety net, a delayed second delete, or versioned values.

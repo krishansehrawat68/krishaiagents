@@ -1,0 +1,152 @@
+What to build
+Histogram has fixed bounds. quantile(q) returns the bucket upper bound, and mean() is the average.
+RedStats.record(status, ms) tracks requests, errors and latency.
+error_budget_minutes(0.999) is 43.2. burn_rate is error_rate / (1 - slo).
+in_canary(user, percent) is sticky, and a user in at 1% stays in at 5%.
+judge waits for 200 requests, then rolls back on burn 14.4 or more, or p99 over 1.25x the baseline.
+rollout walks 1, 5, 25, 100. Too little traffic rolls back as "not enough data"
+
+
+1. The histogram has one counter per bound plus overflow. 2. The split hashes the user id with SHA-256 into a fixed slot. 3. judge checks in order: enough data, burn rate, then p99, else promote. 4. rollout uses fresh stats per step and stops at the first rollback.
+
+O(requests) for the rollout; each histogram update is O(number of buckets) and each quantile is O(buckets), with fixed memory however many requests arrive.
+metrics.py
+Python
+Copy
+"""RED metrics: rate, errors and a latency histogram, plus SLO math."""
+import math
+from dataclasses import dataclass, field
+ 
+BOUNDS_MS = (50, 100, 250, 500, 1000, 2500, 5000, 10000)
+ 
+ 
+class Histogram:
+    """Counts values into buckets, like a Prometheus histogram."""
+ 
+    def __init__(self, bounds: tuple[float, ...] = BOUNDS_MS) -> None:
+        self.bounds = bounds
+        self.buckets = [0] * (len(bounds) + 1)  # last one is "above every bound"
+        self.total = 0.0
+ 
+    def observe(self, value: float) -> None:
+        for i, bound in enumerate(self.bounds):
+            if value <= bound:
+                self.buckets[i] += 1
+                break
+        else:
+            self.buckets[-1] += 1
+        self.total += value
+ 
+    @property
+    def count(self) -> int:
+        return sum(self.buckets)
+ 
+    def mean(self) -> float:
+        return self.total / self.count if self.count else 0.0
+ 
+    def quantile(self, q: float) -> float:
+        n = self.count
+        if n == 0:
+            return 0.0
+        rank = max(1, math.ceil(q * n))
+        seen = 0
+        for i, c in enumerate(self.buckets):
+            seen += c
+            if seen >= rank:
+                return float(self.bounds[i]) if i < len(self.bounds) else math.inf
+        return math.inf
+ 
+ 
+@dataclass
+class RedStats:
+    requests: int = 0
+    errors: int = 0
+    latency: Histogram = field(default_factory=Histogram)
+ 
+    def record(self, status: int, latency_ms: float) -> None:
+        self.requests += 1
+        if status >= 500:
+            self.errors += 1
+        self.latency.observe(latency_ms)
+ 
+    @property
+    def error_rate(self) -> float:
+        return self.errors / self.requests if self.requests else 0.0
+ 
+ 
+def error_budget_minutes(slo: float, days: int = 30) -> float:
+    return days * 24 * 60 * (1 - slo)
+ 
+ 
+def burn_rate(error_rate: float, slo: float = 0.999) -> float:
+    return error_rate / (1 - slo)
+canary.py
+Python
+Copy
+"""Automated canary analysis and rollout for checkout."""
+import hashlib
+import random
+from dataclasses import dataclass, field
+from typing import Literal
+ 
+from metrics import RedStats, burn_rate
+from traffic import TrafficSource, Version
+ 
+Action = Literal["wait", "promote", "rollback"]
+STEPS = (1, 5, 25, 100)
+ 
+ 
+def in_canary(user_id: str, percent: float) -> bool:
+    # A fixed slot from 0 to 9999 per user: a bigger percent only adds users.
+    slot = int.from_bytes(hashlib.sha256(user_id.encode()).digest()[:8], "big") % 10_000
+    return slot < percent * 100
+ 
+ 
+@dataclass(frozen=True)
+class Verdict:
+    action: Action
+    reason: str
+ 
+ 
+def judge(baseline: RedStats, canary: RedStats, *, slo: float = 0.999, min_requests: int = 200, max_burn: float = 14.4, max_p99_ratio: float = 1.25) -> Verdict:
+    if canary.requests < min_requests:
+        return Verdict("wait", "not enough data")
+    if burn_rate(canary.error_rate, slo) >= max_burn:
+        return Verdict("rollback", "error budget burn")
+    if canary.latency.quantile(0.99) > baseline.latency.quantile(0.99) * max_p99_ratio:
+        return Verdict("rollback", "p99 latency")
+    return Verdict("promote", "healthy")
+ 
+ 
+@dataclass
+class RolloutResult:
+    percent: float
+    rolled_back: bool
+    reason: str
+    history: list[tuple[float, Action]] = field(default_factory=list)
+ 
+ 
+def rollout(stable: Version, new: Version, traffic: TrafficSource, *, seed: int = 0, steps: tuple[float, ...] = STEPS, batch: int = 1000, max_batches: int = 100) -> RolloutResult:
+    rng = random.Random(seed)
+    history: list[tuple[float, Action]] = []
+    for percent in steps:
+        if percent >= 100:
+            return RolloutResult(100, False, "healthy", history)
+        baseline, canary = RedStats(), RedStats()
+        for _ in range(max_batches):
+            for _ in range(batch):
+                user = traffic.next_user()
+                if in_canary(user, percent):
+                    canary.record(*new.handle(rng, percent))
+                else:
+                    baseline.record(*stable.handle(rng, 100 - percent))
+            verdict = judge(baseline, canary)
+            if verdict.action != "wait":
+                break
+        else:
+            history.append((percent, "rollback"))
+            return RolloutResult(0, True, "not enough data", history)
+        history.append((percent, verdict.action))
+        if verdict.action == "rollback":
+            return RolloutResult(0, True, verdict.reason, history)
+    return RolloutResult(100, False, "healthy", history)

@@ -1,0 +1,217 @@
+Design an online judge like LeetCode.com: on Sunday evening the weekly contest on allcsvideos.com starts, and 10,000 students submit solutions to problem one within the same few minutes. Each submission is a stranger's program that you must compile, run against hidden tests and judge in a few seconds, and some of it is hostile: an infinite loop, an attempt to read your test files, a fork bomb. Three hard things at once: running untrusted code safely, absorbing a huge burst, and judging everyone fairly.
+
+Key idea
+Treat every submission as hostile, accept fast, judge later, and be fair. Isolate code in layers (container or micro VM, no network, read-only filesystem, seccomp, cgroups, time limits) and throw the sandbox away. Return 202 at once and judge behind a queue with idempotent workers that autoscale on queue depth. Measure CPU time on identical machines, and rank by solved count, then penalty, in a Redis sorted set.
+
+Requirements
+Scope questions
+Question	Answer	What it tells you
+Which languages?	C++, Java, Python, JavaScript, Go	one image (compiler or runtime) per language
+Run, or submit?	Run: sample tests you can see. Submit: hidden tests	two paths
+How fast is a verdict?	a few seconds, normally: students are waiting on that screen	async, verdict in seconds
+What scale?	~1 million submissions/day; contest peak 10,000/minute in the first few minutes	size for the contest peak
+Contests?	weekly, with a live leaderboard	a live, ranked board
+Security?	the big one: user code is untrusted; assume some is malicious	isolation is paramount
+Plagiarism?	out of scope for now; a follow-up	later
+The shape: run strangers' code safely, absorb contest bursts, and return fair verdicts in seconds.
+
+Functional
+Browse problems: the statement, the limits and the examples.
+Submit code in one of 5 languages.
+Judge it on the hidden tests and return a verdict, plus the runtime and memory used.
+Five verdicts: Accepted, Wrong Answer, Time Limit Exceeded, Runtime Error, Compilation Error.
+See your submission history.
+Join contests with a live leaderboard.
+Non-functional
+Security and isolation first: user code must never escape, or slow down anyone else.
+Fairness: the same code gets the same time on every run, so verdicts are consistent.
+Low latency: a verdict within a few seconds.
+High availability, especially during a contest, when everyone is watching.
+Scalability: absorb sudden bursts.
+Durability: a submission is never lost, even if a judge machine fails.
+Estimation
+Assumptions: 1 M submissions/day, contest peak 10,000/min, ≤ 50 tests per problem with a 2 s limit each, 4 sandboxes per machine.
+
+Quantity	How	Result
+Average	1 M ÷ 86,400 s	≈ 12 / s
+Contest peak	10,000 ÷ 60 s	≈ 167 / s, ≈ 14 × the average: size for this
+Per submission	compile + up to 50 tests (most finish each test in ms)	2-5 s, plan on 3
+In flight	167 / s × 3 s	≈ 500 sandboxes at once
+Judge machines	500 ÷ 4 sandboxes each	≈ 125, plus headroom
+Code	5 KB × 1 M / day	5 GB / day, < 2 TB / year
+Test data	50 MB × 3,000 problems	≤ 150 GB, in object storage
+Storage is easy. The hard part is compute: hundreds of sandboxes, ready in seconds, right at the contest start.
+
+API
+Method	Endpoint	Purpose
+GET	/problems/{id}	statement, limits and sample tests (never the hidden ones). Public and easy to cache
+POST	/submissions	problem ID, language, code, optional contest ID. Returns 202 Accepted with a submissionId, not the verdict
+GET	/submissions/{id}	poll for the status (QUEUED → RUNNING → verdict); your own submissions only. Or push via WebSocket / SSE (module 3, lesson 6)
+POST	/run	judge on the sample tests or your own input. Same pipeline, lower priority
+GET	/contests/{id}/leaderboard	the ranks, one page at a time
+Submit is asynchronous: judging takes seconds, so you don't hold a connection open while code runs.
+
+Data model
+Relational tables
+Table	Columns	Notes
+problems	id, statement, time_limit (2 s), memory_limit (256 MB), tests_key → object storage	-
+submissions	id, user_id, problem_id, language, code_key → object storage, status, verdict, runtime_ms, memory_kb, created_at	grows fast: shard by user_id
+contests	id, start_at, end_at, problem_ids	-
+contest_scores	contest_id, user_id, solved, penalty	-
+Status moves one way only: QUEUED → RUNNING → DONE + verdict. Only the judge moves it.
+Big blobs (object storage)
+Test bundles: tests/two-sum/v4.zip. Code: code/{submissionId}.
+Live leaderboard (Redis sorted set)
+Key lb:{contestId}, member user_id, like the Top-K problem (module 14, problem 2).
+High-level design
+API gateway: auth and rate limits.
+Submission service: saves the code and a QUEUED row, publishes a job.
+Job queues (Kafka or SQS): contest jobs get their own high-priority queue, like urgent alerts in the notification system.
+Judge workers: fetch code and tests, run them in a sandbox, compare output.
+Submission DB, object storage (code, test bundles), Redis (leaderboard), and a notifier (WebSocket / SSE).
+text
+Copy
+Student → API gateway → Submission svc → Queue → Judge workers
+            (auth, rate limit)  (save, 202)          (sandbox)
+Judge workers → Submission DB → Notifier (SSE) → Browser
+Judge workers → Redis leaderboard (contests)
+One submission, end to end
+
+1
+Priya clicks Submit. The API gateway checks her login and rate limit.
+2
+The submission service saves her code and a row with status QUEUED.
+3
+It publishes a job to the queue and answers 202 with the submission ID: milliseconds.
+4
+A judge worker pulls the job and fetches the code and test cases (usually already cached on the machine).
+5
+It compiles, runs the code in a sandbox against each test, and compares the output.
+6
+The verdict (Accepted, 84 ms) is written to the submission DB; a notifier pushes it to Priya's browser, and in a contest the leaderboard is updated.
+The split: the fast path just accepts the work. The slow, risky part runs behind a queue, on machines you can scale and throw away.
+
+Deep dive: The sandbox
+The most important part of the design: you're running strangers' code on your machines. No single wall stops everything, so use defense in depth (the security lesson, module 13, lesson 3).
+
+What hostile code tries	Stopped by
+An infinite loop (while (true) {})	layer 5: time limit
+A fork bomb (while (true) fork();)	layer 4: cgroups
+Reading the hidden test answers or secrets (open("/judge/tests"))	layers 1 + 2
+Network calls, to leak data or attack someone	layer 2: no network
+Grabbing all the memory	layer 4: cgroups
+Quietly mining crypto	layer 5: CPU limit
+The five layers:
+
+1
+Isolation: each submission runs in its own fresh container, or better, a micro VM. gVisor gives a container its own kernel in user space; Firecracker boots a tiny VM in about 125 ms and powers AWS Lambda.
+2
+No network at all, and a read-only filesystem, except one small temporary folder (/tmp).
+3
+seccomp filters: only the system calls the program needs. Anything else, and it's killed.
+4
+cgroups limit the CPU, the memory and the number of processes: that stops the fork bomb and the memory hog.
+5
+A non-root user with a CPU time limit and a wall-clock limit: the infinite loop hits the limit and gets Time Limit Exceeded.
+After each run, kill everything and throw the sandbox away. Nothing survives to the next submission.
+
+Deep dive: Judging and verdicts
+1
+Compile. If it fails: Compilation Error, stop. Each language has a ready-made image with its compiler, kept warm; if the same code is judged again, reuse the compiled program, keyed by hash(code).
+2
+Run each test with the time and memory limits (2 s, 256 MB).
+3
+Compare with the expected answer: usually an exact match after trimming whitespace (a trailing space still matches).
+- Special checkers (per problem): floating-point answers pass within a small error like 10⁻⁶; if many answers are valid, a checker program verifies yours.
+4
+Stop at the first failure: tests 1-6 pass, test 7 fails → Wrong Answer on test 7; the other 43 never run.
+Outcome	Verdict
+compile fails	Compilation Error
+the program fails with an error	Runtime Error
+runs too long	Time Limit Exceeded
+wrong output	Wrong Answer
+every test passes	Accepted
+Fairness:
+
+Wall-clock time depends on what else the machine is doing, so measure CPU time: only the time your program actually ran.
+Use the same machine type everywhere, give each sandbox its own CPU core, and on a close call re-run and take the best time.
+Many judges give Java and Python extra time, because they start and run slower.
+Deep dive: The queue and scaling workers
+Competing consumers: each job goes to one free worker; add workers and throughput grows.
+At-least-once delivery: a worker can fail after judging but before it acknowledges, so the job comes again.
+Idempotent judging, keyed by the submission ID: the write only applies if the verdict isn't final yet (the UPDATE ... AND status <> 'DONE' in the Code tab). Already final → drop the duplicate. No double score.
+A hung worker: a visibility timeout of, say, 60 seconds makes the job visible again for another worker.
+After 3 failed tries, the job moves to a dead letter queue (DLQ) for engineers. Only for infrastructure failures: Wrong Answer or TLE are normal results and never go to the DLQ.
+Autoscale on queue depth, not CPU: more jobs waiting → more workers (the HPA, driven by a queue metric).
+Pre-warm: new machines take a minute or two to start, so before each contest scale up to the full 125 machines, 15 minutes early.
+Deep dive: The contest burst
+At the start, 10,000 students submit within a minute. Without care, they'd swamp everyone else too.
+
+Bulkheads: contests get their own queue and own pool of workers (high priority), so a flood in one can't sink the other. Practice submissions flow on their own pool; Run requests get the lowest priority on a small, spare pool.
+Rate limit each user: e.g. 1 submission every 10 seconds in a contest (too soon → 429), with the rate limiter from module 11.
+Backpressure, not failure: if the queue still grows, accept the submission and show its place in line: "Queued, position 412, about 20 s". A student waits calmly for that; an error page makes them submit again and makes things worse.
+Penalty counts from the submit time, not the judge time, so waiting in the queue costs you nothing.
+Deep dive: Getting the verdict back
+Polling	Push (WebSocket or SSE)
+How	the page asks every 1 s: done yet?	the server sends the verdict the moment it's ready
+Pro	simple, works through any proxy	instant; can stream progress ("running test 12 of 50")
+Con	at a contest peak, 500 in flight × 1/s = 500 requests/s, mostly "not yet"	thousands of open connections, plus pub-sub so the right server finds the right browser
+Server-sent events fit well: updates flow one way, server → browser.
+Pick: push by default (SSE), with polling as a fallback. If the connection drops, the page polls until the verdict arrives.
+Deep dive: The contest leaderboard
+Ranking rule: more problems solved ranks higher; ties are broken by penalty, lower is better.
+Penalty = minutes from the contest start to each accepted solve, plus e.g. 5 minutes per wrong try before it.
+Rank	Student	Solved	Penalty	Score
+1	Asha	3	95	3,000,000 − 95
+2	Ravi	3	120	3,000,000 − 120
+Redis sorted set, one per contest. Two numbers become one score: solved × 1,000,000 − penalty. Bigger is better, so Asha (less penalty) comes first.
+On each Accepted verdict, update one member's score (ZADD). ZREVRANGE gives the top page; ZREVRANK gives your own rank, in O(log N).
+50,000 players fit easily in one set. The board is read far more than written, so cache the top page for 1-2 seconds.
+Freeze the board: many contests freeze the public board in the last hour, as ICPC does. Scores keep updating in private; the final ranks are revealed at the end.
+Deep dive: Test data
+Each problem's hidden tests are a bundle in object storage, up to 50 MB, and versioned (never edited in place).
+A setter fixes a test → publishes v4. The problem row points to v4, and each submission records the version it was judged on.
+Workers cache bundles on local disk, keyed by problem + version: a miss downloads once. In a contest, the same few problems hit the cache almost every time.
+Because the key includes the version, a new version is simply a new key: nothing stale, no invalidation to manage.
+Pre-load a contest's bundles onto every worker before it starts.
+Hidden stays hidden: tests never leave your servers. The client sees only sample tests; a failure shows the test number, never the test data.
+Problem pages are the opposite: public and read-heavy, so they're cached in a CDN and in Redis (module 5).
+Scaling and bottlenecks
+#	Bottleneck	Problem	Fix
+1	Contest-start capacity	thousands of jobs arrive at once	pre-warm the pool, a separate contest queue, show the queue position
+2	Sandbox cold starts	booting a sandbox per run adds delay	a warm pool per language, fast-booting micro VMs
+3	Noisy neighbours	busy neighbours skew the timing	one core per sandbox, don't overpack machines, measure CPU time
+4	Status-update writes	every progress step is a write	write only the key changes; stream progress through pub-sub, not the database
+5	Leaderboard hot key	everyone reads the same board	cache the top page briefly, serve ranks from read replicas
+Trade-offs
+Decision	Choice	Why	Alternative
+Isolation	Hardened containers or micro VMs, kept warm	micro VMs (Firecracker) give each run its own kernel: much safer, for a little more startup time and memory	plain containers start fastest but share the host kernel (one kernel bug could let code escape); language-level sandboxes are lightest but only as safe as the runtime
+Sync or async judging	Async + a queue	absorbs bursts and scales out (needs push or polling)	sync: simpler, but holds a connection for seconds and breaks under a burst
+Polling or push	Push (SSE / WebSocket), polling as fallback	instant, with live progress	polling: simple and works through any proxy, but wasteful
+Timing or throughput	Fair, repeatable verdicts	give up a little throughput	more sandboxes per machine: more throughput, noisier timing
+Follow-up questions
+How do you catch plagiarism? After the contest, compare submissions in batches with code-similarity tools like MOSS. They compare fingerprints of the code's tokens, so renamed variables don't hide a copy. A human reviews the matches.
+How does Run with custom input work? Same sandbox, the user's own input, no expected output. Lower priority, a tighter rate limit, and the output is simply shown back.
+Editorials and discussions? A separate, ordinary content service: read-heavy, cached, and hidden during a contest.
+Interactive problems? The judge runs an interactor program next to the solution, connected by pipes. They talk in turns, and the interactor decides the verdict.
+Contests across regions? Judge in the nearest region, but keep one global leaderboard and one contest clock. Stamp the submit time at the edge, so distance costs no one any penalty.
+Final design
+text
+Copy
+Students → API gateway (login, rate limit: 1 submission / 10 s)
+  → Submission svc: store code, QUEUED row, 202 at once
+  → Queues: contest (high) · practice · run (lowest)
+  → Judge workers (autoscaled on queue depth)
+      fresh, locked-down sandbox · test bundles cached locally
+  → Submission DB (sharded by user) → SSE (+ poll fallback)
+  → Redis leaderboard
+1
+Students reach the API gateway (login, rate limits).
+2
+The submission service stores the code, writes a QUEUED row, and answers 202 right away.
+3
+Jobs flow through separate contest, practice and run queues.
+4
+Autoscaled judge workers run each job in a fresh, locked-down sandbox, with test bundles cached locally.
+5
+Verdicts go to the submission DB, then to the browser through server-sent events, and to the Redis leaderboard.

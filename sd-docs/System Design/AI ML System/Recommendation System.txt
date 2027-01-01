@@ -1,0 +1,275 @@
+Design the Recommended for you row on allcsvideos.com, plus Up next, Similar lessons and a weekly email. Asha in Mumbai just finished Kafka Deep Dive, and the row already suggests Stream Processing, Exactly-Once Delivery and Event Sourcing. Now multiply Asha: 20 million students, 5 million a day, 50,000 lessons, a different list for each student in under 200 ms. This is the last problem of Level 4, and it puts module 21's pieces together end to end.
+
+Key idea
+Recommend with a funnel: many cheap candidate sources, one careful ranking model, then rules: 50,000 → 500 → 50 → 10. Split the work by speed (heavy work offline, fresh signals nearline, a fast online path with a cache and a fallback), and optimize for completed lessons, not clicks.
+
+What you reuse
+From	Piece	Used for
+M21 · L01	Embeddings + ANN search (HNSW)	candidates
+M21 · L03	Feature stores, the ranking funnel	ranking, high-level design
+M13 · L04	A/B tests + canary	evaluation
+M08 · L02	Kafka, the event log	data model
+M12 · L04	Batch + streaming (Spark, Flink)	freshness
+M20 · L01	Warehouse + data lake	the training data
+M14 · P02	Top-K trending (heavy hitters)	candidates
+M05 · L03	Caching + TTL	per-student lists, latency
+Requirements
+Scope questions
+You recommend lessons on four surfaces: the home page row, Up next after a lesson, Similar lessons on each lesson page, and a weekly email. One recommender serves all four.
+
+Question	Answer	What it tells you
+What scale?	20 million students, 5 million daily, 50,000 lessons (illustrative)	millions of per-student lists
+How fast?	the home page row in under 200 ms, or the whole page feels slow	a tight latency budget
+How fresh?	if Asha finishes a lesson, her next page load minutes later reflects it	streaming signals
+New students? New lessons?	both must work from day one: cold start	answers without any history
+Optimize for what?	completed lessons + satisfaction, not just clicks	the label is completion, not clicks
+Explain the picks?	yes: "because you watched Kafka Deep Dive"	a reason with every item
+A catchy title that nobody finishes is a failure. In short: personal, fast, fresh, ready on day one, aimed at learning.
+
+Functional
+1
+A personalized, ranked list for each surface.
+2
+Similar lessons for any lesson.
+3
+Log every impression, click, watch and completion.
+4
+Handle cold start for new students and new lessons.
+5
+Business rules: no lessons she already completed, some diversity, room for fresh content.
+Non-functional
+Low latency: under 200 ms for the home page row.
+Scalability: millions of students, 1,000 requests/s at peak.
+Freshness: react to new activity within minutes.
+Reliability: if a model fails, fall back to a popular list. Never show an empty row.
+Experimentation: every change ships behind an A/B test.
+Privacy: respect opt-outs, never use sensitive personal attributes.
+Estimation
+Assumptions (illustrative): 5 M daily users, 4 home page loads a day, 50 events a day each, 100 B per event, 2 KB of features per user, 256 floats per embedding.
+
+Quantity	How	Result
+Requests	5 M × 4 loads	20 M / day
+Average	20 M ÷ 86,400	≈ 230 / s; peaks ≈ 4 × → plan for 1,000 / s
+Events	5 M × 50 (impressions, clicks, watches)	250 M / day ≈ 2,900 / s
+Event data	250 M × 100 B	25 GB / day ≈ 9 TB / year of training data
+Online features	20 M × 2 KB	40 GB: a small in-memory cluster
+Lesson embeddings	50,000 × 256 × 4 B	≈ 51 MB: fits in memory on every server
+Nightly lists	20 M × 100 lesson IDs × 8 B	16 GB
+Ranking work	1,000 / s × 500 candidates	500,000 model scores / s at peak
+Small data, big work per request. The funnel (50,000 → 500 → 50 → 10) is what keeps it affordable.
+
+API
+Method	Endpoint	Purpose
+GET	/v1/recommendations?user_id=…&surface=home&limit=20	The main one. Returns a ranked list; each item has a lessonId, a score and a reason
+GET	/v1/lessons/{id}/similar	Similar lessons for each lesson page. The same for everyone, so it caches well
+POST	/v1/events	Impressions, clicks, watches, completions, each with lessonId, position and ts
+The reason is what the page shows: "because you watched Kafka Deep Dive".
+Batched events: clients send them every few seconds, so thousands of tiny requests become a few larger ones.
+Log the position (slot 1, slot 2, slot 3...). It is how you correct for position bias later.
+A request ID (r-77f3) comes with each list, and every event carries it back, so you know which model produced the click.
+Data model
+Five kinds of data, each in the store that suits it.
+
+Data	Store	Contents and use
+Events	append-only: app → Kafka → data lake (module 20)	user, lesson, type, position, surface, request_id, ts. The training data: an impression with no click is a negative, a completion a strong positive
+Features	the feature store (lesson 3)	offline store: full history + timestamps, for training. Online store: latest values only, for serving in a few ms. One definition fills both
+Embeddings	ANN index, HNSW (lesson 1)	one vector per lesson and per user, 256 floats each; lesson vectors sit in the index
+Precomputed lists	KV store	user_id → [≈ 100 lesson IDs], rebuilt every night. One lookup per request
+Bookkeeping	model registry + experiments	every trained model version; which student is in which A/B group
+High-level design
+Three layers, running at three speeds:
+
+Layer	Speed	Work
+Online	milliseconds, per request	cache, candidates, merge + filter, ranking, re-ranking
+Nearline	seconds	a stream job updates recent-activity features
+Offline	hours, usually nightly	training, the ANN index, nightly candidate lists
+text
+Copy
+ONLINE (milliseconds)
+  Asha → Rec service → Candidates (≈ 500) → Merge + filter
+       → Ranking (model server) → Re-rank (final 10)
+  uses: Cache · ANN index · KV lists · Bloom filter
+        · Online features (latest values)
+NEARLINE (seconds)
+  Kafka (every event) → Stream job → Online features
+OFFLINE (hours)
+  Kafka → Data lake → Training (two-tower + ranker)
+        → Model registry
+  Batch jobs → ANN index (lesson vectors) + KV lists
+Data path (offline and nearline)
+
+1
+Every impression, click and watch from Asha's app goes into Kafka (module 8).
+2
+Kafka feeds the data lake: the history you train on.
+3
+Offline, training pipelines read the lake and train two models: a two-tower retrieval model and a ranking model. Each version goes into the model registry.
+4
+A batch job runs the lesson tower over all 50,000 lessons and builds the ANN index. The same job computes a candidate list for every student every night and writes it to a KV store.
+5
+Nearline, a stream job reads Kafka and updates recent-activity features in the online feature store within seconds. That is the batch + streaming split from module 12.
+Request path (Asha opens the home page)
+
+1
+The recommendation service checks its cache first.
+2
+On a miss, candidate generation pulls about 500 of the 50,000 lessons from several sources: her user vector's nearest neighbours, her nightly list, co-watched lessons and trending.
+3
+Merge and filter: drop duplicates, completed lessons, and ones she has already seen too often, with a Bloom filter (module 14).
+4
+Ranking fetches features for those candidates from the online store, and the model server scores them. The top 50 move on.
+5
+Re-ranking applies diversity and business rules and picks the final 10.
+6
+The list goes back to Asha and is cached for a few minutes. Her impressions are logged, which closes the loop.
+Heavy work offline, light work online.
+
+Deep dive: Candidate generation
+Its job is recall: don't miss the good lessons, and do it cheaply.
+
+#	Source	How	Quota
+1	Embeddings (two-tower + ANN)	user tower turns Asha's history into a vector, lesson tower turns each lesson into one, in the same space (close = relevant). HNSW returns the 200 closest in a few ms	≤ 200
+2	Co-watch (item-to-item collaborative filtering)	students who watched Kafka Deep Dive also watched Stream Processing. A nightly Spark job counts co-watches and keeps the top 50 neighbours of each lesson	≤ 100
+3	Content-based	same topics and tags as the lessons she likes	≤ 80
+4	Trending	heavy hitters (module 14): popular this week, overall and in her topics	≤ 70
+5	Recency	continue watching: started but not finished	≤ 50
+Merge with a quota per source: 200 + 100 + 80 + 70 + 50 = 500 candidates. Quotas mean no single source can crowd out the others, and a new source is easy to add.
+
+Deep dive: The ranking model
+Now precision matters: put the best lessons at the top. For each candidate the model predicts P(click), P(complete) and the expected watch time.
+
+Feature group	Examples
+User	her history, her topics, her completion rate
+Lesson	popularity, rating, length, how often others finish it
+Context	time of day, device
+Cross	how many lessons she finished in this topic
+Then one score (illustrative weights, tuned with A/B tests):
+
+score = 0.3 × P(click) + 0.7 × P(complete)
+
+Lesson	P(click)	P(complete)	Score
+Stream Processing	0.4	0.6	0.3 × 0.4 + 0.7 × 0.6 = 0.54
+A flashy lesson	0.8	0.1	0.3 × 0.8 + 0.7 × 0.1 = 0.31
+Weighting completion stops clickbait from winning.
+
+The model, often gradient-boosted trees or a deep network, runs on a model server and scores all 500 in one batch in about 30 ms.
+Its features come from the feature store, so training and serving see exactly the same values (lesson 3).
+Deep dive: Re-ranking
+The ranker scores each lesson alone. Re-ranking looks at the list as a whole. These are rules, not model outputs: easy to explain, easy to change, and each one A/B tested.
+
+Diversity: cap each topic, say ≤ 3 per topic in the top 10.
+Freshness: a small boost for new lessons, so good new content gets seen.
+Hard filters: remove completed, "not interested", blocked or unpublished lessons.
+Fairness: new instructors like Meera get some exposure, not only the famous ones.
+Exploration: reserve a slot or two for lessons the model is unsure about, so it keeps learning.
+#	Ranker order	After re-ranking
+1	Kafka Streams	Kafka Streams
+2	Kafka Connect	Stream Processing
+3	Kafka Security	Kafka Connect
+4	Stream Processing	Event Sourcing
+5	Kafka Tuning	Rate Limiting in Practice (new)
+6	Kafka Internals	Kafka Security
+7	Event Sourcing	CQRS
+8	Schema Registry	Flink Windows
+9	Kafka Operations	Exactly-Once Delivery
+10	CQRS	Consistent Hashing (explore)
+Pure scores gave Asha seven Kafka lessons. After re-ranking there are three.
+
+Deep dive: Cold start
+No history means no user vector and no co-watches.
+
+A new student: Lukas signs up in Frankfurt. Onboarding asks him to pick a few topics, like databases and networking.
+
+1
+Until he has history, show popular and trending lessons in those topics, plus content-based matches.
+2
+After a handful of watches, his user vector is good enough and the normal pipeline takes over.
+A new lesson: Meera publishes Rate Limiting in Practice. Nobody has watched it, so collaborative filtering can't see it.
+
+1
+Embed its content right away: the title, the description and the transcript (lessons 1 and 2). It lands next to similar lessons (Token Bucket, Circuit Breakers) immediately.
+2
+Give it exploration slots: show it to 5% of matching students and watch how they respond.
+That is a multi-armed bandit: mostly exploit what works, explore a little, and shift traffic to lessons that prove themselves.
+
+Deep dive: Freshness
+Asha finishes Kafka Deep Dive at 9 PM. Her nightly list was built before that.
+
+1
+The completion event flows through Kafka to the stream job.
+2
+The stream job updates her recent-activity features within seconds.
+3
+5 minutes later she reloads the home page: Kafka Deep Dive is gone, and Stream Processing moves up.
+Session signals matter: the last few lessons tonight say more about her intent than her whole history. Two ways to use them:
+
+Recompute her user vector online from recent watches.
+Use her last few lessons as extra queries to the vector index.
+This mixes batch and online inference (lesson 3): a nightly list for breadth, plus fresh candidates and online ranking for this moment. Precomputed is cheap but out of date; online is fresh but costs work per request. You use both.
+
+Deep dive: Serving latency
+The page has 200 ms in total, and the recommendation service gets about 100 ms of it.
+
+Stage	Time
+Candidate sources, in parallel	15 ms
+Filtering	3 ms
+Feature fetch, in parallel batches	10 ms
+Ranking	30 ms
+Re-ranking	5 ms
+Total	63 ms, with headroom for slow moments
+Precompute the heavy parts: embeddings, the index and the nightly lists are ready before any request arrives.
+Cache each student's final list with a short TTL, a few minutes (module 5). A reload is then one lookup.
+Drop that entry when she completes a lesson, so the row never shows what she just finished.
+Always have a fallback (module 11): ranking model times out → serve the candidates in a simple order. More fails → serve a precomputed popular list.
+Tip
+Timeouts and graceful degradation: a slightly worse row beats an empty one.
+
+Deep dive: Evaluation and feedback loops
+Offline first, on held-out history:
+
+Recall@K: of the lessons she really watched next, how many were in your top K?
+NDCG: also rewards putting them near the top. Both compare models before launch.
+Online: offline wins don't guarantee online wins, so every new model ships as an A/B test (module 13): a slice of students gets model B.
+
+The main metric is lesson completion rate: say A completes 31% and B 33%.
+Guardrails like latency and unsubscribes must not get worse.
+Biases to watch:
+
+Feedback loops: the model learns only from what it showed.
+Position bias: slot 1 gets clicks just for being first. Log positions and correct for them in training: a click in slot 8 counts for more, because fewer people look that far down.
+Popularity bias makes popular lessons more popular. Filter bubbles keep Asha in Kafka forever. Exploration and diversity push back.
+Monitor it like any service (module 13): click and completion rates, feature distributions, and drift alerts that trigger retraining.
+
+Deep dive: Privacy and control
+Control	What happens
+Personalization off	popular and topic-based rows instead, no history used
+Not interested	hides the lesson and down-weights its topic; also a valuable negative training signal
+Explanations	each item carries its reason ("because you watched Kafka Deep Dive"): builds trust, makes bad picks easy to spot
+Retention	raw events for a limited time, say 13 months, then aggregate or delete. Honor deletion requests in the lake and the feature store too
+No sensitive attributes	never health, religion or exact location as features
+Scaling and bottlenecks
+#	Bottleneck	Problem	Fix
+1	Ranking cost	500,000 scores/s at peak	cap the candidates, score in batches, add model server replicas
+2	Feature store lookups	hundreds of lessons' features per request	shard the online store (module 7), keep lesson features in local memory
+3	Training data growth	about 9 TB a year, and growing	sample the negatives, keep a rolling window, train incrementally
+4	Hot new lessons	a viral lesson lands in millions of lists at once	replicate its features, shard its counters
+5	Multi-region	Lukas in Frankfurt should be served from Europe	replicate the models, the index and the online features to every region; training stays central
+Trade-offs
+Decision	Choice	Why	Alternative
+Precomputed or real-time?	Mix: batch candidates, online ranking	cheap breadth plus a fresh answer for this moment	precomputed only: cheap but out of date. Real-time only: fresh but work per request
+Simple heuristics or deep models?	Start with popular-in-topic and co-watch	strong baselines	deep models: more accurate, add them when the data and the team are ready
+Accuracy or diversity?	Accuracy + a little diversity	keeps students learning longer	pure accuracy: the list can be narrow and boring
+Exploitation or exploration?	A few % of slots for exploration	exploit for today's numbers, explore for tomorrow's	pure exploitation: the model stops learning
+Follow-up questions
+How do recommendations work in emails and notifications? As a weekly batch job: rank lessons per student and hand them to the notification system (module 8), with frequency caps.
+What about personalized search? Retrieve by relevance to the query first, then re-rank with the same features and ranking model, blending in personal signals.
+Could an LLM write the explanations? Yes, with the patterns from lesson 2: generate a short, friendly reason from her history. Cache it and keep a template as a fallback.
+How do you balance several business goals? Multi-objective ranking: weigh completion, satisfaction and fairness, with guardrail metrics in every A/B test.
+What if you add sponsored lessons, like ads? Blend them into fixed, labelled slots with the ad click tracking from module 20, problem 3. Keep a relevance bar, so ads never ruin the row.
+In the real world
+Company	Publicly described
+YouTube (2016)	"Deep Neural Networks for YouTube Recommendations": two stages, candidate generation → ranking
+Netflix	personalizes almost everything: which rows appear on the home page, their order, even the artwork for each title
+Amazon (2003)	item-to-item collaborative filtering ("bought this, also bought"), computed offline, scaled to a huge catalog
+Different products, same shape: cheap candidates, careful ranking, constant experiments.
+

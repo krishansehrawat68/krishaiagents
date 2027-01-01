@@ -1,0 +1,17 @@
+Never start with boxes: requirements and estimates decide the design.
+Seven steps: requirements → estimation → API design → data model → high-level design → deep dive → wrap-up.
+Clock (45 min): 5 + 5 + 5 + 5 = 20 min to understand the problem, 10 + 10 = 20 min of real design, 5 min wrap-up.
+Shortener numbers: 1M links/day, 86,400 ≈ 100,000 s/day → ≈ 10 writes/s, 100 : 1 → ≈ 1,000 reads/s, 500 B/link → 500 MB/day, ≈ 180 GB/year, ≈ 1 TB in 5 years, ≈ 0.5 MB/s. Read-heavy and small → cache first.
+API: POST /shorten → 201 Created. GET /{code} → 302 Found. Every feature → an endpoint.
+Codes: hashing collides. Counter + base 62 gives 62⁷ ≈ 3.5 trillion codes with no collisions, and reserving blocks of 1,000 removes the counter bottleneck.
+Wrap-up: trade-offs, failure points, monitoring, future improvements.
+Mistakes: designing before asking, over-engineering, ignoring trade-offs, silence. The framework is a default plan, not a script.
+Note
+That completes Module 1. Up next: Numbers Every Engineer Should Know (Module 2, Lesson 1), the start of back-of-the-envelope estimation.
+
+Interview questions
+How do you structure a system design interview? Seven steps: requirements, estimation, API design, data model, high-level design, deep dive and wrap-up. About 5 minutes each, except 10 each for the high-level design and the deep dive, in 45 minutes total.
+Why ask clarifying questions before drawing? The answers (like 1 million new links a day, links never expire) set the scale and scope. Without them you build a design that is too big in some places and missing pieces in others.
+How would you generate unique short codes? Hashing the long URL and keeping 7 characters can collide, so every write needs a check. A counter written in base 62 never collides (62⁷ ≈ 3.5 trillion codes), and having each app server reserve blocks of 1,000 numbers stops the counter from being a bottleneck.
+What goes in a wrap-up? The trade-offs (a cached deleted link may work for a few seconds), the failure points (a database down means no new links, so add a standby replica), monitoring (redirect latency, error rate, cache hit rate) and future improvements.
+What if the interviewer says to skip a step? Follow their lead. The framework is a default plan, not a script: touch every step, but stretch or shrink each one to fit the problem.

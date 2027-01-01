@@ -1,0 +1,186 @@
+A page of 100 tiny files should arrive in about 40 ms, yet over HTTP/1.1 it takes about 2 seconds. The problem isn't bandwidth: it's how the files are requested. This lesson walks through HTTP/1.0 → 1.1 → 2 → 3, the head-of-line blocking each one fights, and then HTTPS and TLS: certificates, key exchange, handshake round trips and TLS termination.
+
+Key idea
+HTTP/1.1 sends one request at a time per connection, so browsers open 6 connections and a slow response still blocks what's queued behind it. HTTP/2 multiplexes binary frames on one TCP connection, but one lost packet stalls every stream. HTTP/3 moves to QUIC over UDP: independent streams, a 1 round trip setup and connection migration. HTTPS = HTTP over TLS: encryption, integrity and authentication, with certificates chained to a trusted root and a fresh session key. TLS 1.3 needs one round trip.
+
+The hook: 500 KB in 2 seconds
+Value
+the page	1 HTML file + 100 small files (icons, images, scripts, style sheets)
+each file	≈ 5 KB
+all together	500 KB
+on a 100 Mbps link	should arrive in ≈ 40 ms
+actual load time over HTTP/1.1	≈ 2 s
+Bandwidth isn't the problem. Something about how the files are requested is.
+
+Intuition: trucks on a road
+A connection is a road between browser and server, and every file is a delivery truck.
+
+Version	The road	Effect
+HTTP/1.1	one truck per road: the next can't leave until the one in front arrives	a slow truck → everyone behind waits. So browsers build a few roads side by side, still only a few trucks at once
+HTTP/2	one road, boxes mixed: every delivery cut into small boxes, travelling together	nothing waits behind a slow delivery. But boxes must be unloaded in exactly the order sent, so one lost box → everything stops, even for other deliveries
+HTTP/3	boxes, but each delivery keeps its own order	a lost box delays only its own delivery
+HTTP basics: a refresher
+The request starts with a method: GET reads, POST creates, PUT replaces, DELETE removes. Then headers: name and value pairs like the host, the accepted content type and cookies (full request in the Code tab).
+
+Two properties matter here:
+
+Text-based: in HTTP/1.1, every request is plain, human-readable text. Easy to read and debug, but bulky: long headers like User-Agent and Cookie are resent with every request.
+Stateless: each request stands on its own, and the server doesn't remember the last one. That's why the cookie travels every time: it's how the server recognizes you. And because no server has to remember you, any server can handle any request, which makes scaling easy.
+HTTP/1.0 and HTTP/1.1
+Version	Year	Connections
+HTTP/1.0	1996	a brand-new TCP connection for every request, so every file pays a fresh handshake (a full round trip) first
+HTTP/1.1	1997	persistent connections: the connection stays open and the next request reuses it (the keep-alive from Module 1)
+But on one HTTP/1.1 connection, requests still go one at a time: send → wait for the whole response → send the next.
+
+Pipelining (HTTP/1.1, rarely used): send several requests without waiting. But responses must come back in the same order, so one slow response still held up all the others. Some proxies handled it badly, so browsers turned it off.
+The real workaround: browsers open up to 6 connections per host and use them in parallel.
+Watching the page load over HTTP/1.1
+1
+Six connections, six lanes, 100 files in the queue.
+2
+Each lane sends a request, waits for the response to come all the way back, then takes the next file.
+3
+One response is slow (a big photo, or the server takes a while to build it). That lane is stuck, so the file queued on it just waits. This is head-of-line blocking at the HTTP level.
+The hook explained:
+
+text
+Copy
+100 files ÷ 6 at a time   ≈ 17 rounds
+17 × 100 ms round trip    ≈ 1.7 s
++ setting up 6 connections ≈ 2 s   (mostly waiting)
+The hacks developers used: bundling many files into one, image sprites (many icons packed into one image), and domain sharding (spreading files across extra domain names to get more connections).
+
+HTTP/2 (2015)
+HTTP/2 grew out of SPDY, an experiment by Google. The methods, headers and status codes stay the same. What changes is how they travel.
+
+1
+One TCP connection to the site, instead of six. Inside it, each request and its response form a stream with its own stream number.
+2
+Binary framing: every message is cut into small binary frames, each labeled with its stream number. Frames from many streams are interleaved on one connection, and the receiver reassembles each stream by its label: multiplexing.
+- A slow response blocks no one: stream 1 is slow, so its frames come rarely, and the others keep flowing.
+- The browser sends all 100 requests at once on one connection. No queue, no six-connection limit.
+3
+Header compression (HPACK): both sides keep a table of headers already seen. The first time, a header (user-agent: Mozilla (Mac…), cookie: session=abc…) is sent in full and added to the table. After that, it's sent as a short index number, like 62 or 63. A cookie of hundreds of bytes shrinks to a byte or two.
+4
+Server push: the server could send files the browser hadn't asked for yet (like style.css along with index.html). In practice it often pushed files already in the browser's cache, wasting bandwidth. Chrome removed it in 2022, and a lighter hint called 103 Early Hints has mostly replaced it.
+HTTP/2's hidden problem: TCP head-of-line blocking
+Remember Lesson 1: TCP delivers bytes strictly in order. To TCP, the connection is one ordered line of bytes. It has no idea about streams.
+
+1
+One packet, carrying a frame for stream 3, is lost.
+2
+TCP holds back everything after it. Frames for streams 1, 5 and 7 are already here, but can't be handed over.
+3
+Every stream is frozen until the lost packet is resent, at least one extra round trip: head-of-line blocking at the TCP level.
+4
+The resent packet arrives, and everything is released at once.
+Good network: packets are rarely lost, so HTTP/2 is much faster than HTTP/1.1.
+Lossy network (a busy mobile network): HTTP/2 can do worse. With six connections, a lost packet froze only one of them. Here, it freezes everything.
+TCP can't easily be fixed: it lives in every operating system, and in routers and firewalls all over the internet. Changing it would take many years.
+HTTP/3: QUIC over UDP
+text
+Copy
+HTTP/3 → QUIC → UDP
+UDP just sends packets: no order, no resend. And almost every network already lets UDP through.
+QUIC builds its own reliability on top, inside the application, not the OS, so it can be improved and shipped like any other software.
+The key difference: QUIC knows about streams. Each stream has its own order and its own recovery.
+Same loss again: a packet for stream 3 is lost. Only stream 3 waits for the resend. Streams 1, 5 and 7 keep receiving data. Then stream 3 catches up. No head-of-line blocking between streams.
+
+Faster connection setup
+Connection	Handshakes	Round trips before the request
+HTTP/1.1 or HTTP/2	TCP (1) + TLS 1.3 (1)	2
+HTTP/3, new visit	QUIC + TLS 1.3 merged into one handshake	1
+HTTP/3, returning (resumed)	the request goes in the very first packet	0 (0-RTT)
+Watch out
+0-RTT has a replay risk: an attacker could record that first packet and replay it. So 0-RTT data is only used for safe requests, like loading a page, never for a payment.
+
+Connection migration
+A TCP connection is identified by the IP address and port at each end. You're watching a video and walk out of the house: the phone switches from Wi-Fi to mobile data and gets a new IP. For TCP that's a different connection, so the old one breaks, the app reconnects with new handshakes, and the video stalls.
+A QUIC connection is identified by a connection ID. When your address changes, the server sees the same ID and simply carries on. The video keeps playing.
+The three versions side by side
+HTTP/1.1	HTTP/2	HTTP/3
+Transport	TCP	TCP	QUIC over UDP
+Format	text	binary frames	binary frames
+Requests per connection	one at a time · ≈ 6 conns	many, multiplexed	many, multiplexed
+Header compression	none	HPACK	QPACK (HPACK adapted for QUIC)
+Head-of-line blocking	HTTP level	TCP level	none between streams
+Setup with TLS 1.3	2 round trips	2 round trips	1, or 0 resuming
+Became a standard	1997	2015	2022
+HTTPS: HTTP over TLS
+HTTPS is simply HTTP sent through a TLS connection, on port 443. The HTTP part doesn't change at all. TLS gives three guarantees:
+
+Guarantee	What it means
+Confidentiality	everything is encrypted. You send GET /account; a listener sees only scrambled bytes like k#Qz!vP%rT&w…
+Integrity	every record carries a check. Change even one bit on the way and the receiver detects it and rejects it
+Authentication	you're really talking to allcsvideos.com, not an impostor
+Certificates and the chain of trust
+A certificate is the server's ID card (Module 1). Who issues it? A certificate authority (CA) checks that you really control the domain, then signs your certificate.
+
+text
+Copy
+Root CA            built into your browser and OS · kept offline
+  ↓ signs
+Intermediate CA    signs everyday certificates
+  ↓ signs
+Server certificate allcsvideos.com · public key · expiry date
+Root keys are so valuable they're kept offline, so the root signs an intermediate CA, which signs everyday certificates.
+The server certificate holds the site's name, its public key and an expiry date.
+When you connect, the server sends its certificate and the intermediate. The browser checks:
+each signature, link by link, up to a root it already trusts
+the name matches the site
+it's not expired
+All pass → padlock. Anything fails → full-page warning.
+Key exchange: agreeing on a secret in public
+Symmetric	Asymmetric
+Keys	one shared key locks and unlocks	a key pair: a public key anyone can see, a private key that never leaves its owner
+Speed	very fast	much slower
+TLS uses it for	protecting all the actual data	only at the start, to agree on the symmetric key
+The problem with symmetric: both sides need the same key, and you can't send it across the network, because anyone listening would copy it.
+
+The paint analogy (Diffie-Hellman):
+
+1
+Both sides agree on a public starting color. Anyone can see it.
+2
+Each side picks a secret color and keeps it.
+3
+Each mixes its secret into the public color and sends the mixture across. A listener sees both mixtures but can't unmix them.
+4
+Each side adds its own secret to the mixture it received. Both end up with exactly the same final color.
+That final color is the session key, and it was never sent over the network. This is the idea behind Diffie-Hellman key exchange, which TLS 1.3 uses.
+
+Where the certificate fits: the server signs its part of the handshake with its private key, and the browser checks that signature with the public key in the certificate. An impostor can't fake it.
+Forward secrecy: every connection uses fresh secrets, so even if the server's private key leaks years later, recorded traffic stays safe.
+The TLS handshake: counting round trips
+TLS 1.2 (2 round trips)	TLS 1.3 (1 round trip)
+browser → hello	browser → hello · key share (it guesses how the key exchange will be done)
+server → hello · certificate · key share	server → hello · key share · certificate · finished
+browser → key share · finished	browser → finished · request
+server → finished	
+browser → request	
+TLS 1.3 also removed old, weak algorithms and encrypts more of the handshake, including the certificate.
+
+A new HTTPS connection (adding TCP's own round trip): 3 round trips with TLS 1.2, 2 with TLS 1.3, and just 1 with QUIC.
+
+TLS termination
+In a real system, TLS usually ends at the load balancer: TLS termination.
+
+text
+Copy
+Client ──HTTPS──→ Load balancer ──HTTP (or re-encrypted)──→ App servers
+                  holds the cert   private network
+The load balancer holds the certificate and decrypts the traffic. Behind it, requests go to the app servers inside a private network, as plain HTTP, or re-encrypted if the rules require it.
+Certificates live in one place, and the app servers skip the crypto work. Load balancers are covered in Module 4.
+The trade-offs
+Topic	Trade-off
+HTTP/3 support	some company and public networks block or slow down UDP. So the server announces HTTP/3 with the Alt-Svc header, and the browser tries QUIC and quietly falls back to HTTP/2 over TCP if it fails
+QUIC lives in the app	it can use more CPU per byte than kernel TCP. The gap is shrinking
+HTTP/2 on lossy networks	a big win on good networks, but TCP blocking can make it slower than HTTP/1.1
+The cost of TLS	no longer a reason to skip it: CPUs have built-in encryption instructions. When Gmail turned on HTTPS for everyone in 2010, Google measured the extra load at less than 1% of CPU
+So today HTTPS is everywhere: browsers mark plain HTTP pages not secure, Google gives HTTPS sites a small ranking boost, and browsers only support HTTP/2 over HTTPS.
+
+In the real world
+Google drove both upgrades: SPDY became HTTP/2, and its QUIC protocol became the base of HTTP/3.
+Meta reported that over 75% of its internet traffic uses QUIC, with fewer errors and faster loads, especially on weak mobile networks.
+Let's Encrypt, a free CA, issues certificates automatically. They're short-lived, 90 days today and getting shorter. It made HTTPS free for everyone.
+In interviews: clients talk HTTPS to a load balancer that terminates TLS, and services talk to each other over HTTP/2, often using gRPC.

@@ -1,0 +1,17 @@
+Core idea: no database is best at everything. Start from the requirements, not a product name ("MongoDB, because it scales" is the weak answer).
+Six questions, in order: data shape (the biggest filter), consistency, access patterns, scale, latency, and who runs it.
+Consistency: ask what being wrong costs. Money, inventory, bookings → ACID. Likes, feeds, analytics → eventual consistency is fine.
+Access patterns: read-heavy (100 views per edit) → relational on B-trees + cache + replicas. Write-heavy, append-only → LSM-based wide-column (Cassandra). Ad-hoc queries favor SQL.
+Scale numbers: 300 GB at 3,000 QPS fits one relational server + cache + replicas. Watch events at 5,000 / s (20,000 peak), 50 TB a year → scale out (Cassandra, DynamoDB), or distributed SQL (CockroachDB, Spanner, YugabyteDB) if you need transactions.
+Latency: indexed SQL takes a few ms; Redis from memory takes well under 1 ms, so put it in front of hot paths like session checks.
+Polyglot persistence: Postgres as the source of truth, Redis, Cassandra, time-series, plus derived stores (search index, warehouse) fed by change events. One source of truth per piece of data.
+Pitfalls: NoSQL too early, cache as the database, one database for everything, ignoring ops cost and access patterns, following hype. Pick the fewest stores that meet the requirements.
+Note
+Next up: module 7, scaling databases, starting with replication: keeping copies of your data on many machines, and what happens when they fall behind. Change data capture and the outbox pattern come in module 8.
+
+Interview questions
+Which database would you use for payments and seat bookings, and why? PostgreSQL: the data is relational and must never be wrong, so one ACID transaction keeps the payment and the seat together, and a unique (seat, batch) constraint stops double booking.
+When would you choose Cassandra over a relational database? For write-heavy, append-only data with known queries at a scale past one machine, like chat messages or watch events (20,000 / s at peak, 50 TB a year). For chat, partition by conversation_id and sort by time so the latest messages come straight off the top.
+Why not just pick NoSQL so it scales later? Most apps never outgrow one relational database with a cache and read replicas: 300 GB at 3,000 QPS fits one big server. Estimate first and scale out when the numbers say so, or you give up joins, ad-hoc queries and transactions for scale you don't have.
+How do you keep a search index in sync without making it a second source of truth? Publish every change in Postgres as an event onto a stream (change data capture), and let the search index consume it. The index is a derived copy that may lag a moment and can be rebuilt from the source at any time.
+Why does "who runs it" matter? Two databases that fit the data equally well can be very different to live with: team expertise, managed vs self-hosted, cost (including people on call at 3 AM) and the ecosystem. Boring and well-known is often the right call.

@@ -1,0 +1,25 @@
+What is System Design
+-------------------------------------------------------
+Definition: deciding the components, how they connect and how data flows, so the system meets its requirements as it grows.
+Functional = what it does (upload a photo, send a message, see a feed). Non-functional = how well: scale (10M users), latency (< 200 ms), availability (99.99%).
+Functional decides the features, non-functional decides the design.
+Food stall → software: counter = load balancer, ready dishes = cache, token board = message queue, second branch = replication.
+Photo app growth: one server (single point of failure, CPU 15% → 100%) → separate database + 3 app servers + load balancer → cache + object storage + CDN.
+Trade-offs: no perfect design. Like counts choose speed (998 vs 1,000 is fine). Bank balances choose correctness (₹5,000 with ₹3,000 + ₹4,000 → one at a time, second declined).
+HLD = services, databases, caches, queues as boxes and arrows (the floor plan). LLD = classes, fields, methods in code (one room's wiring).
+Interviewers look for: clarify, estimate, design + deep dive, trade-offs.
+Note
+Next up: How the Web Works (Module 1, Lesson 2): follow a single request and see what really happens when you type a URL and press enter.
+
+Interview questions
+What is system design? Deciding the components of a software system, how they connect and how data flows between them, so it meets its requirements as it grows. The same code can fail or scale depending on that design.
+
+What is the difference between functional and non-functional requirements? Functional requirements say what the system does (upload a photo, see a feed). Non-functional requirements say how well it does it (scale, latency, availability), and they are what drive the design.
+
+What is a single point of failure, and how do you remove it? A component whose crash takes the whole system down, like a single server running the app and the database. Run several copies of the app server behind a load balancer, which stops sending traffic to a crashed copy.
+
+Give an example where you would choose speed over correctness, and one where you would not. A like count can show 998 instead of 1,000 for a few seconds, so speed wins. A bank balance must be exact, so concurrent payments are handled one at a time even if that is slower.
+
+What is the difference between HLD and LLD? HLD is the big picture: which services, databases, caches and queues you use and how they talk, drawn as boxes and arrows. LLD zooms into one piece: its classes, fields and methods in code.
+
+

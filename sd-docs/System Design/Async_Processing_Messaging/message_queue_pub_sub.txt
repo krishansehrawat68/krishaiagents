@@ -1,0 +1,18 @@
+The problem: five sync steps (400 ms + 3 s + 400 ms + 100 ms + 100 ms) = a 4 s spinner; the email provider down fails the whole enrollment; 1,000 / s vs a 50 / s PDF service piles up.
+Building blocks: producer → broker (stores messages safely) → consumer. Charge the card, send one message, return 202 Accepted: ≈ 400 ms instead of 4 s.
+Decoupling: in time (messages wait while a consumer is down), in load (1,000 / s in, 50 / s out, the queue drains later), in knowledge (the producer doesn't know who listens).
+Queue: each message to exactly one worker (competing consumers); scale by adding workers. Ack after the work, then the broker deletes; no ack within the visibility timeout (30 s) → visible again → retried, so a job can run twice.
+Ordering: many workers = no order. FIFO queues order only within a queue or message group, at lower throughput.
+Pub/sub: publish to a topic, every subscription gets a copy (fan-out). Common pattern: a queue per subscription with its own workers (SNS → SQS). New consumers just subscribe. Push (broker calls you) vs pull (you control the pace).
+Queue depth (≈ 20 normally, 5,000+ in the flash sale) shows back-pressure; autoscale workers on it (3 → 12 → 3). In Kafka it's consumer lag.
+Costs and the rule: eventual consistency, harder debugging (trace IDs), duplicates and ordering, one more system. User must wait → sync; side effect → async.
+Note
+Next up: lesson 2, a Kafka deep dive: the log that keeps every message, so many consumers can work at their own pace. Duplicates and ordering are handled in lesson 3, delivery guarantees.
+
+Interview questions
+What's the difference between a message queue and pub/sub? A queue gives each message to exactly one consumer, for tasks that must happen once (send an email, render an invoice). Pub/sub gives every subscription its own copy of an event, so many services react to one "this happened" without the publisher knowing who listens.
+What happens if a worker crashes while processing a message? It never sends its ack, so when the visibility timeout (say 30 s) expires the message becomes visible again and another worker retries it. Nothing is lost, but the job can run twice, so the work must be safe to repeat.
+How would you design enrollment so a slow email provider can't break it? Charge the card synchronously, publish an "enrolled" event, and return 202 Accepted. Email, invoice and analytics each consume from their own queue, so a down email service just lets its messages wait while the others carry on.
+How do you scale consumers during a traffic spike? Watch queue depth: the queue absorbs the spike as back-pressure, and when depth stays above a threshold you add competing workers (3 → 12 in the flash sale), then shrink back once the backlog drains.
+When should you not make something async? When the user needs the result right now, like whether a payment was authorized or a password is correct. Async fits side effects; it costs eventual consistency, harder debugging, duplicates and ordering issues, and a broker to run.
+

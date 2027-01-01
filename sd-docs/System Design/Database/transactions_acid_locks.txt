@@ -1,0 +1,17 @@
+Transaction: all or nothing. BEGIN → changes → COMMIT, or ROLLBACK undoes everything (pay ₹499 and enroll, or neither).
+Atomicity: old values go to an undo log / WAL first; on restart an uncommitted transaction is rolled back (wallet back to ₹1,000).
+Consistency: declared rules hold (check balance >= 0, foreign key, unique (student, batch)); a ₹300 wallet buying ₹499 rolls back. Not CAP's C.
+Isolation: no peeking at half-done work; strongest = as if one after another. Durability: WAL appended and flushed before "committed", replayed after a crash, copied to replicas.
+Anomalies: dirty read (uncommitted 500, then rollback), non-repeatable read (₹499 then ₹399), phantom (30 then 31), lost update (2 students, 1 seat), write skew (both doctors go off call).
+Levels: read uncommitted < read committed (PostgreSQL default) < repeatable read (InnoDB default, blocks most phantoms with snapshots + gap locks) < serializable (prevents all, including lost updates and write skew).
+Mechanisms: shared/exclusive and row/table locks, 2PL; MVCC (new versions, snapshot reads, readers and writers don't block each other); pessimistic SELECT … FOR UPDATE vs optimistic version checks (version 7 → 8, 0 rows = someone got there first).
+Deadlocks: a wait cycle → the database aborts a victim, which retries; lock in the same order. Keep transactions short; across services you need 2PC or sagas.
+Note
+Next up: NoSQL families (Module 6, Lesson 4): key-value, document, wide-column, graph and time-series databases. CAP comes in module 10, 2PC and sagas in module 11.
+
+Interview questions
+What does ACID mean? Atomicity: all of a transaction happens or none does (undo log / WAL). Consistency: declared rules like checks, foreign keys and unique constraints always hold. Isolation: concurrent transactions don't see each other's half-done work. Durability: once committed, the change survives a crash because the WAL was flushed first.
+What's the difference between a non-repeatable read and a phantom? A non-repeatable read is the same row returning a different value inside one transaction (price ₹499, then ₹399). A phantom is the same query returning a different set of rows because another transaction inserted or deleted matching rows (30 enrolled, then 31).
+How do you stop two users buying the last seat? It's a lost update. Lock the row with SELECT … FOR UPDATE, use one atomic UPDATE … SET seats = seats - 1 WHERE id = 42 AND seats > 0, or use optimistic locking with a version column and retry or report sold out when 0 rows match.
+What is write skew, and how do you prevent it? Two transactions each read the same condition (2 doctors on call), then change different rows, so together they break a rule (0 on call) without overwriting each other. Only serializable isolation, or explicitly locking the rows you checked with SELECT … FOR UPDATE, prevents it.
+How does MVCC differ from locking? A writer creates a new row version instead of overwriting, and readers read from a snapshot, so readers and writers don't block each other. Two writers on the same row still conflict, and old versions are cleaned up once no snapshot needs them. PostgreSQL and InnoDB use it.

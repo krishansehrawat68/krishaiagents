@@ -1,0 +1,173 @@
+Replicas spread the reads, but every write still goes to one leader, and every replica holds a full copy. When the writes or the data outgrow one machine, you split the data itself. This lesson covers partitioning vs replication, the three sharding strategies (range, hash, directory), choosing the shard key, hot partitions, what gets harder across shards, resharding, request routing, and why you shard last.
+
+Key idea
+Replication copies the same data; sharding splits different data across machines. Real systems do both: each shard is a leader with followers. Range sharding is great for range queries, hash sharding spreads evenly, a directory is the most flexible. The shard key decides everything: high cardinality, even spread, and it must match your main access pattern. And shard only after the cheaper steps run out.
+
+The hook: what one leader can't hold
+Last lesson gave the database replicas. Reads spread across the followers, but writes still go to one leader, and each replica holds all the data. A quick estimate for the online store:
+
+Quantity	Value
+Order records	10 billion
+Size each	≈ 2 KB
+Total data	10 billion × 2 KB = 20 TB
+Peak writes	40,000 / s
+One leader can handle	≈ 10,000 / s max
+The writes don't fit on one machine, and neither does the data. More replicas fix neither: same writes, and a full 20 TB on each. You have to split the data and spread the pieces across many machines.
+
+Intuition: a library split by shelf
+One shelf can't hold every book, so the library splits them by author: A-F on the first shelf, G-M on the next, and so on.
+To find a book by Gupta, you look at the author's name and walk straight to the right shelf. You never search every shelf.
+A phone book that gets too thick is printed as volumes: A-F, G-M, N-S, T-Z. Each volume is smaller and holds different names. Together, they hold everything.
+That's partitioning. The rule that picks the shelf (here, the first letter) is the heart of this lesson.
+
+Replication vs partitioning
+Replication	Partitioning
+What it does	copies the same data onto several machines	splits different data onto different machines
+Each machine holds	all 20 TB	about 5 TB (with 4 shards)
+Gives you	more read capacity, survives failures	each shard takes only its own writes: 4 shards ≈ 4 × the write capacity
+Doesn't give you	extra space, or spread writes	-
+In practice you use both: each shard is itself replicated, one leader and a couple of followers, exactly like lesson 1. Partitioning for scale, replication for safety and reads.
+
+What sharding is
+Sharding splits one large dataset into smaller pieces, called shards, and puts each piece on a different machine.
+
+Shard = partition. Two names, one idea.
+The column that decides where a row goes is the shard key (or partition key). You met it with Cassandra in module 6.
+There are two ways to split a table:
+
+Vertical partitioning	Horizontal partitioning
+Splits	columns	rows
+How	small, common fields stay together; big, rarely used columns move to another table	every piece has the same columns, but different order records
+Sharding is horizontal partitioning, with each piece on its own machine. That's the rest of the lesson.
+
+Strategy 1: range-based sharding
+Each shard owns a range of keys: customer names A-F → shard 1, G-M → shard 2, N-S → shard 3, T-Z → shard 4.
+
+Routing: look at the key, find its range, go to that shard. Priya → the N-S shard.
+Win: range queries. Neighbouring keys live together, so a query for a range (Gupta … Kapoor) reads just one shard.
+Weakness: hot spots. Names aren't spread evenly. Lots of names start with S (Sharma, Singh, Sen, Shah), so the N-S shard fills up first.
+Shard by date and it's worse. Every new order record has today's date, so every write lands on the newest shard while the old ones sit idle.
+Range sharding: great for range queries, but load can pile onto one shard.
+
+Strategy 2: hash-based sharding
+Run the shard key through a hash function, then take it mod the number of shards:
+
+text
+Copy
+shard = hash(key) mod N
+Customer 1042 hashes to 48,306. 48,306 mod 4 = 2, so it goes to shard 2.
+A good hash scatters keys: each shard gets about a quarter of the data and a quarter of the writes.
+Even keys that arrive one after another, like customers 1043 and 1044, land on different shards.
+The price: range queries. Neighbouring keys are scattered, so a range query must ask every shard.
+The problem when N changes
+What happens when you add one more shard, and N goes from 4 → 5?
+
+Take 20 keys with hash values 0 to 19, spread over 4 shards.
+Switch to mod 5. Only 4 keys stay where they were. The other 16 move.
+That's 80% of the data moving just to add one machine. The next lesson (consistent hashing) fixes exactly this.
+Strategy 3: directory-based sharding
+Instead of a formula, a lookup service keeps a table: this key is stored on that shard. The app asks the directory first, then goes straight to the right shard.
+
+Seller	Shard
+Asha Books	Shard 1
+Kumar Tech	Shard 2
+MegaMart	Shard 2
+Lotus Home	Shard 3
+The most flexible. Shard by seller, and you can place any seller on any shard.
+A huge seller (MegaMart) outgrows its shard? Move just that seller to a shard of its own (MegaMart only), and update one row in the directory.
+Cost: an extra lookup on every request. And if the directory is down, nobody can find anything.
+Fix: cache the directory in the app servers and replicate it, so it stays fast and is never a single point of failure.
+Geo-based sharding is a close cousin: European users on shards in Europe, Indian users on shards in India. Data stays close to its users (low latency) and inside the region the law requires.
+
+Choosing the shard key
+The biggest decision, whatever the strategy. A good shard key has three properties:
+
+1
+High cardinality: many distinct values, so the data can be split finely.
+2
+Even distribution: no single value, and no single range, gets most of the traffic.
+3
+Matches the main access pattern (module 6): most queries hit just one shard.
+Testing three candidates for the order records:
+
+Candidate	Problem or strength	Verdict
+country	very few values, very uneven: one big country swamps its shard	Bad
+created_at	with range sharding, every new write hits the newest shard: a hot spot	Bad
+customer_id	millions of values, spread evenly; the most common query, "show my order history", needs one customer → one shard	Good
+But even a good key has a weak spot: one key far busier than the rest.
+
+Hot partitions
+When one key gets far more traffic than the others, its partition runs hot: a hot partition.
+
+The celebrity problem: a celebrity with 50 million followers posts, and millions of requests hit the one shard holding that key.
+That shard maxes out while the others sit nearly idle. More shards don't help, because one key always lives on one shard.
+Fix	How	Effect
+1. Split the key (salting)	add a suffix from 0 to 9: one key becomes 10 keys, spread over 10 shards	writes spread out. The catch: reading the key means gathering all 10 pieces
+2. Dedicated shard	give the hot key a shard of its own	on a bigger machine, the celebrity alone
+3. Cache in front	hot reads are served from memory	most hot traffic is reads, so the cache absorbs it before it reaches the shard
+What gets harder across shards
+Queries. A query with the shard key goes to one shard: customer 1042's order history, one shard, fast. A query without it, like the top-selling products across all order records, must ask every shard and merge the answers: scatter-gather. It's only as fast as the slowest shard, and it loads every machine.
+Joins across shards are even harder. The usual answer is to denormalize: store the data together so no join is needed (more in lesson 4).
+Transactions. Inside one shard, a transaction works as usual (module 6). Across two shards it needs coordination, like two-phase commit or sagas (module 11). The best fix is a shard key that keeps related data on one shard.
+IDs. Auto-increment breaks: shard 1 and shard 2 would both hand out order_id = 1001. Unique IDs across machines are lesson 5.
+Resharding and rebalancing
+Data keeps growing, and sooner or later 4 shards aren't enough. Adding shards means moving data: resharding, or rebalancing. Moving terabytes while the store stays online is risky; done naively it needs downtime, or loses writes made during the move.
+
+Trick: far more partitions than machines, from day one. Say 1,024 partitions on 8 nodes (128 each).
+
+A key always maps to the same partition, fixed forever. Only the partition → node map ever changes.
+Add a ninth node, and each node hands over a few whole partitions until all 9 hold about 114 each. No key changes partition.
+Moving data safely:
+
+1
+Double-write: new writes go to both the old place and the new one.
+2
+Backfill: copy the old data in the background.
+3
+Check that both copies match.
+4
+Switch reads to the new shard, then retire the old copy.
+It's careful, slow work. Plan for growth early, so you have to move data rarely.
+
+Request routing
+How does a request find the right shard?
+
+Option	How	Trade-off
+1. App-level routing	a library inside the app server knows the partition map and talks to the right shard directly	fast, no extra hop; but every service needs the library and an up-to-date map
+2. Router layer	apps talk to the router as if it were one database; it forwards each query	apps stay simple, at the cost of one more hop
+3. Coordinator	stores the partition map in ZooKeeper or etcd; routers watch it for changes	when a partition moves, the map updates and every router learns about it
+Range vs hash vs directory
+Range	Hash	Directory
+Distribution	can create hot spots	spreads evenly	as even as you make it
+Range queries	handles them well	asks every shard	depends on placement
+Rebalancing	split a busy range in two	mod N moves most keys	move only the keys you choose
+Complexity	simple rule	simple rule	one more service to keep fast and available
+Shard last
+Sharding adds complexity you live with forever: routing, cross-shard queries, resharding and harder operations. Try the cheaper steps first:
+
+1
+Scale up: a bigger machine (module 4).
+2
+Read replicas for read traffic.
+3
+Cache for hot data.
+4
+Archive old data: order records from five years ago move to cheap storage.
+5
+Shard only when the writes or the data truly outgrow one machine, like the 20 TB and 40,000 writes / s here.
+In the real world
+System	Sharding
+Cassandra, DynamoDB	hash the partition key to spread data across nodes
+MongoDB	both range sharding and hashed sharding
+Vitess	shards MySQL
+Citus	shards Postgres
+Managed services do the heavy lifting, but the shard key is still your choice, and it still matters most.
+
+The interview answer
+Justify your shard key in one sentence: key, strategy, why, and the trade-off.
+
+Part	Sentence
+Key + strategy	"I'll shard the order records by customer_id, using hash sharding,"
+Why	"because it has high cardinality and spreads evenly,"
+Main query	"and our main query, a customer's order history, hits just one shard."
+Trade-off	"Reports across all customers would need scatter-gather, so they run on a separate analytics copy."

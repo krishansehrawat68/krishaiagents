@@ -1,0 +1,17 @@
+Nouns, not verbs: /courses, /courses/42, /courses/42/reviews, /reviews/7. Keep nesting shallow. The method is the verb.
+Methods: GET read (safe, idempotent), POST create (not idempotent), PUT replace all (idempotent, missing fields erased), PATCH change part (not guaranteed), DELETE remove (idempotent).
+Status codes: 200, 201 + Location, 204. 400 broken, 401 who are you, 403 not allowed, 404, 409 conflict, 422 bad values, 429 too fast. 500 bug, 503 try later. Clients read the code, not the body.
+Pagination: offset is slow on deep pages (walks 400,000 rows) and duplicates or skips items when data changes. Cursor = opaque position (time + ID), same cost on every page, nextCursor: null at the end.
+Versioning: additive changes are safe. Breaking ones (rename, remove, change type, make required) go to /v2. Deprecation window (12 months), Deprecation and Sunset headers.
+Idempotency key: one unique key per payment in Idempotency-Key. 3 requests → 1 charge. 409 while in progress, 422 for a different body, keep ~24 h.
+Errors: real status + { code, message, requestId, details } on every endpoint. Never 200 with an error inside.
+Habits: rate limit (100/min → 429 + Retry-After), Bearer tokens, consistent naming, OpenAPI.
+Note
+Next up: Real-Time Communication (Module 3, Lesson 6): when the server needs to send data the moment it changes.
+
+Interview questions
+What does idempotent mean, and which HTTP methods are idempotent? Sending the same request once or ten times leaves the server in the same state. GET, PUT and DELETE are idempotent, POST is not, and PATCH isn't guaranteed (an "add 1" patch changes the result each time). Only GET is also safe.
+How do you stop a retried payment from charging twice? The client generates one idempotency key per payment and sends it in an Idempotency-Key header on every retry. The server stores key → result, charges only for a new key and replays the saved response otherwise, answers 409 if the first attempt is still running and 422 if the body differs.
+Why is cursor pagination better than limit/offset for large lists? Offset makes the database walk past and discard every skipped row, so deep pages get slow, and inserts or deletes shift items so users see duplicates or miss some. A cursor encodes the last item's position (time and ID), so with an index every page costs the same and nothing shifts. The trade-off: you can't jump to page 50.
+What is the difference between 401 and 403? 401 Unauthorized means the server doesn't know who you are (token missing or expired). 403 Forbidden means it knows who you are, but you're not allowed, like a student trying to delete a course.
+How do you change an API without breaking old mobile apps? Make additive changes (new fields, endpoints or optional parameters) freely. Put breaking changes in a new version like /v2, run both side by side, announce a deprecation window with Deprecation and Sunset headers, and shut v1 off only after its traffic falls.

@@ -1,0 +1,145 @@
+Yelp, Uber's ride matching and Swiggy or Zomato all need the same thing: find what's near a point, fast. This lesson shows why a normal index can't do it, and covers the four ways to index location: geohash, the quadtree, S2 and H3.
+
+Key idea
+A B-tree is one-dimensional, but location is two-dimensional. A geospatial index turns every point on Earth into a cell code, so nearby places share a key or a prefix and a normal index can find them. You filter cheaply by cell first, then compute the exact distance only for the few places left.
+
+The hook: restaurants within 2 km
+Asha is in Mumbai, and she's hungry. She asks an app: which restaurants are within 2 km of me? The app knows 200 million places worldwide.
+
+Plan 1: check every place. 200 million distance calculations per search. At 5,000 searches per second, that is 1 trillion calculations every second.
+Plan 2: index each column. Store latitude and longitude as columns, put a B-tree on each, and query a box (the SQL is in the Code tab).
+Each index sees only one number. The latitude index finds a thin strip that wraps around the whole planet. The longitude index finds another strip, running from pole to pole.
+The database picks one strip and checks every row in it.
+You only want the tiny square where the two strips cross.
+Intuition: PIN codes and zooming in
+An Indian PIN code: the first digit is a region of the country, the next digits narrow it down, and all six point to one post office area. Mumbai's codes start with 400.
+Nearby areas share a prefix: Fort is 400001, Bandra West 400050, Bandra East 400051. Sort by code, and neighbours sit next to each other.
+Zooming into a map works the same way: the world → India → Mumbai → Asha's neighbourhood → her street.
+Geospatial indexing gives every point on Earth a code like that, so nearby places get similar codes.
+
+Distance basics
+A location is two numbers. Latitude: north or south of the equator. Longitude: east or west of the prime meridian. Asha is at 19.076° N, 72.878° E.
+The Earth is a sphere, so flat-map math is off. The haversine formula gives the great-circle distance: the shortest path along the surface.
+Quantity	Value
+1° of latitude	≈ 111 km, everywhere
+1° of longitude in Mumbai	≈ 105 km (shrinks toward the poles)
+A 2 km radius	≈ ±0.018° of latitude
+The usual pattern: a cheap bounding-box filter first, then the exact haversine distance on the few places left. The index's job is to make step one fast.
+
+A fixed grid
+The simplest spatial index: lay a grid over the map.
+
+Each place goes into the cell that contains it. Key → value: cell ID → the places in that cell.
+To search, find Asha's cell, then check it and its 8 neighbours: 9 cells, not 200 million places. Compute exact distances for the places in those 9 cells, and keep the ones within 2 km.
+The problem: what cell size? In central Mumbai one cell might hold thousands of restaurants. In a desert the same cell holds none. One fixed size can't fit both.
+Geohash: halve the world
+Geohash turns the grid into a hierarchy by halving the world again and again, alternating longitude and latitude.
+
+Bit	Split	Asha is	Bit value
+1	longitude in half	east	1
+2	latitude (the equator)	north	1
+3	longitude at 90° E	western half	0
+4	latitude at 45° N	below it	0
+5	longitude at 45° E	east of it	1
+Each bit halves the cell. The bits alternate, longitude and latitude, interleaved into one number.
+Every 5 bits become one base32 character: 1 1 0 0 1 is the letter t.
+Keep going, and Asha's geohash is te7ud2ev. Each extra character zooms in further.
+Characters	Example	Cell size	About the size of
+4	te7u	39 × 19.5 km	a whole city
+5	te7ud	4.9 × 4.9 km	a district
+6	te7ud2	1.2 km × 610 m	a neighbourhood
+7	te7ud2e	153 × 153 m	a single block
+Geohash queries
+Why geohash is so popular: it's just a string. Store it in a normal column with a normal B-tree index.
+
+Nearby places share a prefix: every place in Asha's 5-character cell starts with te7ud.
+The query is a prefix search, geohash LIKE 'te7ud%', and a B-tree answers it with one range scan.
+The catch: cell boundaries. A restaurant only 470 m from Asha sits just across a boundary. Its geohash is te7u6ruj, so the prefix search for te7ud misses it completely.
+
+The fix: always search the cell plus its 8 neighbours. Nine prefix scans, then exact distances.
+
+text
+Copy
+te7uc   te7uf   te7ug
+te7u9  [te7ud]  te7ue     [ ] = Asha's cell
+te7u3   te7u6   te7u7     te7u6 holds the 470 m restaurant
+Pick the precision from the radius. Each cell should be at least as wide as the radius. For 2 km, 5-character cells (≈ 4.9 km) always cover the circle.
+Rougher edges: cells get narrow near the poles, and at the equator two points 111 m apart can share no prefix at all.
+Redis has it built in: GEOADD stores places in a sorted set, scored by a geohash-based number. GEOSEARCH finds everything within a radius.
+Weakness: every cell at one level is the same size, however crowded the area.
+Quadtree: let the data decide the cell size
+1
+Start with one square over the whole city.
+2
+If it holds more than K places (say 100), split it into 4 quadrants.
+3
+Repeat for every quadrant that's still too full. Dense downtown splits again and again into tiny cells; quiet suburbs and the sea stay as a few big cells.
+4
+Every leaf ends up with at most K places.
+Search: walk down from the root to the leaf that holds Asha, only a few steps, like any tree. If that leaf doesn't cover 2 km, or has too few results, expand to the neighbouring leaves.
+Lives in memory: 200 million places × 24 bytes (an ID + coordinates) ≈ 4.8 GB. One server can hold the whole world.
+Build it at startup from the database, and rebuild or update it periodically. A new restaurant can wait a few minutes.
+Moving objects are harder. Drivers move every few seconds, forcing constant inserts, deletes and splits. That's Uber's challenge in problem 2.
+Two cousins: the R-tree groups shapes into bounding rectangles and powers PostGIS's GiST indexes. The k-d tree splits on one axis at a time.
+S2: start from the sphere
+Geohash and quadtrees treat the Earth as a flat rectangle. Google's S2 library starts from the sphere.
+
+1
+Picture the Earth inside a cube. Every point is projected onto one of its 6 faces.
+2
+Each face is split like a quadtree, 4 children per cell, down to level 30, where a cell is about 1 cm².
+3
+The cells are numbered along a Hilbert curve: a path that visits every cell one step at a time, without jumping. Cells close on Earth usually get close numbers. Each cell gets a 64-bit ID.
+Searching a circle: S2 builds a covering, a set of cells that is big in the middle and small at the edges. Each cell is a range of IDs, and neighbours along the curve merge, so the search becomes a few range scans on an integer key.
+Cell sizes stay far more even than geohash, even near the poles. S2 is used widely, for example at Google.
+H3: hexagons
+Uber built H3 and open-sourced it in 2018. It covers the Earth with hexagons.
+
+Why hexagons? In a square grid a cell has 4 side neighbours and 4 corner neighbours, and the corner ones are about 1.4 × farther away. A hexagon has 6 neighbours, all the same distance away.
+That makes movement and spreading simple. A k-ring is every cell within k steps: ring 1 adds 6 cells, ring 2 adds 12 more.
+16 resolutions, 0 to 15. At resolution 9 a hexagon is about 0.1 km², a few city blocks.
+Catches: hexagons don't nest perfectly (a parent's 7 children only approximately cover it), and every resolution has 12 pentagons, placed out in the oceans where they rarely matter.
+Shines for analytics: demand per hexagon, smoothing across neighbours, surge pricing zones.
+All four side by side
+Geohash	Quadtree	S2	H3
+Cell shape	rectangles	squares	squares on a cube	hexagons
+Adapts to density	no · fixed levels	yes, by itself	fixed levels · mixed in coverings	no · fixed resolutions
+ID	base32 string	none · a tree in memory	64-bit integer	64-bit integer
+Neighbours	compute the 8 cells	walk to adjacent leaves	library calls	6, all equidistant
+Edge issues	boundary jumps · poles	rebalancing on updates	milder seams	inexact nesting · pentagons
+Storage	key in any database	in-memory service	key in any database	key in any database
+Typical use	simple proximity search	uneven density	global coverage	movement · pricing zones
+Which one to pick
+Situation	Pick
+Mostly static places, any database	Geohash, or PostGIS with its R-tree
+Very uneven density, served from memory	Quadtree
+Global coverage, region queries	S2
+Analytics, movement, pricing zones	H3
+Moving drivers, a location every 4 s	Keep it simple: fixed cells like geohash, in Redis or memory, updated constantly (problem 2)
+Practical points:
+
+Shard by region: cells map to shards, as in the sharding lesson. Hot cities like Mumbai and New York need finer shards.
+Cache popular areas: the results for a busy cell are a hot read, so cache them.
+Location is rarely the only filter: combine the nearby set with cuisine, open now and rating, then rank by distance and quality.
+Trade-offs
+Trade-off	One side	Other side
+Precision vs cells to scan	small cells: fewer false matches, but more cells to query	big cells: fewer queries, but more distance checks
+Update cost vs query speed	adaptive tree: fast queries, but a move may split or merge cells	fixed cell: a one-step update
+Simplicity vs adaptivity	geohash: any database, in an afternoon	quadtree: adapts to density, but a service to build, load and keep in sync
+In the real world
+System	How it indexes location
+Redis GEO	GEOADD · GEOSEARCH: sorted sets with geohash-based scores
+PostGIS	spatial indexes as R-trees, built with GiST
+Elasticsearch	geo_point fields, indexed with BKD trees, for distance and bounding-box queries
+MongoDB	2dsphere indexes, for queries on a sphere
+Google S2 · Uber H3	open source, used widely
+In the interview
+Say it like this: store each restaurant's geohash in an indexed column. For a 2 km search, take the user's 5-character cell (about 5 km wide) plus its 8 neighbours, scan those prefixes, and compute exact distances. If density varies a lot, or you need an in-memory service, use a quadtree that splits busy areas into smaller cells.
+
+Expect these follow-ups: places across a cell boundary, moving drivers, and sharding a hot city.
+
+Common mistakes
+One B-tree per coordinate. Each index returns a strip around the planet, and the database scans it.
+Searching only the user's own cell. A place 470 m away across a boundary is missed. Always add the 8 neighbours.
+Cells smaller than the radius. The 9 cells no longer cover the circle. Pick the precision from the radius.
+Skipping the exact distance. Cells are a cheap filter; finish with haversine and keep only places within the radius.

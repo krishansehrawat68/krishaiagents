@@ -1,0 +1,16 @@
+Hook: 3 boolean flags = 8 combinations, only 4 real states. Cancel never checked dispensing → refund + free chips, ₹15 short.
+State machine first: Idle, HasMoney, Dispensing, Maintenance. Guard canSell = in stock + balance ≥ price + change can be made. Anything not drawn is rejected; cancel isn't drawn on Dispensing.
+State pattern: one class per state behind VendingState; the machine delegates insertCoin / select / cancel in one line each, no switch. States are created once and reused (they hold no data). Chosen over an enum + table because almost every transition has real logic.
+Escrow: inserted coins stay in a list until the sale completes, so a refund returns the exact coins.
+Change: greedy is optimal for canonical coins (₹1, ₹2, ₹5, ₹10) but fails for 1, 3, 4 (amount 6) and with limited coins (owe ₹6 with one ₹5, three ₹2, no ₹1). DP fallback, then refuse and refund.
+Patterns: State (core), Strategy (ChangeMaker), Factory (states made once). Singleton skipped (inject it), Observer optional (low stock), Adapter later (card, UPI).
+Operator: service refunds a waiting customer; restock / refill require maintenance; done → Idle.
+Note
+Follow-ups: card and UPI via PaymentMethod + adapters (Module 19, Problem 2), telemetry over IoT into Kafka is HLD, dynamic pricing is a PricingStrategy, a cart with checkout() touches every state, and two input devices need synchronized events (Module 23, Lesson 5). Next up: design an elevator system.
+
+Interview questions
+Why not track a vending machine with boolean flags? Three flags give 8 combinations but only 4 are real states, so every method must guard the other 4, and one missed check (cancel while dispensing) gives away free products. Explicit states make invalid combinations impossible.
+Why one class per state instead of an enum and a transition table? Almost every transition has a guard or an action with real logic (refunds, change-making), so a class per state keeps that logic together and rejects invalid events in one place. A new state is one new class.
+Is greedy change-making always correct? Only for canonical coin systems with enough of every coin. It fails for coins 1, 3, 4 (6 = 3 + 3) and when coins are limited (₹6 from one ₹5 and three ₹2 with no ₹1), so add a dynamic programming fallback behind the ChangeMaker strategy.
+What happens if the machine can't make exact change? The canSell guard fails: HasMoneyState.select shows "no exact change", refunds every inserted coin (still held in escrow) and returns to Idle.
+How would you add UPI payment? Make coins one PaymentMethod among several and wrap each provider's client in an adapter (UpiAdapter); the states don't need to know which method paid.

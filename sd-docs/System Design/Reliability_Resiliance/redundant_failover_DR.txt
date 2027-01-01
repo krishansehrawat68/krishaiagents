@@ -1,0 +1,148 @@
+Spare parts, a fast switch, and a plan for losing a whole region. Redundancy removes single points of failure, failover moves the work to a healthy copy, and disaster recovery is the plan for the day everything in one place is lost, measured by two numbers: RPO (how much data you can lose) and RTO (how long you can be down).
+
+Key idea
+Copies only help if they fail independently: spread them across availability zones and, for disasters, regions. Failover is detect, decide, redirect, with the old primary fenced off. RPO looks backward from the disaster, RTO looks forward, and the four DR strategies (backup and restore → pilot light → warm standby → active-active) buy smaller numbers for more money.
+
+The hook: losing Mumbai
+allcsvideos.com runs in one cloud region: Mumbai. Inside: app servers behind a load balancer, a Postgres primary with one replica, Redis for sessions, object storage for the videos.
+Every night at midnight, a database backup is copied to another region.
+At 3 p.m., a bad configuration push takes down the network for the whole Mumbai region. Servers, primary and replica all go dark at once.
+The replica didn't help: it lived in the same region, so it failed with everything else.
+What's left is the midnight backup: 15 hours of new enrollments and payments are gone.
+Two questions, right now: how long until we're back (the recovery time objective) and how much data did we lose (the recovery point objective)?
+
+Intuition: a spare tyre
+On the car	In your system
+You carry a spare tyre, so one flat doesn't end the trip: a spare part, ready before you need it	Redundancy
+A tyre goes flat; you pull over and swap in the spare, which takes a few minutes	Failover
+The whole car is wrecked: insurance, and copies of important documents at a relative's house in another city	Disaster recovery
+A spare part, a quick swap, and a plan for the worst day.
+
+Redundancy: no single point of failure
+A single point of failure is one part that takes everything down when it breaks. Walk through Mumbai layer by layer and ask: what if this one breaks?
+
+Layer	Redundancy
+App servers	run several; the load balancer's health checks (module 4) stop sending traffic to a dead one
+Database	the replica (replication lesson) can take over if the primary dies
+Load balancer	a redundant pair, either one can carry the traffic
+Data center	everything sat in one building, so spread it across availability zones
+An availability zone is one or more data centers inside a region, with its own power, cooling and network. Zones are kilometers apart, yet a round trip between them takes only 1-2 ms. App servers go in three zones; the primary sits in one zone and its replica in another. Lose a whole zone, and Mumbai keeps serving.
+
+N+1 capacity
+Peak traffic needs 4 app servers.
+
+Run	If one fails
+Exactly 4	only 3 left: short at the peak
+N+1: 5	still 4
+N+2: 6	still 4 even when one fails during a deploy
+Across 3 zones, 6 servers means 2 per zone. Lose a whole zone, and 4 are still running: enough for the peak.
+
+Parallel copies
+In series (lesson 1): five services in a chain, each 99.9%, gave only 99.5%. Serial parts multiply availability down.
+In parallel, the system fails only if every copy is down at the same time. Two copies, each 99% available, each down 1% of the time. Both down together: 0.01 × 0.01 = 0.0001. Availability = 1 − 0.0001 = 99.99%. Two nines became four (module 2).
+Watch out
+That math assumes the copies fail independently. Same zone, same power feed, same bad deploy, and they fail together. That's exactly what happened in Mumbai: the replica shared a region with the primary.
+
+Failover
+Having a spare is half the job. Failover is the switch: moving the work from the failed part to a healthy one.
+
+Active-passive vs active-active
+Active-passive: one copy serves all the traffic while a standby waits. Standbys come in three temperatures:
+
+Standby	State	Takes over in
+Hot	running, fully in sync	seconds
+Warm	running, but smaller or a little behind; needs to catch up and scale	minutes
+Cold	just a plan, maybe machines switched off	hours
+Active-active: every copy serves real traffic all the time. If one fails, the others absorb its share. No warm-up, but each copy needs spare capacity, and they must agree on the data.
+
+Detect, decide, redirect
+1
+Detect: health checks and heartbeats (failure detection lesson). After, say, 10 s of silence, the primary is declared dead.
+2
+Decide: exactly one node may take over. Use leader election, and fence the old primary with a fencing token so it can't accept writes if it comes back. Otherwise you get split brain.
+3
+Redirect: send the traffic to the new primary:
+Way	How
+DNS update	point the name at the new primary, with a short TTL like 60 s so cached answers expire fast (DNS lesson, module 3)
+Floating IP (virtual IP)	moves from the old machine to the new one; clients keep the same address
+Load balancer pool	take the dead node out of the pool
+Service registry	clients look up where the primary lives now (primary → zone B)
+Database failover
+The delicate one: you promote a replica to become the new primary.
+
+Asynchronous replication: the replica may be a few seconds behind. Writes the old primary accepted but never shipped are lost.
+Synchronous replication: every commit waits for the replica, so nothing committed is lost. The price: every write pays that extra wait.
+Failback: the repaired old primary rejoins as a replica, catches up, and you switch back at a quiet, planned moment, or not at all.
+Test it. A failover you've never run will let you down when you need it. Practice it regularly, on purpose.
+RPO and RTO
+RPO (recovery point objective): the maximum data loss you can accept, measured in time: how far back you may rewind.
+RTO (recovery time objective): the maximum downtime you can accept: how long until the service is restored.
+On a timeline: the Mumbai outage
+text
+Copy
+midnight ── data lost (RPO) ──→ 3 p.m. ── down (RTO) ──→ 7 p.m.
+last copy      15 hours        disaster    4 hours     recovered
+Everything between the last copy and the disaster is lost: RPO caps it. Here 15 hours.
+Recovery: build servers in another region, restore the backup, check it, switch traffic. Back at 7 p.m.: RTO caps it. Here 4 hours.
+RPO looks backward from the disaster; RTO looks forward.
+What sets each number
+How you copy the data	RPO
+Nightly backup	up to 24 h lost
+Asynchronous replication	usually a few seconds
+Synchronous replication	≈ 0
+RTO is set by how ready your standby is and how fast you can move traffic. Both are targets the business agrees on before the disaster, and smaller numbers cost more money.
+
+Four disaster recovery strategies
+AWS describes these in its disaster recovery guidance, from cheapest to most expensive.
+
+#	Strategy	How	On disaster	RPO	RTO
+1	Backup and restore	regular backups (database snapshots) copied to object storage in another region (storage lesson)	build everything in the new region and restore	hours	hours
+2	Pilot light	core data replicated continuously (a live database replica); the rest off or tiny	start the servers and scale up	minutes	tens of minutes
+3	Warm standby	a scaled-down but fully working copy, always running	scale it up and redirect traffic	seconds to minutes	minutes
+4	Multi-site active-active	full capacity in two or more regions, all serving real users	the other regions carry on	≈ 0 to seconds	≈ 0
+Backup and restore is the cheapest: you mostly pay for storage.
+Pilot light is named after the small flame in a gas heater: small, always on, ready to light the burner.
+Active-active is the most expensive and the most complex: writes in two regions can conflict (CAP and PACELC, module 10).
+On one chart: from backup and restore to active-active, RPO and RTO fall from hours to near zero, and the cost climbs step by step. The ranges are approximate; real numbers depend on your data, your automation and how often you practice.
+Going multi-region
+Replicating data: a Mumbai ↔ Frankfurt round trip takes about 150 ms, and synchronous replication would add that to every write. So cross-region replication is usually asynchronous. If both regions accept writes, two can conflict, and you need a rule like last writer wins (module 10).
+A simpler pattern: one write region (the leader) plus read replicas in every region. Reads stay local and fast, writes go to the one leader. On disaster, promote a replica in another region (e.g. Frankfurt).
+Routing users: Geo DNS answers each user with the nearest healthy region. Anycast announces one IP address from many places, and the network carries each user to the closest one; CDNs use it (module 5).
+Data residency: some laws require certain data, like personal or payment data, to stay inside one country. So you can't always copy everything everywhere.
+Backups done right
+Replication copies mistakes too: run DROP TABLE courses and the replica drops it a moment later. You still need backups.
+The 3-2-1 rule: 3 copies of the data, on 2 different kinds of storage, with 1 copy off-site.
+Point-in-time recovery: restore last night's snapshot, then apply the write-ahead log up to a chosen moment, like 1 s before the bad query. Archive the WAL continuously to object storage, and RPO drops from a day to minutes or less.
+Immutable and air-gapped: some backups are write-once (nobody can change or delete them for a set time) or disconnected from your network. Why? Ransomware often goes after the backups first.
+Test your restores: restore on a schedule, and time it.
+Tip
+An untested backup is not a backup. It's a hope.
+
+Chaos engineering
+Deliberately kill instances, or a whole zone, in a controlled way, and check that failover really works. Netflix's Chaos Monkey randomly shuts down production instances. Teams also run game days: planned drills where they fail over for real.
+
+Choosing for allcsvideos.com
+Not every piece of data needs the same protection, so choose per component.
+
+Component	Protection	RPO	RTO
+Payments DB (Postgres)	sync replica in a second zone + warm standby in another region	≈ 0 for a zone, seconds for a region	minutes
+Video files (object storage)	already copied across zones; add cross-region replication; the CDN keeps serving popular videos from edge caches	minutes	minutes
+Analytics (view statistics)	nightly backup and restore: a day of loss is annoying, not fatal	24 h	a day
+Session cache (Redis)	no backup at all: users sign in again and the cache refills	none kept	rebuild it
+Spend money where losing data really hurts, and save it everywhere else.
+
+Trade-offs
+Trade-off	Detail
+Cost vs RPO and RTO	each step down the staircase can multiply the bill; a warm standby runs servers that mostly sit idle
+Complexity	active-active needs conflict handling, smarter routing and data in every region: more moving parts, more ways to fail
+Consistency	across regions, either wait ≈ 150 ms on every write (sync), or accept that a failover can lose the last few seconds (async)
+Correlated failures	one bad deploy pushed to every region at once takes them all down, so roll out in stages, one zone or region at a time (module 13)
+In the real world
+Where	What
+Cloud providers	built from regions (a geographic area) made of several isolated availability zones
+AWS DR guidance	describes exactly the four strategies: backup and restore, pilot light, warm standby, multi-site active-active
+Managed databases	a standby in a second zone that takes over automatically; cross-region read replicas you can promote
+Netflix	built Chaos Monkey, and ran bigger experiments that move all traffic out of an entire region
+allcsvideos.com	zones for everyday failures, a warm standby region for disasters, a failover drill every quarter
+The interview answer
+Start from the business, then pick the numbers: the business can tolerate at most one minute of lost payments and fifteen minutes of downtime, so RPO one minute and RTO fifteen minutes: the database runs a synchronous standby in a second availability zone and an asynchronous warm standby in another region, with DNS failover and quarterly failover drills.

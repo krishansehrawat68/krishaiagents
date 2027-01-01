@@ -1,0 +1,157 @@
+One video file, one size, sent as-is to every screen and every network fits almost nobody. The video pipeline fixes that in three moves: transcode the upload (in parallel) into a bitrate ladder of renditions, package each rendition into short keyframe-aligned segments listed in HLS and DASH manifests, and let the player adapt quality per segment while a CDN serves the small files. Module 17 (Design YouTube, Design Dropbox) starts with this same move: cut big media into small pieces.
+
+Key idea
+Transcode once, in parallel, into a ladder of renditions and codecs, so every device and network has a version that fits. Package each rendition into short, keyframe-aligned segments listed in HLS and DASH manifests (ideally one shared set of CMAF segments). The player adapts quality per segment from throughput and buffer, and the CDN serves those small, immutable files from the edge.
+
+The hook: one 2 GB file for everyone
+Meera uploads a new lecture on allcsvideos.com: one hour, 1080p, a 2 GB file (lecture-3.mp4). The simplest plan: store that file and send it as-is to every student.
+
+Viewer	Situation	What goes wrong
+Asha (phone, 4G, train in Mumbai)	her link gives ~3 Mbps; the file needs ~4.4 Mbps (2 GB over one hour)	waits ~40 s to start, then stalls every few seconds. A full download takes 16,000 Mb ÷ 3 Mbps ≈ 5,300 s ≈ 89 min for a 60-minute lecture
+Lukas (laptop, fast Wi-Fi, Frankfurt)	the browser downloads far ahead	he watches only 5 minutes; most bytes are wasted
+Smart TV	wants 4K	one size doesn't fit
+Older phone	can't decode HEVC, which Meera's camera recorded	can't play at all
+Intuition: a restaurant
+A restaurant serves one dish to very different guests:
+
+It prepares several portion sizes in advance (large, medium, small): renditions.
+It serves one small plate at a time, not the whole meal at once: chunks.
+The waiter watches you: slowing down → the next plate is smaller; hungry again → bigger. That's adaptive bitrate.
+Video works the same way: renditions made ahead of time, served in chunks, with the player as the waiter.
+
+Video basics
+Container = the box, like MP4 or WebM: holds the video track, the audio track, the timing (and an index).
+Codec = how each track is compressed: H.264 (AVC), H.265 (HEVC), VP9, AV1. H.264 plays almost everywhere; newer codecs make smaller files, but older devices can't always decode them.
+Three numbers: resolution (1920 × 1080), frame rate (30 fps), bitrate (bits per second needed).
+Compression: uncompressed 1080p at 30 fps is ≈ 750 Mbps; with H.264 it's ≈ 5 Mbps, roughly 150 × smaller.
+How: most frames aren't stored whole. A keyframe (I-frame) is a complete picture; the P-frames and B-frames after it store only what changed (in a lecture, mostly Meera's hand and the slide pointer).
+Watch out
+Decoding can only start at a keyframe. That decides where you're allowed to cut the video.
+
+Step 1: Transcoding into a bitrate ladder
+Decode Meera's original, then encode it again, several times. Each output is a rendition (one resolution at one bitrate); together they form the bitrate ladder.
+
+Rendition	Bitrate
+1080p	~5 Mbps
+720p	3 Mbps
+480p	1.2 Mbps
+360p	0.7 Mbps
+240p	0.4 Mbps (weakest networks)
+audio only	128 kbps, shared by every rendition
+These are typical values, not a standard; every platform tunes its own ladder.
+More than one codec: H.264 for every device, plus VP9 or AV1 where the device supports them, to save bandwidth.
+Per-title encoding: a slide lecture is easy to compress, an action movie isn't. Netflix has described choosing the ladder per video; Meera's slides might look sharp at 1080p with just 2 Mbps.
+Transcoding in parallel
+Encoding an hour of video into five renditions can keep one machine busy for well over an hour. So split the work:
+
+1
+Cut the original into 10-second pieces, at keyframes: a 60-minute lecture → 360 pieces.
+2
+Each piece in each rendition is one task: 360 × 5 = 1,800 tasks.
+3
+Tasks go onto a queue, and a fleet of workers picks them up (the messaging module).
+4
+With 100 workers, that's 18 tasks each: ready in minutes, not hours.
+text
+Copy
+Object storage → split (360 pieces) → queue → workers × 100
+  → merge + package (per rendition)
+  side branches: thumbnails · captions · quality check
+It's a graph of jobs (like batch processing): split → transcode in parallel → merge and package. Side branches make thumbnails and captions, and a quality check confirms every rendition plays.
+A worker dies? Only its 10-second task runs again, not the whole hour.
+It all starts with the object-created event from "Uploading large files": the upload lands in object storage and the event kicks off this graph.
+Step 2: Packaging into segments and manifests
+Each rendition is cut into short segments of a few seconds. Apple's guidance for HLS suggests ~6 s; many services use 2-6 s.
+
+Every segment starts on a keyframe, and keyframes line up across all renditions. So segment 42 covers the same moment in every rendition: the player can switch quality at any segment boundary and the picture never breaks.
+Manifest = a small text file listing the renditions and the segment URLs.
+Format	Manifest	Segments
+HLS (Apple)	master playlist master.m3u8: each rendition with its bandwidth and resolution → a variant playlist per rendition (1080p/index.m3u8: seg 0, seg 1, …)	.ts (MPEG transport stream) or fragmented MP4 (.m4s)
+MPEG-DASH (open standard)	manifest.mpd, written in XML	same idea, different format
+CMAF	-	one set of fMP4 segments that HLS and DASH both point to, instead of storing them twice
+For the one-hour lecture: 3,600 s ÷ 6 s = 600 segments per rendition × 5 renditions = 3,000 files.
+
+Step 3: Adaptive bitrate streaming
+On the viewer's device, the player downloads the master playlist first, then picks a rendition for every single segment, watching two signals:
+
+Throughput: how fast the last segments arrived.
+Buffer: how many seconds of video are downloaded but not yet played.
+Asha's train ride
+
+Moment	Throughput	Player	Buffer
+Open country	8 Mbps	1080p	24 s
+Enters a tunnel	1.5 Mbps: a 1080p segment takes longer to download than to play	still 1080p	drains: 24 → 18 → 12 s
+Steps down	1.5 Mbps	720p → 480p (1.2 Mbps), which the link can sustain	stops falling
+Out of the tunnel	8 Mbps	climbs back: 720p → 1080p	refills
+Asha sees a softer picture for a minute, but the video never stops.
+
+Throughput-based: pick the highest rendition below the measured bandwidth, with a safety margin.
+Buffer-based (e.g. BOLA): a full buffer can afford quality; a draining one means step down.
+Real players mix both signals.
+Fast start: begin low with a small first segment, so the picture appears in about a second; then climb.
+Seeking: jump to minute 40 → 2,400 s ÷ 6 = segment 400; fetch that one file. Same idea as range requests for large files, except every piece already has its own URL.
+Step 4: Delivery on a CDN
+Every segment is a plain file fetched with a normal HTTP GET: exactly what a CDN caches best.
+
+text
+Copy
+Object storage → Origin shield
+  → Edges (Mumbai · Frankfurt · Singapore)
+  → thousands of phones, laptops on Wi-Fi, smart TVs
+When a lecture is popular, its segments sit at the edge: thousands of students in Mumbai are served from Mumbai, and the origin barely notices.
+Segments never change once written, so they get a long TTL, even a year (Cache-Control: max-age = 1 year, immutable). Each URL names one exact rendition and segment number.
+A live playlist changes every few seconds, so it gets a TTL of just 1-2 s.
+Storage per hour of video
+
+Quantity	How	Result
+All renditions	5 renditions × ~2 Mbps each	≈ 10 Mbps
+One hour	10 Mbps × 3,600 s = 36,000 Mb	4.5 GB (vs 2 GB for the original)
+Library	10,000 hours × 4.5 GB	≈ 45 TB, before extra codecs and replicas
+Live streaming
+Same pieces, made in real time. Meera's stream goes to an ingest server that transcodes on the fly, cuts each segment as soon as it's complete, and appends it to the playlist. Players keep re-fetching the playlist, download each new segment, and keep a few buffered.
+
+Approach	How	Delay
+Standard HLS / DASH	full segments, a few buffered: 3 × 6 s	≥ 18 s behind
+Low-latency HLS / DASH	segments split into small parts, published while the segment is still being made	≈ 2-5 s
+WebRTC	built for video calls	< 1 s (for a real conversation)
+Thumbnails, captions, DRM
+Thumbnails: while transcoding, grab a frame every few seconds and pack them into one sprite image. Hover over the progress bar, and the player shows the matching tile.
+Captions: WebVTT files: plain text with timestamps, one file per language (english.vtt, hindi.vtt, german.vtt), listed in the manifest.
+DRM: for paid lessons, segments are encrypted. The player gets the key from a license server through the device's DRM system: Widevine, FairPlay or PlayReady.
+Signed URLs or signed cookies on the CDN, so only signed-in, paying students can fetch segments (the authentication and uploads lessons).
+Progressive download vs adaptive streaming
+Progressive download (one file)	Adaptive streaming
+Start time	long buffer first	starts low, about a second
+Stalls	whenever the network is slower than the video	steps down instead
+Wasted bandwidth	downloads far ahead	only about 30 s buffered
+Seeking	range requests into one huge object	fetch the segment for that moment
+Devices	one size for everyone	a rendition + codec per device
+CDN	one huge object	small, immutable files that cache perfectly
+The cost: adaptive needs a transcoding pipeline and a few times more storage. For any serious video platform, that's worth it.
+
+Beyond video: chunked files
+Dropbox (problem 2) uses the same trick for files like lecture-notes.pdf:
+
+A big file is split into blocks of ~4 MB, each named by a hash of its content.
+Deduplication: same content, same hash; an identical block (7c21 appearing twice) is stored only once.
+Resumable: a dropped upload resumes from the last finished block.
+Delta sync: edit one page and only the changed blocks are uploaded (1 block, not 8, between version 1 and version 2).
+Trade-offs
+Choice	Pro	Con
+More ladder steps	smoother switching	more storage, more encoding work
+AV1	noticeably smaller files at the same quality	much slower to encode
+Short segments	lower latency, faster switching	more requests, more files, slightly worse compression (every segment starts with a keyframe)
+Long segments	compress better, fewer requests	the player reacts more slowly
+AV1 pays off for a video watched a million times, not one watched ten times, so platforms often save newer codecs for popular videos and keep the long tail in H.264.
+2-6 s is the usual middle ground for segment length.
+In the real world
+As publicly described (details change over time):
+
+Who	What
+YouTube, Netflix	adaptive streaming over CDNs
+Netflix Open Connect	its own CDN: cache appliances inside internet providers' networks; Netflix also popularized per-title encoding
+FFmpeg	the open-source workhorse for transcoding and packaging, run on fleets of workers
+AWS Elemental MediaConvert	a managed transcoding service
+AV1	being adopted by major platforms (including YouTube and Netflix) for devices that can decode it
+Tip
+Say it like this: "When a video is uploaded we split it into segments and transcode them in parallel into a bitrate ladder (1080p down to 240p), package them as HLS and DASH with short keyframe-aligned segments, and serve everything from a CDN. The player adapts the rendition per segment to the viewer's bandwidth, so it starts fast and doesn't stall." Expect follow-ups: how long are your segments and why, how do you handle live streams, and how do you protect paid content?

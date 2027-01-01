@@ -1,0 +1,216 @@
+Design the Trending now shelf on the allcsvideos.com home page: the 10 most-watched courses for the last 5 minutes, the last hour and the last 24 hours, plus the most-searched terms per country and category. Behind it, every view and search is an event: about 1 billion a day, up to 50,000 a second at peak. The obvious answer, one GROUP BY query (Code tab), scans a billion rows every minute for every window, country and category, and is stale before it finishes. This is the heavy hitters problem (YouTube trending, Twitter trends, top Google searches): find the most frequent items in an endless stream.
+
+Key idea
+Count incrementally, never from scratch. A min-heap of size K keeps the top in O(log K) per event, and a Count-Min Sketch keeps memory fixed with a small, bounded over-count. Partition by item ID so local top-K lists merge correctly; pre-aggregate and salt hot items. Slide windows over 1-minute buckets with event time and watermarks, precompute lists into Redis sorted sets, and keep an exact nightly batch path for the daily truth (Lambda).
+
+Requirements
+Scope questions
+Question	Answer	What it tells you
+How big is K?	10 on the shelf, up to 100 for internal dashboards	small lists, K ≤ 100
+Which time windows?	5 minutes, 1 hour, 24 hours, all sliding: "the last hour" is the 60 minutes before now, not since the top of the hour	sliding windows, 3 sizes
+Exact or approximate?	approximate live (nobody notices 48,213 shown as 48,250); the daily report for course creators must be exact	approximate live, exact daily
+How fresh?	within about a minute: a viral course should show up quickly	recompute every minute
+What scale?	~1 billion events/day, peaks of 50,000/s	a stream, not a table
+Global or broken down?	global + per country + per category (e.g. top programming courses in India)	one list per window × dimension
+The shape: an endless, high-volume stream in; many small leaderboards out; fresh, fast and close enough.
+
+Functional
+Ingest every view and search event, from every service.
+Return the top K items for a window and a dimension, like the top 10 programming courses in India in the last hour.
+Non-functional
+Low latency: the shelf loads with the home page, so answers come from a cache, in a few ms.
+Fresh: a new trend shows up within ~1 minute.
+Scalable ingest: 50,000 events/s, and growing.
+Fault tolerant: a failed worker must not lose its counts.
+Accurate enough: a small error is fine, as long as it's bounded.
+Memory-efficient: every window × dimension needs its own counts, which forces a choice: exact counts or approximate ones.
+Estimation
+Quantity	How	Result
+Traffic	1 billion ÷ 86,400 s	≈ 11,600 / s; peak 50,000 / s
+Raw data	1 billion × 100 B	100 GB / day: easy to keep in object storage
+Ingest at peak	50,000 × 100 B	5 MB / s: easy for Kafka
+Exact, one list	10 M distinct items × (50 B key + 8 B count)	≈ 600 MB, before hash map overhead
+Lists	3 windows × ~250 dimensions (global + ~200 countries + ~50 categories)	750
+Exact, all lists	750 × 600 MB	≈ 450 GB worst case
+Sketch, all lists	4 rows × 100,000 counters × 4 B = 1.6 MB, × 750	≈ 1.2 GB, fixed size
+Reads	served from a cache	10,000 / s, a few KB per list
+The hard part isn't bandwidth or storage: it's counting in memory, across many windows and dimensions.
+
+API
+Method	Endpoint	Purpose
+GET	/v1/trending?window=1h&k=10&country=IN&category=programming	the top K for a window, with optional filters. Returns the window, computed_at, approximate: true, and a ranked list of items with counts
+Mark counts as approximate, so nobody treats the live view as an official number.
+Ingest has no public API: services publish events to an internal stream, fire and forget, so a slow pipeline never slows a video page.
+Cacheable: Cache-Control: public, max-age=30, so a CDN can serve the popular lists.
+Data model
+1. Raw event (Kafka, object storage), ~100 B
+Field	Example
+item_id	system-design
+type	view
+user_id	u_asha
+country	IN
+category	programming
+event_time	10:05:12
+2. Per-minute aggregate (column store)
+Minute	Dimension	Item	Count
+10:05	IN	system-design	1,204 views
+These rows feed the reports and let you rebuild any window later.
+
+3. Top-K list (Redis sorted set)
+One per window and dimension. The key names the list: trending:1h:IN:programming.
+Each member is an item, scored by its count, so the top 10 is one command: ZREVRANGE key 0 9 WITHSCORES.
+TTL of 10 minutes: if a list stops being updated, it expires instead of showing stale trends forever.
+Counting state (sketches and heaps) lives inside the streaming job, checkpointed (module 12).
+
+High-level design
+Collectors: validate each event and add the country and category.
+Kafka: partitioned by item ID, so all events for one course land on the same partition.
+Stream counters (a Flink job): read partitions in parallel; each worker counts its items in 1-minute windows and keeps a local top K.
+Aggregator: every minute, merges local lists into a global top K for each window and dimension.
+Redis: stores the lists as sorted sets.
+Trending API behind a CDN: reads one sorted set and returns.
+Batch path: events copied from Kafka into object storage; a nightly Spark job counts them exactly.
+text
+Copy
+Apps → Collectors → Kafka (by item ID) → Flink counters
+  → Aggregator → Redis sorted sets → Trending API → CDN → Home page
+Kafka → Object storage → Nightly Spark job → exact reports + 24 h
+Write path (one view)
+
+1
+The app sends the event to a collector, which validates and enriches it.
+2
+The collector publishes to Kafka, keyed by item ID.
+3
+A Flink worker counts it in the current 1-minute window and updates its local top K.
+4
+Every minute, the aggregator merges the local lists and writes them to Redis.
+Read path (the shelf)
+
+1
+The home page calls the trending API through the CDN.
+2
+The API reads one sorted set and returns.
+That's the speed layer: approximate, fresh within a minute. The nightly job overwrites the 24-hour lists with exact ones. A fast path and an exact path, merged at serving time: the Lambda architecture (module 12).
+
+Deep dive: Why the naive answers break
+Naive one: one server with a hash map. Each event adds 1 to its item's count; every minute, sort the map and take the top 10.
+Sorting 10 million entries every minute is slow, and the map holds every distinct item: ≈ 600 MB for one list.
+One server can't keep up with 50,000 events/s, and when it fails, every count is gone.
+Naive two: write every event to a database and every minute run GROUP BY ... ORDER BY n DESC LIMIT 10.
+The 24-hour view scans ≈ 1 billion rows. Even a fast warehouse takes tens of seconds, and 750 lists means 750 such queries a minute.
+Both recount everything from scratch. You need to count incrementally, as events arrive, and keep only the top.
+
+Deep dive: Exact counting with a min-heap
+Keep the hash map of counts, but stop sorting. Next to it, keep a min-heap of size K holding the current top K. The smallest of the top K sits at the root: the bar a newcomer must beat.
+
+Example, K = 3: the heap holds Kafka 7, Python 9, System Design 12. Root: Kafka (7).
+
+Event	New count	Compare	Result
+Docker	7 → 8	8 > root 7	pop Kafka, push Docker; new root Docker (8)
+Python	9 → 10	already in the heap	update; heap stays in order
+Go	2	2 < root 8	nothing happens
+Each update costs O(log K): with K = 100, about 7 steps.
+But the hash map still holds every distinct item: 10 million keys, 600 MB per window and dimension. The heap solved time, not memory.
+Deep dive: Approximate counting with a Count-Min Sketch
+Replace the hash map with the Count-Min Sketch from lesson 1: d rows of w counters, one hash function per row. Fixed memory, however many items show up.
+
+1
+For each event, add 1 to the item's cell in every row.
+2
+Read its estimate: the minimum of those cells. Docker's cells read 9, 8, 11, 8 → estimate 8.
+3
+Do exactly what you did before: compare the estimate with the heap's root and swap if it's bigger.
+The heap holds the names, so the sketch doesn't have to. Memory: one sketch + K names.
+The catch: collisions only add, so estimates can be too high, never too low. A small course could look a little bigger.
+How much bigger? ε ≈ e / w × total; the chance of a bigger error is δ ≈ e^(−d).
+This sketch: w = 100,000, d = 4. Over an hour of ≈ 42 million events → at most ≈ 1,100 extra views, about 98% of the time.
+The top courses get hundreds of thousands of views an hour, so an error of 1,100 doesn't change the ranking.
+Deep dive: Partition and merge
+One machine can't count everything, so you split the stream across workers and merge. How you split matters.
+
+Option 1: random split (2 workers, K = 1):
+
+A	B	C	Local top 1
+Worker 1	10	9	1	A (10)
+Worker 2	1	9	10	C (10)
+True totals	11	18	11	B
+Merging the winners gives A 10 and C 10, but B is the real winner and neither worker reported it. With random splits, an item can be second everywhere and first overall.
+
+Option 2: partition by item ID. Every event for B goes to the same worker, so each worker has the complete count for its items, and the true top K must appear in the local lists. With 32 workers and K = 100, the aggregator merges 3,200 candidates and keeps the top 100.
+
+If you must split randomly: sketches merge. Add two Count-Min Sketches cell by cell and you get exactly the sketch of the whole stream. Send more candidates from each worker (the top 2 here, so B shows up), then score every candidate on the merged sketch: B gets 18.
+
+Choice: partition by item ID. It's simply the Kafka partition key, so each worker owns its items end to end.
+
+Deep dive: Hot items
+Partitioning by item has one weak spot: a viral course. "Gen AI for Beginners" gets 20,000 views/s, all hashing to one partition and one worker, which handles about 10,000/s. It falls behind while the others sit idle: the hot key problem (module 7).
+
+Fix one: pre-aggregate in the collectors. Each collector sums views per item for 1 second and sends one message: "Gen AI, +400". That's the combiner idea from MapReduce (module 12): 50 collectors send 50 messages/s instead of 20,000.
+Fix two: salting the hottest keys. Add a suffix 0-9: one key becomes 10 keys on 10 workers, ≈ 2,000/s each. The aggregator adds the 10 partial counts back together before ranking. The counts themselves show which items are hot, so salting can switch on automatically.
+Deep dive: Windows
+How do you get "the last hour", every minute?
+
+Count in tumbling 1-minute buckets (module 12). Each bucket holds the counts, or a sketch, for one minute.
+Keep the last 60 buckets in a ring buffer. The last hour = the sum of those 60.
+Every minute the window slides: add the newest bucket and subtract the one that falls off: 2 operations, not 60. Sketches allow this too: you can subtract exactly what you added, cell by cell.
+Last 5 minutes = the newest 5 buckets. 24 hours = roll minutes up into hourly buckets and keep 24 of those.
+Event time: an event belongs to the minute the view happened, not when it reached you.
+Watermark: a phone on a train sends its views 40 seconds late. A watermark tells each window when to close, say 60 seconds after its minute ends.
+Anything later goes to a side output, and the nightly job counts it, so the daily lists stay exact.
+Deep dive: Serving, and what trending means
+Every minute, the aggregator writes a new key (e.g. trending:1h:IN:new) then RENAMEs it over the old one, so readers never see half a list.
+The API reads one sorted set (ZREVRANGE trending:1h:global 0 9): the top 10 by score, in under a millisecond.
+Global lists are the same for everyone, so the CDN caches them for 30 seconds: most of the 10,000 queries/s never reach you.
+Popular isn't trending. Python for Beginners gets 50,000 views every hour; it would top the list forever. Trending means growing faster than usual:
+
+Course	Views this hour	Usual for this hour	Score
+Python for Beginners	50,000	50,000	1
+Gen AI for Beginners	6,000	300	20: trending
+A simpler option: exponential decay. Every 10 minutes, halve every score, then add the new views. Old popularity fades, and new spikes stand out.
+
+Deep dive: Accuracy - live and exact together
+Speed layer: the streaming job with sketches. Fresh within a minute, small in memory, bounded error.
+Batch layer: every night, a Spark job reads the day's raw events from object storage and counts them exactly, no sketches (100 GB is easy for a batch job). It writes the exact daily report and overwrites the 24-hour list.
+That's Lambda, with two codebases to keep in step.
+Kappa alternative: one streaming job, with exact counts for the daily view; on a bug, replay the Kafka log.
+Pick: Lambda. The daily report must be exact and raw data is cheap to keep: approximate and fast for minutes and hours, exact for days.
+Scaling and bottlenecks
+#	Bottleneck	Problem	Fix
+1	Ingest throughput	every event passes through Kafka	more partitions and collectors; 5 MB/s is small, but plan for 10 × growth
+2	Aggregator fan-in	candidates from every worker, for 750 lists	merge in a tree, or split the lists across aggregators
+3	Memory	windows × dimensions, each with its own counts	sketches, limit the dimensions you support, drop combinations nobody reads
+4	Hot keys	one viral course floods one worker	pre-aggregate in collectors, salt the hottest items
+5	Late data	phones send events late	watermarks with a little allowed lateness; the nightly job fixes the rest
+Trade-offs
+Decision	Choice	Why	Alternative
+Exact or approximate?	Both: sketch live, exact nightly	sketches are small and fixed	exact everywhere: precise, but memory grows with every item; sketches alone over-count a little
+Stream or batch?	Both (Lambda)	stream is fresh; batch is simple and exact	stream only: complex; batch only: a day late
+Partition	By item ID	local top-K merges are correct	random: even load, but needs mergeable sketches and more candidates (by item needs salting for hot items)
+Precompute or on demand?	Precompute every minute	instant reads	on demand: avoids lists nobody reads, but only suits rare dimensions
+Where reads come from	Redis sorted sets	reads independent of the pipeline	query the stream job's state: one hop less, but ties the shelf to the job's health
+Follow-up questions
+Personalized trending? Trending among people like you: count per segment (country, interests) and blend in the user's own history. Keep segments few, or memory explodes.
+Bots and spam? Dedupe per user: count unique viewers with a HyperLogLog per item, not raw views, and drop known bots at the collectors.
+Trending as acceleration? Compare the last 5 minutes with the 5 before them: a fast rise beats a big total. Add a minimum, so going from 3 views to 30 isn't a trend.
+Per-region rollups? Count per country, close to the users, then add the lists up into regions and global. Sketches merge, so rollups are cheap.
+Top K over any time range? Keep hourly and daily aggregates in a column store and add up the buckets the range covers. Seconds, not milliseconds, which is fine for analysts.
+Final design
+text
+Copy
+Clients → Collectors (pre-aggregate) → Kafka (partitioned by item ID)
+  → Flink: 1-min buckets, Count-Min Sketch + min-heap, salt hot items
+  → Aggregator (every minute, every window × dimension)
+  → Redis sorted sets → Trending API → CDN
+Kafka → Object storage → nightly Spark → exact daily lists + reports
+1
+Clients send events to collectors, which pre-aggregate and publish to Kafka, partitioned by item ID.
+2
+A Flink job counts in 1-minute buckets with a Count-Min Sketch and a min-heap per worker, and salts the hottest items.
+3
+The aggregator merges the local lists every minute, for every window and dimension, into Redis sorted sets.
+4
+The trending API serves them, behind a CDN.
+5
+The batch path: raw events in object storage and a nightly Spark job for exact daily lists and reports.
+Fast and approximate for minutes and hours. Exact for days.

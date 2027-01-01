@@ -1,0 +1,183 @@
+An index is a separate, sorted structure that maps a key to the location of its row. This lesson shows why a query without one is a full table scan, how primary, secondary, composite and covering indexes work, how a B+ tree stores an index in a few levels of pages, how an LSM tree trades lookups for very fast writes, and what every index costs.
+
+Key idea
+An index turns an O(n) full table scan into an O(log n) lookup, but every index slows writes down. B+ trees are wide, shallow trees of pages: 3 or 4 levels cover billions of rows, and linked leaves make ranges cheap, but writes update pages in place (random writes). LSM trees batch writes in a memtable, flush sorted SSTables sequentially, and compact them in the background: choose them for write-heavy workloads.
+
+The hook: 3 seconds → 2 ms
+The allcsvideos enrollments table gets one row every time a student joins a course. After a few years: 50 million rows.
+A student opens My Courses, and the app runs SELECT * FROM enrollments WHERE user_id = 42;. The database checks every single row, and the page spins for 3 seconds.
+Add one line, an index on user_id. Same query, same 50 million rows: 2 ms. That's 1,500 × faster.
+What did that one line build, and why is it so fast?
+
+Intuition: the index at the back of a textbook
+An 800-page textbook. You want the page on B-trees.
+Slow: start at page 1 and flip through every page until you find it.
+Smart: turn to the index at the back. The words are sorted, so you find "B-tree" in seconds, next to a page number, 412, and jump straight there.
+A database index is the same: a small, sorted list of keys, each pointing to where the full row lives.
+
+Without an index: a full table scan
+A database stores rows in pages: fixed-size blocks, usually 8 KB in PostgreSQL.
+Each page holds about 80 enrollment rows, so 50 million rows fill about 625,000 pages.
+The rows are in no useful order: user 42's enrollments could be on any page.
+So the database does a full table scan: it loads page after page and checks every row against user_id = 42.
+Fact	Value
+Work	grows with the table size: O(n)
+Disk read	about 5 GB of pages, for a handful of matching rows
+Double the table	the query takes twice as long
+Scanning pages in order helps (sequential beats random, module 2), but it's still gigabytes.
+
+What an index is
+An index on user_id holds one entry per row: the user ID plus a pointer to the row (which page, and which slot in that page).
+
+user_id	page	slot
+5	4,410	2
+17	9,104	3
+23	77	6
+42	211	7
+42	5,880	2
+42	90,113	5
+57	312	1
+64	18,020	4
+88	2,031	8
+The entries are sorted, so all of user 42's entries sit right next to each other.
+Sorted means binary search (from the DSA course): check the middle, throw away half, repeat. For 50 million entries that's about 26 steps instead of 50 million checks: O(log n).
+Then it follows each pointer and fetches only the pages it needs (pages 211, 5,880 and 90,113).
+The table itself doesn't change. The index is extra data, kept in sync on every insert, update and delete.
+Primary and secondary indexes
+Primary index: built on the primary key (the enrollment id). In MySQL's InnoDB, the table itself is stored inside this index, sorted by that key: a clustered index. A table can only be sorted one way, so it has at most one clustered index.
+Secondary index: every other index, like user_id. It stores the key plus a way to find the row.
+In InnoDB, that's the primary key, so a lookup takes two hops: secondary (42 → id 1003), then primary (id 1003 → full row).
+In Postgres, rows live in an unsorted heap, so every index is secondary and points straight to a row location (page, slot).
+Composite and covering indexes
+A composite index covers more than one column: (user_id, created_at). Entries are sorted by user_id first, then by created_at within each user, like a phone book sorted by last name, then first name.
+
+Query	Uses the index?	Why
+WHERE user_id = 42	yes	all of user 42's entries form one block
+WHERE user_id = 42 AND created_at >= '2026-01-01'	yes	jump to user 42, then scan only the matching dates
+WHERE created_at >= '2026-01-01'	not well	dates are scattered across every user, like searching a phone book by first name
+The leftmost-prefix rule: a composite index helps queries that filter on its first columns, in order: (user_id) and (user_id, created_at) yes, (created_at) no.
+
+Covering index: if a query asks only for columns already in the index (like created_at for user 42), the database answers from the index alone and never touches the table. Postgres calls this an index-only scan.
+
+The B+ tree
+Most relational databases store indexes as a B-tree, more precisely a B+ tree.
+
+Built from pages on disk, usually 4-16 KB (PostgreSQL 8 KB, InnoDB 16 KB). One page = one node.
+A key is small, so one node holds hundreds of keys: a high fanout.
+Root at the top, internal nodes in the middle, leaves at the bottom.
+Internal nodes hold only keys and child pointers: they're signposts. The leaves hold every key, each with a pointer to its row.
+text
+Copy
+Root:          [30 | 60]
+Internal:  [10|20]   [40|50]   [70|80]
+Leaves:   … [30 33 36] [40 42 45] [50 54 57] …
+Look up user 42:
+
+1
+Root: 42 is between 30 and 60 → follow the middle pointer.
+2
+Internal node: 42 is between 40 and 50 → follow that pointer down.
+3
+Leaf: find 42 with its row location. Done.
+3 page lookups, one per level. The top levels are used so often that they usually stay cached in memory.
+
+Why so few levels? (fanout 500)
+Levels	Keys	Holds
+1	500	500
+2	500 × 500	250,000
+3	500³	125,000,000 (the 50 million enrollments fit easily)
+4	500⁴	62,500,000,000
+Even a giant table is only 3 or 4 page lookups away.
+
+Linked leaves make ranges cheap
+The leaves are linked left to right. For user_id BETWEEN 40 AND 55: find 40 with one lookup, then walk along the leaves (40, 42, 45, 50, 54) until 57 > 55, and stop. No climbing back up the tree. Range scans and ORDER BY both benefit.
+
+Inserts and page splits
+1
+Insert 36: the database finds the right leaf and adds the key in sorted order: [30 33 36].
+2
+A page has a fixed size. In this small tree a leaf holds at most 4 keys, and leaf [40 42 45 48] is full (4/4).
+3
+Insert 43: no room, so the page splits. Half the keys move to a brand-new page: [40 42] (2/4) and [43 45 48] (3/4).
+4
+The parent gets a new key, 43, pointing to the new leaf: [40 | 43 | 50].
+5
+If the parent is full too, it splits as well. Rarely, splits go all the way up, and the tree grows one level taller.
+Where the work happened: on pages scattered across the disk. B-trees update pages in place, so each insert or update is a random disk write. Databases also log every change first for crash safety, but the page itself still has to be rewritten where it lives.
+
+The default in most relational databases: PostgreSQL, MySQL (InnoDB), SQL Server, Oracle.
+
+The LSM tree: when writes dominate
+Logging every click or storing metrics every second means far more inserts than lookups, and random disk writes become the bottleneck. The log-structured merge tree (LSM tree) fixes that.
+
+The big idea: never update data in place. Collect new data in memory and put it on disk in big, sorted batches.
+
+Writes
+1
+Every write is first appended to a write-ahead log on disk: a fast sequential append that makes it durable.
+2
+It also goes into the memtable: a sorted structure in memory. Keys arrive in any order (42, 7, 88, 23, 61, 15), but the memtable keeps them sorted (7, 15, 23, 42, 61, 88), and inserts are fast because it's all in memory.
+3
+When the memtable fills up (say 64 MB), it's flushed to disk as an SSTable (sorted string table): one long sequential write, the fastest thing a disk can do. The file is immutable: never changed again.
+4
+A fresh memtable takes over, and the old log can be thrown away. SSTables pile up, newest on top.
+Updates never change old files: they write a newer version of the key (42 v2).
+Deletes write a special marker, a tombstone (23 ✝): this key is gone.
+Lookups: newest first
+Look up key 61:
+
+Step	Where	Result
+1	memtable	not here
+2	SSTable 3 [30 50 77]	not here
+3	SSTable 2 [12 61 95]	found 61: the first match is the newest version (the older 61 in SSTable 1 is never read)
+Checking many files could be slow, so each SSTable has a Bloom filter (module 5). If it says definitely not here, the file is skipped without touching the disk.
+Inside a file, a small index jumps to the right block.
+Compaction
+Files keep piling up, full of old versions and tombstones. In the background the database runs compaction: it merges several SSTables into one, like the merge step of merge sort.
+
+text
+Copy
+SSTable 4: 23 ✝  42 v2
+SSTable 3: 30 50 77
+SSTable 2: 12 61 95
+SSTable 1: 7 15 23 42 61 88
+Compacted: 7 12 15 30 42 v2 50 61 77 88 95
+For each key, only the newest version survives: the old 42 is dropped, and 23 is removed, tombstone and all.
+Result: fewer, bigger files, less wasted space, faster lookups.
+Powers: Cassandra, RocksDB, LevelDB, HBase, ScyllaDB.
+
+B-tree vs LSM tree
+B-tree	LSM tree
+Write throughput	random page writes	sequential, batched: wins
+Lookup latency	one root-to-leaf path: often wins	memtable + several files
+Range scans	walk the linked leaves	merge sorted files (both fine)
+Write amplification (one app write → many bytes on disk)	rewrites a whole page to change one small row	rewrites the same data on every compaction
+Space amplification (more disk than live data needs)	partly empty pages after splits	old versions and tombstones until compaction
+Compaction	-	background disk and CPU cost; when it falls behind, lookups slow and latency spikes
+Tip
+Read-heavy (most web apps) → B-tree. Write-heavy (logs, metrics, time series) → LSM tree.
+
+The cost of indexes
+Why not index every column? Every index costs something on every write.
+
+Insert 1 enrollment into a table with 4 indexes (idx_user, idx_course, idx_created, idx_status): 5 writes, the row plus one per index.
+Each index also takes disk space, and memory to keep its busy pages cached.
+Index with a purpose:
+
+Index the columns you	Example
+filter on	WHERE user_id = 42
+join on	JOIN courses ON …
+sort on	ORDER BY created_at
+Skip low-cardinality columns. A status column with only 3 values (active, completed, refunded) splits the table into 3 huge groups of ≈ ⅓ each. An index that matches a third of the table doesn't help much; scanning is often cheaper.
+Don't guess: use EXPLAIN. Put it in front of a query, and the database shows its plan: Index Scan using idx_user (fast) or Seq Scan on enrollments (full scan).
+Other kinds of index
+Index	How	Good for	Limit
+Hash	hash(42) → jump straight to its bucket	exact matches	no ranges or sorting: hashing destroys the order
+Full-text (inverted)	each word → the documents that contain it (index → docs 3, 7, 12; tree → 7, 9; merge → 12, 15)	search (module 9)	-
+Geospatial	finds things near a location	drivers near a rider (location-based designs later)	-
+In the real world
+Where	What
+PostgreSQL, MySQL	B+ tree indexes by default. Every primary key gets one automatically
+Cassandra, ScyllaDB	LSM trees for heavy writes: messages, events, sensor data
+RocksDB	an LSM storage engine embedded inside many other databases and services
+The everyday fix	the most common fix for a slow query is still the hook's: find the missing index with EXPLAIN, and add it

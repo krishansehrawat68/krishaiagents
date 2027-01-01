@@ -1,0 +1,184 @@
+An ML system is much more than a model: data, features, training, serving and monitoring are most of the work. This lesson covers the ML lifecycle, training vs inference (online and batch), safe model rollout, feature stores with point-in-time correct training, and the multi-stage recommendation funnel: candidate generation, ranking and re-ranking.
+
+Key idea
+The model is a small box; the rest is the system. Train offline and reproducibly; infer online per request or in batch. Use a feature store that defines each feature once and fills an offline store (point-in-time correct training) and an online store (millisecond serving), so training and serving can't drift. Recommend with a funnel: cheap candidate generation for recall, a heavier ranking model for precision, then business rules: 50,000 → 500 → 50 → 10. Ship behind shadow, canary and A/B tests, and watch for drift.
+
+The hook: 92% offline, broken online
+Priya, a data scientist at allcsvideos.com, wants a "Recommended for you" row on every student's home page. She trains a model in a notebook on last month's data: 92% accuracy offline. Ready to ship. Then it goes live, and things fall apart:
+
+Problem	What happened
+Feature code differs	in training, "lessons watched this week" came from the warehouse; in production, another service computes it slightly differently. The model sees inputs it never learned from
+Freshness	some inputs are a day old, so a student who just finished the Kafka lesson gets it recommended again
+Time per request	scoring all 50,000 lessons for every student takes 800 ms per request; the home page crawls
+Quality over weeks	it quietly gets worse, and nobody notices, because nobody is watching
+Four problems, and none of them is the model. Google's 2015 paper, Hidden Technical Debt in Machine Learning Systems, made the point: the model code is only a small box. Data, features, serving and monitoring are most of the system.
+
+Intuition: a restaurant
+In the restaurant	In ML
+Test kitchen: recipes created slowly, with time to try, taste, adjust	training: builds the model
+Supply chain: fresh ingredients, prepped, delivered every day	features: the inputs
+Line cooks: a dish in minutes, many guests at once, the same recipe every time	inference: uses the model, live
+Waiter, then chef: nobody cooks the whole menu; the waiter suggests a shortlist, the chef picks the best few	candidate generation → ranking
+A great recipe with stale ingredients and slow cooks is still a bad dinner.
+
+The ML lifecycle
+A machine learning system is a loop, not a one-off:
+
+1
+Collect data: every click, play and finish becomes an event, flowing through Kafka into the data lake (module 20).
+2
+Labels: what are you predicting? Did the student click the lesson, and did they finish it?
+3
+Features: the inputs, computed from raw data.
+4
+Train a model on them.
+5
+Evaluate offline, on data it hasn't seen.
+6
+Deploy behind an API.
+7
+Monitor it in production.
+8
+Retrain as fresh data arrives. Then the loop goes round again.
+Every stage can break the system.
+
+Training vs inference
+Training is offline:
+
+A batch job reading a big dataset from the warehouse or lake: say 90 days of events, 2 billion rows.
+Runs for hours, on GPUs or many CPUs. Throughput matters, not latency: nobody waits on a single example.
+Must be reproducible: version the data snapshot, the code and the settings, and store each trained model in a model registry like MLflow. Then you can say exactly which data and code made model v7, and roll back to v6.
+Inference is the model making predictions, in two kinds:
+
+Online inference runs per request: Meera opens the home page and you must answer in, say, under 50 ms. Fresh, reacts to what she just did, but every request pays for features and scoring, live.
+Batch inference precomputes predictions on a schedule: every night, score every student and store their top 10 in a key-value table; the page just looks them up. Cheap and simple, but stale: Meera finishes the Kafka lesson at 9 AM and still sees it until tomorrow.
+That's the batch vs stream choice from module 12.
+
+Serving a model online
+Wrap the model in a model server behind an API: features in, a score out.
+Run several replicas behind a load balancer and autoscale with traffic, like any stateless service.
+Small models (gradient-boosted trees) run happily on CPUs; big neural networks may need GPU servers.
+Quantization shrinks a model by storing its weights in fewer bits: 8-bit integers instead of 32-bit floats. Smaller and faster, for a small loss in accuracy.
+Shipping a new model is risky, so reuse the deployment tools from module 13:
+
+1
+Shadow mode: the new model scores real traffic, but its answers are only logged, never shown. Compare them with the old model's.
+2
+Canary: send 5% of users to it and watch the metrics.
+3
+A/B test: split users into groups and measure what matters, like lessons completed, not just offline accuracy.
+4
+Roll back to the previous version in the registry, in seconds, if anything looks wrong.
+Features
+A feature is an input to the model, computed from raw data.
+
+Kind	Describes	Examples (Meera and the Kafka lesson)
+User	the student	lessons_7d = 4, top topic = streaming, completion rate = high
+Item	the lesson	popularity = high, rating = 4.8, length = long, level = advanced
+Context	the moment	time = 9 PM, device = phone
+The model sees one row of numbers per example. Without a shared home for features, four problems appear:
+
+1
+Duplicated code: the data team writes each feature in SQL for training; the backend team rewrites it in Java for serving.
+2
+Training-serving skew: the two versions drift apart. One counts the last 7 days, the other this calendar week. The model gets inputs it never trained on.
+3
+Point-in-time leakage: training data accidentally uses values from after the prediction moment. The model learns from the future, looks brilliant offline, and fails live.
+4
+Slow lookups: counting a week of raw events inside a 50 ms request is far too slow.
+The feature store
+Four parts fix all four problems: registry · pipelines · offline store · online store.
+
+1
+Registry: each feature is defined once, with a name, an owner, and the code that computes it.
+2
+Feature pipelines: batch pipelines compute features from the warehouse every hour or day (module 20); streaming pipelines compute fresh features from Kafka events with a Flink job, like lessons watched in the last 10 minutes (module 12).
+3
+Offline store (warehouse or lake): every historical value, with a timestamp. That's what training reads.
+4
+Online store: a fast key-value store like Redis or DynamoDB (module 5), with only the latest value for each student and each lesson.
+text
+Copy
+Warehouse → Batch pipelines ──┐   ┌→ Offline store → Training
+                              ├───┤
+Kafka → Streaming pipelines ──┘   └→ Online store → Model server
+Both kinds of pipeline write to both stores.
+
+Training: Priya asks the offline store for history, and gets back one big table of features with labels.
+Serving: the model server asks the online store for Meera's features, and gets them in a few milliseconds.
+Both stores are filled by the same pipelines, from the same definitions. That removes the skew: training and serving can't compute a feature differently.
+Examples: Feast (open source), Tecton, and the managed feature stores from the big clouds.
+Point-in-time joins
+A training example is a moment: on Oct 3 at 9 PM, Meera was shown the Kafka lesson, and she clicked. Her feature lessons_7d changes over time:
+
+Time	lessons_7d
+Oct 1	2
+Oct 3, noon	4
+Oct 5	9
+A naive join grabs the latest value: 9. But on Oct 3 nobody could have known that: it's from the future. Leakage.
+A point-in-time join takes the last value at or before the event time: 4. Exactly what the model would have seen live.
+Feature stores do this join for you, for every example and every feature, so offline accuracy is honest.
+The recommendation funnel
+Why was Priya's model 800 ms? It scored all 50,000 lessons per request, each with dozens of features. Big sites have millions of items: that can't fit in a page load. Real recommenders use a multi-stage funnel: early stages are cheap per item, later stages are expensive but see far fewer items.
+
+Stage	Items	Job
+All lessons	50,000	
+Candidate generation	→ ~500	cheap and fast; recall: don't miss the good ones
+Ranking	→ 50	a heavier, precise model; precision
+Re-ranking	→ 10	business rules shape the final home page list
+The heavy model only ever sees 500 items.
+
+Candidate generation
+Merge several cheap sources, each returning a few hundred items or fewer:
+
+Embeddings (lesson 1): a two-tower model learns a user tower and a lesson tower that output vectors in the same space. Lesson vectors are computed ahead of time and indexed with HNSW. At request time, compute Meera's vector and fetch her nearest lessons in milliseconds.
+Collaborative filtering: students who took Kafka Deep Dive also took Stream Processing.
+Trending lessons (the top-k problem, module 14), popular lessons in her topics, and lessons she started but didn't finish.
+Merge them, remove duplicates, and drop lessons she has already completed: about 500 candidates move on.
+
+Ranking and re-ranking
+For each of the 500 candidates, fetch rich features from the online store: user, lesson, and user × lesson (like Meera's ratings in this topic).
+A heavier model, often gradient-boosted trees or a deep network, predicts p(click) and p(finish). Combine them into one score, sort, keep the top 50.
+Candidate	p(click)	p(finish)
+Stream Processing	0.78	0.66
+Exactly-once Delivery	0.64	0.58
+Event Sourcing	0.55	0.40
+Redis Basics	0.42	0.35
+Consistent Hashing	0.36	0.30
+Re-ranking applies rules a model shouldn't decide alone: diversity (not all 10 about Kafka), a boost for new lessons, and fairness for new instructors.
+Latency budget ≈ 100 ms: retrieval 15 + feature fetch 10 + ranking 25 + re-ranking 5 = 55 ms, with room to spare. Priya's 800 ms becomes about 55, and the home page loads instantly.
+
+Monitoring and feedback loops
+Offline metrics, like AUC or precision@10, are measured on held-out data before launch.
+Online metrics are what the business feels: click-through rate and lesson completion rate. The two don't always agree, which is why you A/B test.
+Data drift: the inputs change. A wave of new students from a new country arrives, with different habits.
+Concept drift: the relationship itself changes. During exam season, what makes a student finish a lesson is different.
+Track feature distributions and online metrics, and alert when they move, just like latency alerts (module 13).
+Feedback loops: the model decides what students see, and tomorrow it trains on what they clicked. Lessons it never shows never get clicks.
+
+Popularity bias: shown lessons get more clicks, so they get shown more.
+Position bias: the first slot gets clicks just for being first.
+Fix: reserve a little exploration (say 5% of slots for new or random lessons), and account for position when training.
+Retrain on a schedule (daily or weekly) or continuously as data streams in. Each new model goes through the same shadow and A/B tests.
+
+Batch vs online inference
+Batch	Online
+Freshness	hours old, refreshed nightly	features from seconds ago
+Latency	one key-value lookup, about 1 ms	model scored in the request, tens of ms
+Cost	scores every user, even inactive ones	only active users, but sized for peak
+Complexity	a nightly job + a table	model server + online feature store + latency budget
+Examples	weekly recommendation emails, churn scores (will this student finish the lessons they started?)	home page, search ranking, delivery-time estimates
+Many systems mix them: precompute candidates in batch, then rank them online with fresh features.
+
+Trade-offs
+Trade-off	The tension	What to do
+Accuracy vs latency vs cost	a bigger model may be a bit more accurate, but slower and pricier per request	spend the heavy model only in the ranking stage
+Freshness vs complexity	streaming features catch what a student did a minute ago, but add a Flink job and one more pipeline to watch	pick the freshness you need; batch is simpler but staler
+Heuristics first	popular lessons in each topic is a strong baseline	start there: it logs the data you need to train a model later
+Offline ≠ online	better offline metrics may not help students	only an A/B test decides
+In the real world
+As publicly described (details vary by company):
+
+YouTube's 2016 paper, Deep Neural Networks for YouTube Recommendations, described a two-stage design: candidate generation, then ranking.
+Uber's Michelangelo, its machine learning platform, helped popularise the idea of a feature store.
+Most large recommenders (videos, shopping, social feeds) use some form of multi-stage funnel. The news feed ranking from module 15 fits right here.

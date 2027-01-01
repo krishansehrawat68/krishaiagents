@@ -1,0 +1,17 @@
+Client = any program that asks (browser, mobile app, another service). Server = a program that waits on a port (443 HTTPS, 80 HTTP) and answers. They are roles, not hardware.
+Request = method + path + headers (+ body). Response = status code + body (JSON). The client always starts.
+API = the contract: which requests you can send and exactly what comes back. Endpoint = method + path (GET /menu, POST /orders, GET /orders/42, DELETE /orders/42).
+Status families: 2xx success (200, 201 Created), 4xx client mistake (404), 5xx server failed (500).
+Why contracts matter: every client shares one server, and the server can be rewritten behind an unchanged contract. Methods + paths + JSON = REST.
+Stateless: no memory of you between requests. Each request carries the token and the full ask. Data lives in the database. Any server can answer any request, and restarts lose nothing.
+Single server: web server + app logic + database on one machine. Simple, cheap (~$20/month), fast to build, fine for a few hundred users.
+Three weaknesses: single point of failure, resources run out (CPU, shared RAM, disk), deploys mean downtime.
+Note
+Next up: The System Design Framework (Module 1, Lesson 4): the step-by-step path for every design in this course.
+
+Interview questions
+What is an API, and what is an endpoint? An API is a contract that defines which requests a client can send to a server and exactly what it gets back. An endpoint is one method plus one path, like POST /orders.
+Can a server also be a client? Yes, client and server are roles. When your server calls a payment API like Stripe or Razorpay to charge a card, it is the client of that service.
+What does a stateless server mean, and why is it useful? The server keeps no memory of you between requests, so each request carries everything needed, such as a token and the order ID. Any request can be answered on its own, restarts lose nothing, and any of many servers can answer it. The data itself still lives in the database.
+Why does a stable API contract matter? The mobile app and the website both use the same API, so one server serves every client. The team can rewrite the code or swap the database behind it, and no client breaks as long as the contract stays the same.
+Why start with a single server, and what are its limits? It's simple, cheap (around $20 a month) and fast to build, enough for a few hundred users. But it is a single point of failure, it runs out of CPU, memory and disk, and every deploy means downtime.

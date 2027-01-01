@@ -1,0 +1,17 @@
+Rate limiting = a cap per client per period, keyed by user ID, API key or IP. Over the limit → 429 + Retry-After. Different from load shedding: per client, for fairness, even when healthy.
+Token bucket (B = 10, r = 5/s): bursts up to B, average ≤ r; lazy refill with 2 numbers (2 + 0.4 × 5 = 4 → take one → 3). The usual choice for APIs.
+Leaky bucket: FIFO queue of B drained at r (one every 200 ms); perfectly smooth output, but waiting (10th waits 1.8 s). Use it in front of a fixed-rate downstream (SMS at 1,000/s).
+Fixed window: 1 counter per client per minute; allows 2 × the limit at the boundary (100 at 10:05:59 + 100 at 10:06:00). Fine for daily quotas.
+Sliding log: exact, but 800 bytes per client (≥ 800 MB for 1 million clients). Good for small strict limits like login.
+Sliding counter: current + previous × overlap (30 + 80 × 0.75 = 90); 2 counters, nearly exact; the high-scale default (Cloudflare).
+Keys and tiers: per endpoint (search 100/min, login 5/min per account → 10,000 guesses take over 33 hours), free 100 vs pro 1,000, plus a global limit; beware NAT on IP limits.
+Clients: respect Retry-After, back off with jitter, watch Remaining, never retry a 429 in a tight loop.
+Note
+Many servers need shared counters (usually in Redis): that's Design a Rate Limiter at the end of this module. Up next: Module 11, lesson 4 - redundancy, failover and disaster recovery.
+
+Interview questions
+Token bucket or leaky bucket? A token bucket lets bursts up to B through while capping the average at r, which suits public APIs. A leaky bucket queues requests and releases them at a constant rate, which protects a fixed-rate downstream but adds delay.
+What is the problem with a fixed window counter? At a window boundary a client can send the full limit at the end of one window and again at the start of the next: 200 requests in 2 seconds against a 100-per-minute limit.
+How does a sliding window counter approximate a sliding log? It keeps only the previous and current window counts and estimates current + previous × the fraction of the previous window still inside the last 60 s. It assumes the previous window was evenly spread, which is close enough in practice.
+What should you rate limit by? User ID for signed-in users, API key for partners (it matches billing), IP for anonymous traffic, with care for NAT. Use per-endpoint limits (login 5 per minute per account), plan tiers, and a global safety net.
+What should a client do on a 429? Wait for Retry-After; without it, back off exponentially with jitter; watch X-RateLimit-Remaining to slow down early; never retry in a tight loop.

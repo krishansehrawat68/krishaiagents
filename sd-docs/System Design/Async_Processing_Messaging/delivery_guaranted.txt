@@ -1,0 +1,167 @@
+Every messaging system must answer one question: when a message might be lost, do you send it again? This lesson finds the four places messages get lost or duplicated, explains at-most-once, at-least-once and exactly-once (effectively-once), and then makes duplicates safe with idempotent consumers, retries with backoff, and dead-letter queues.
+
+Key idea
+The order of processing and the ack decides it: ack first → at-most-once (may lose). Process first → at-least-once (may duplicate). True exactly-once delivery is impossible over a network, so you get effectively-once with at-least-once delivery plus idempotent consumers: a unique event ID, stored under a unique constraint in the same transaction as the business change. Retry transient errors with backoff and a limit; send poison messages to a dead-letter queue, then alert, fix and re-drive.
+
+The hook: Monday morning
+Asha enrolls in System Design. A minute later her inbox has the same welcome email, three times. Annoying, but harmless.
+Then she checks her bank: she was charged twice, ₹499 each time.
+The same day, Ravi enrolls too. His invoice never arrives. Not late: lost.
+Same system, same day. Some messages ran more than once, and one never ran at all. Both bugs come from the same question: when a message might be lost, do you send it again?
+
+Intuition: a text, a postcard, a registered letter
+You text a friend, "Are we still on for dinner?" No reply. Did your message get there, or did their reply get lost? You can't tell which, so you have two choices:
+
+Choice	If the first one was lost	If the first one did arrive	Like
+Don't send it again	your friend never knows: a lost message	fine	a postcard: send it once, and hope
+Send it again	fine	your friend has it twice: a duplicate	a registered letter: the post office keeps trying until someone signs
+Every messaging system makes this same choice: risk losing messages, or risk duplicates.
+
+Where messages get lost or duplicated
+The pipeline from lesson 1: the app server publishes an enrolled event to the broker, and the invoice worker consumes it and builds the PDF.
+
+text
+Copy
+App server → Broker → Invoice worker
+#	Failure point	What goes wrong
+1	Producer → broker	the broker stores the message, but its ack is lost. The producer can't tell: send again → maybe a duplicate; don't → maybe lost
+2	Inside the broker	it says "stored" with the message on only one machine, then that machine goes down: gone. That's why lesson 2's producer waits for all in-sync replicas (acks=all)
+3	Broker → consumer	the network drops a delivery, or the worker's ack, so the broker sends it again later
+4	Inside the consumer	the crux: the worker processes the message and acknowledges it (in a queue, the ack; in Kafka, committing the offset: "done, don't send this again"). It can die between the two
+Process first, or ack first? That single choice decides your delivery guarantee.
+
+Option one: ack, then process → at-most-once
+1
+The worker takes Ravi's invoice message and acks it right away. The broker deletes it.
+2
+It starts building the PDF, and dies halfway.
+3
+A new worker starts, but the broker has nothing left to send. Ravi's invoice is lost for good.
+At-most-once: each message is processed zero or one times. Never twice, but sometimes never.
+
+The cheapest option.
+Fine for metrics, telemetry and view counts, where losing one data point in a million doesn't matter.
+Option two: process, then ack → at-least-once
+1
+The payment worker takes Asha's charge message and charges her card ₹499. It works.
+2
+Before it can ack, the worker dies.
+3
+No ack arrives. After the 30-second visibility timeout (lesson 1), the message becomes visible again.
+4
+Another worker picks it up and charges her again. Nothing lost, but Asha paid twice.
+At-least-once: each message is processed one or more times. Never lost, but sometimes duplicated.
+
+The default in most systems, because losing data is usually worse.
+The price: every consumer must handle duplicates safely.
+Why not exactly-once?
+The two generals problem. Two generals on two hills send messengers across a valley where any messenger can be captured.
+
+General A sends "attack at dawn". General B replies "got it".
+But B can't be sure the reply made it, so A must confirm the confirmation, B must confirm that, and it never ends.
+Over an unreliable network, no number of messages makes both sides certain. True exactly-once delivery is impossible in general.
+What real systems offer is exactly-once processing, also called effectively-once: a message may arrive twice, but its effect happens once.
+
+Recipe	How
+1. At-least-once + idempotent consumer	copies may repeat; the consumer ignores duplicates, so the effect happens once
+2. Transactions inside one system	in Kafka, the idempotent producer numbers each write so the broker drops a repeated send, and a transaction commits the output messages and the consumer's offsets together
+Recipe 2 only covers reading and writing inside Kafka. Sending an email or charging a card is a side effect outside it, and needs idempotency again. Either way, idempotency is the real answer.
+
+Idempotency
+An operation is idempotent if doing it twice has the same effect as doing it once. In module 3, GET, PUT and DELETE are idempotent; same idea, now for consumers.
+
+Naturally idempotent	Once →	Twice →
+SET status = 'PAID'	PAID	still PAID
+UPSERT by key (insert or update by key)	one row	same row, same values
+Not idempotent	Once →	Twice →
+balance += 100	+100	+200
+send_email(), charge a card	one email	two emails
+When you can, make the change naturally idempotent. When you can't, you need a way to spot the duplicates.
+
+Making consumers idempotent: 5 techniques
+1. A unique message ID
+The producer creates the event ID once, when the student enrolls, with a generator like those in module 7.
+Every resend carries the same ID: the first send and both resends are evt_qhzk.
+It's the idempotency key from module 3, now on a message.
+Field	Value
+event_id	evt_qhzk
+type	"enrolled"
+student	"asha"
+2. A processed messages table
+A processed_messages table with a unique constraint on the event ID.
+
+Naive: two separate steps. Check "have I seen this ID?", and if not, do the work. Two workers get the same duplicate at the same moment: both check, both see nothing, both create an invoice. Two invoices for one event: a race between check and act.
+The fix: one transaction (module 6). Insert the event ID and make the business change in the same transaction.
+Worker A inserts the ID, inserts the invoice, and commits.
+Worker B's ID insert hits the unique violation, its whole transaction rolls back, and it simply acks the duplicate.
+One invoice, no matter how many copies arrive. (Both versions are in the Code tab.)
+3. Conditional writes
+Each row carries a version number. Asha's enrollment row: status PENDING, version 5.
+
+The update says: set status to PAID and version to 6, only if the version is still 5.
+First copy: version is 5 → one row changes (PAID, 6).
+Duplicate: version is already 6 → nothing changes, ack it.
+4. A dedup window
+Keep the ID of every recent message in Redis (evt_qhzk, evt_mrpa, evt_tzxc), set if it's not there, with a TTL of 7 days.
+Duplicates usually arrive within minutes and get caught; old entries expire on their own.
+But a copy that arrives after the window slips through, so size the window generously.
+5. Pass the key downstream
+Your database transaction can't cover an email provider or a payment provider: they're outside your database.
+So send the event ID as the idempotency key: POST /charges with Idempotency-Key: evt_qhzk.
+Payment providers accept one: the first request creates the charge; the same key again returns the first result, with no new charge.
+Now Asha's duplicate message can arrive any number of times. She's charged once.
+Should the worker try again?
+Error	Examples	Retry?
+Transient	a timeout, 503 Service Unavailable, a dropped connection	yes: next time it will probably work
+Permanent	a validation error, like a missing student ID	no: it fails the same way every time
+Backoff, jitter and a limit:
+
+Exponential backoff: don't retry instantly; wait twice as long each time: 1 s, 2 s, 4 s, 8 s, 16 s.
+Random jitter on each wait, so a thousand failing workers don't all hit the recovering service at the same moment (module 11 goes deeper).
+An attempt limit, say 5 attempts in total. Without one, a bad message is tried forever.
+Retry queues: long waits shouldn't block the main queue. A failed message moves to a queue with a 1-minute delay, then one with a 10-minute delay, while the main queue keeps flowing.
+Retries vs ordering
+In Kafka, events for one key (one student) stay in order within a partition. Say Ravi's enrolled event fails and moves to a retry queue; his refunded event runs first; later enrolled succeeds, and Ravi ends up enrolled after his refund.
+
+Fix	Effect
+Keep trying in place	keeps the order, but stalls the whole partition
+Park later events for that key until the failed one succeeds	order kept per key, other keys flow; more bookkeeping
+Poison messages and the dead-letter queue
+Some messages will never succeed. An enrolled event with student_id: null (course "system-design"), from a bug in the producer, is a poison message.
+
+In a queue: it fails, becomes visible again, fails again, and loops forever, burning worker time.
+In Kafka: worse. The consumer can't move past it, so the whole partition is stuck behind it (the problem from lesson 2).
+The fix:
+
+1
+After 5 failed attempts, move the message to a dead-letter queue (DLQ): a separate queue for messages that couldn't be processed.
+2
+The main queue keeps flowing, and nothing is lost: the message is parked, with its error attached.
+3
+Alert on it (page the on-call engineer).
+4
+An engineer inspects the message, fixes the bug, and re-drives it back to the main queue to be processed again.
+Watch out
+A dead-letter queue that grows quietly is just a slower way to lose data. Always alert on it.
+
+Three guarantees, side by side
+Lost?	Duplicates?	Cost	Typical use
+At-most-once	sometimes	never	lowest	metrics, telemetry
+At-least-once	never	sometimes	moderate	most work, with idempotent consumers
+Effectively-once	never	no duplicate effects	highest	payments, billing, anything that moves money
+Trade-offs:
+
+Latency and throughput: every extra guarantee means waiting for acks, replicas and transactions.
+Storage: dedup needs a table or a Redis set, with an entry for every recent message.
+Complexity: retry queues, a dead-letter queue, alerts and re-drive tools are more things to build and run.
+In the real world
+System	What it gives you
+Amazon SQS standard queues, RabbitMQ, Kafka consumers	at-least-once in the usual setup: plan for duplicates
+SQS FIFO queues	drop duplicates sent within a 5-minute window, using a deduplication ID or a hash of the body
+Kafka	the idempotent producer stops duplicate writes on resend; transactions give exactly-once processing for read-process-write, inside Kafka only
+Dead-letter queues	built into SQS and RabbitMQ. SQS moves a message there after a max receive count
+Payment APIs (e.g. Stripe)	accept an idempotency key, so a repeated request never charges twice
+The interview answer
+Say it in one sentence: "I'll assume at-least-once delivery, make every consumer idempotent with the event ID stored under a unique constraint in the same transaction, retry transient failures with backoff up to five times, then move the message to a dead-letter queue and alert."
+
+Then name the exception: at-most-once is fine for data you can afford to lose, like metrics.

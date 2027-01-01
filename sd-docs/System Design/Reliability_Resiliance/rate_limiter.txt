@@ -1,0 +1,182 @@
+Design a distributed rate limiter: one fair, shared count for every client, checked in about a millisecond. The allcsvideos.com public API runs on about 50 servers behind a load balancer, and the free tier allows 100 requests/minute per API key (lesson 3). If each server keeps its own count, the load balancer spreads Rahul's buggy flood across all 50, each sees him under 100, and he gets 50 × 100 = 5,000 requests/minute, 50 × his limit. On login, a bot guessing Asha's password gets 5 tries × 50 servers = 250 guesses/minute. The algorithms were right; the count lived in the wrong place.
+
+Key idea
+Count in one shared place, atomically: Redis, with a Lua script, sharded by key; never check-then-write from outside. Keep it fast: local batching for hot keys, a deny cache and per-region budgets trade a little accuracy for a lot of speed. Decide failure per rule: fail open for most limits, fail closed for login, and always tell clients when to come back (429 + Retry-After).
+
+The plan
+The same ten-part plan, with eight deep dives. Mostly callbacks:
+
+From	Lesson	Used for
+M11 · L03	Rate limiting algorithms: token bucket, windows, sliding log	Algorithm
+M11 · L01	429, Retry-After, backoff: clients wait, with jitter	Clients
+M11 · L02	Circuit breakers, shedding: fail fast, 503 vs 429	Failures
+M04 · L04	API gateway: limits at the front door	High-level
+M05 · L04	Redis: fast, shared counters	Data model
+M07 · L03	Consistent hashing: spread the counters	Sharding
+M10 · L01	CAP and PACELC: latency vs a global count	Regions
+M10 · P02	Lua scripts, clocks: atomic check and update	Races
+Requirements
+Scope questions
+Question	Answer	What it tells you
+Client-side, or server-side?	server-side: a client can be buggy, or hostile	enforce on the server
+Where does it run?	in the API gateway, as middleware, before any real work	limit at the front door
+Limit by what?	API key, user ID, IP address; each endpoint can have its own limit	one count per key + rule
+What are the rules?	configurable: free 100/min, pro 1,000/min, login 5/min per account	rules are config, not code
+Distributed?	yes: ≈ 50 servers, more than one region (the heart of the problem)	shared counters across servers
+Hard or soft limits?	soft for most rules (a small overshoot is fine); strict for login	bounded overshoot, exact for login
+Tell the client?	yes: 429 + rate limit headers	come back later
+The shape: a shared, fast counter in front of every request that must never become the weak link.
+
+Functional
+Limit requests accurately, per key, for each rule.
+Respond to an over-limit client with 429 + Retry-After + rate limit headers.
+Configure rules with no redeploy.
+Algorithm: each rule picks its own.
+Non-functional
+Very low latency: it runs on every request, so it may add only 1-2 ms.
+Highly available: the limiter must never take the API down, so you must decide: fail open, or fail closed (deep dive 6).
+Scalable to hundreds of thousands of requests per second.
+Accurate enough: a small, bounded overshoot is acceptable.
+Memory efficient: millions of keys to track.
+Estimation
+Assumptions: 10 million active API keys and users, 500,000 requests/s at peak across the fleet, ≈ 100,000 ops/s per Redis node.
+
+Quantity	How	Result
+Traffic	peak, whole fleet	500,000/s
+Per server	500,000 ÷ 50 servers	10,000/s
+Redis ops	1 check per request, one script call (check + update)	500,000/s
+Per key	16 B (token bucket, 2 numbers) + 30 B key + Redis overhead	≈ 100 B
+Per rule	100 B × 10 million keys	1 GB, fits a Redis cluster
+Shards	500,000 ÷ ≈ 100,000 per node	≥ 5; with headroom for peaks and hot keys, ≈ 10, each with a replica
+Latency	one Redis round trip in region	0.5-1 ms, fits the budget
+The hard part is speed and failure, not storage.
+
+API
+Two sides: an internal call, and what clients see (exact blocks in the Code tab).
+
+Internal (gateway → limiter): allow(key, rule, cost = 1), e.g. key ak_rahul, rule free, cost 1. Returns allowed (true / false), remaining (42), resetAt, and retryAfter if blocked.
+Every response (HTTP 200): X-RateLimit-Limit: 100, X-RateLimit-Remaining: 42, X-RateLimit-Reset: 30. These X-RateLimit- names are a common convention; the IETF is drafting standard RateLimit headers.
+Over the limit: 429 Too Many Requests with Retry-After: 30 and remaining 0. The request is stopped at the gateway: no backend work.
+Rules are configuration. Each rule names a domain, a key to count by, a unit of time and requests per unit: free 100/min, pro 1,000/min, login 5/min per account with a sliding window. The shape is similar to Envoy's rate limit service config. The exact format doesn't matter; what matters is that rules change without a deploy.
+
+Data model
+Counters live in Redis, one small key per client + rule.
+
+Algorithm	Redis type	Key	Value
+Token bucket	hash	rl:free:ak_rahul	tokens 42, last_refill time
+Window counter	string	rl:daily:ak_rahul:2026-10-10	4,213; TTL = 2 × the window
+Sliding log (login)	sorted set	rl:login:asha	one timestamp per attempt, score = time
+Window TTL of 2 × the window: old windows (yesterday) clean themselves up.
+Idle token buckets get a TTL too. A key that expires simply comes back as a full bucket on the next request, so idle clients cost no memory.
+Rules live in a config database, and every gateway keeps a copy in memory. Checking a rule never needs a network call.
+High-level design
+Clients (partner apps, browsers) call api.allcsvideos.com; a load balancer spreads them over the gateways.
+API gateways run the rate limit middleware (it could also be a sidecar, or a separate limiter service).
+Redis cluster: the counters, shared by every gateway.
+Backend services: search, courses, login.
+Rules service: pushes the configuration to every gateway.
+text
+Copy
+Clients → Load balancer → API gateways (rate limit middleware)
+                            ├→ Redis cluster (shared counters)
+                            └→ Search · Courses · Login
+          Rules service ──push config──→ API gateways
+One request:
+
+1
+Rahul's app calls search. The gateway finds his key and his rule: free, 100/min.
+2
+It runs one script in Redis: allowed, 42 left.
+3
+The request is forwarded to search.
+4
+His app floods; the tokens run out.
+5
+The next requests are stopped at the gateway with 429 + Retry-After, and never touch the backend. Everyone else keeps searching.
+Deep dive: Which algorithm, per rule
+Straight from lesson 3:
+
+Rule	Algorithm	Why	Numbers
+Public API, per key	token bucket	bursts OK, average capped	free: capacity 100, refill ≈ 1.7/s
+Login, per account	sliding log	strict, exact	5/min → 5 timestamps, cheap
+Per IP address, high volume	sliding window counter	nearly exact	2 numbers
+Daily quota	fixed window	a midnight burst is fine	10,000/day
+One request can match several rules (per key, per endpoint, per IP address). It must pass all of them.
+
+Deep dive: Race conditions
+Rahul has 1 token left. Two of his requests land on two gateways at the same moment.
+
+1
+Gateway 7 checks the bucket: 1 token. Gateway 23 checks it too: 1 token.
+2
+Both allow their request. Both write back 0.
+3
+Two requests passed on one token. With 50 gateways and a burst, the overshoot can be far bigger.
+The bug: check, then write, from outside Redis.
+
+Fix one, for window counters: INCR. Redis adds 1 and returns the new value in one atomic step; over 100 → reject. Put the EXPIRE in the same transaction, or a key could live forever.
+Fix two, for token buckets: a Lua script that refills, checks and takes a token, all inside Redis. Redis runs one script at a time, so nothing can slip in between: gateway 7 gets the last token (1 → 0, allowed), gateway 23 gets a 429.
+It's the same trick as the safe release in the distributed lock problem (M10 · P02). And the script takes the time from Redis itself (TIME), so 50 gateways with slightly different clocks can't disagree: one clock.
+Deep dive: Sharding the counters
+10 million keys and 500,000 ops/s don't fit on one node, so split the keys across ≈ 10 Redis shards.
+
+Redis Cluster has 16,384 hash slots. Each key hashes to one slot, and each shard owns a range of slots.
+All of one client's state lives on one shard, so its script runs in one place, atomically.
+Without Redis Cluster, gateways can use consistent hashing (module 7), so adding a shard moves only a few keys.
+The hot key: one big partner sends 50,000 req/s on one key (ak_bigpartner), all hitting the same shard. Fix: local pre-aggregation. Each gateway counts that key in memory and sends one batched increment every 100 ms: 50 gateways × 10 batches/s = 500 ops/s instead of 50,000. A hundred times less, for a tiny delay in accuracy.
+
+Deep dive: Latency and local caching
+Every request pays a Redis round trip of ≈ 0.5-1 ms. At 10,000 req/s per gateway, that adds up.
+
+Option	How	Good	Bad
+1. Local only	each of 50 servers gets 1/50 of the limit: pro 1,000/min → 20 per server	no network call	load balancing isn't perfectly even; adding servers changes every share; some clients get blocked too early
+2. Local + sync	count locally, sync with Redis every 100 ms	fast, close to accurate	overshoot ≤ one sync interval
+3. Deny cache	once Rahul is blocked until the reset, the gateway answers locally and stops asking Redis	during a flood, Redis is saved most of the work	-
+The pick: Redis as the source of truth, plus local batching for hot keys and a local deny cache. Trade accuracy for latency only where it's cheap.
+
+Deep dive: More than one region
+allcsvideos.com serves from Mumbai and Frankfurt. Should a pro key get 1,000/min in total, or in each region?
+
+A truly global count needs a cross-region round trip: ≈ 150 ms, against a budget of 1-2 ms. That's the latency side of PACELC (module 10), so don't check globally on every request.
+Option 1: split the budget by where traffic comes from: Mumbai 600, Frankfurt 400. No cross-region call, but if traffic shifts, one side runs out early.
+Option 2: count locally and sync asynchronously: regions exchange counts every second or so. Eventually accurate, with a small overshoot.
+Most systems choose per-region limits with an async sync. Availability and speed win over a perfect global count.
+Deep dive: When Redis goes down
+A shard fails or gets slow, and every request now waits on it. The limiter could take the whole API down.
+
+Every Redis call gets a tight timeout (5 ms) and a circuit breaker (lesson 2).
+When the breaker opens, choose:
+Fail open: allow the traffic. The API stays up, limits unenforced for a while.
+Fail closed: block the traffic. Safer, but your own limiter is now an outage.
+Decide per rule: public API limits fail open; login fails closed, because unlimited password guesses are worse than a short wait.
+Better still: fall back to local limits: each gateway enforces its 1/50 share until Redis is back.
+When a replica takes over, a few counters may be lost and buckets come back full. A small overshoot, and acceptable.
+Deep dive: Rules and configuration
+Rules live in a rules service backed by a database (tiers, endpoints, customers). Product teams change them there, never in code.
+The service pushes changes to every gateway, and gateways also poll every 30 s as a backup. A new limit is live in seconds, with no redeploy.
+Layers: a default per tier (free 100, pro 1,000), overrides per endpoint (login 5), custom limits for big customers. The most specific rule wins.
+Shadow mode: before enforcing a new rule, run it as a dry run that logs who it would have blocked, but blocks nobody. Say a new search limit of 50/min would block 3% of requests, including a partner's nightly job. Better to learn that from a log than from an angry customer. Once the numbers look right, flip it to enforce.
+Deep dive: The client's experience
+A 429 also says when to come back: Retry-After: 30.
+Every response carries the rate limit headers, so a good client slows down before it hits 0.
+The client SDK waits for Retry-After; otherwise it backs off exponentially, with jitter (lesson 1). Never in a tight loop.
+Hard vs soft throttling: hard rejects at the limit (login); soft lets a small overshoot through and warns in the headers (most of the API).
+Keep the codes apart: 429 = you, this client, are over your limit. 503 = we're overloaded and shedding load (lesson 2).
+Scaling and bottlenecks
+#	Bottleneck	Problem	Fix
+1	Redis throughput + hot keys	every check lands on a shard	add shards; batch hot keys locally
+2	Network latency	a round trip on every request	Redis in the same zone as the gateways; reuse connections; pipeline the calls
+3	Memory growth	millions of idle keys add up	a TTL on every key, so idle clients cost nothing
+4	Rule explosion	4 rules → 4 checks per request	keep one client's keys on one shard; check them all in one script
+5	DDoS attacks	far bigger than any per-key limit	stop it at the edge with a CDN + WAF (module 13)
+Trade-offs
+Decision	Choice	Why	Alternative
+Where the counters live	Hybrid: Redis + local batching + deny cache	most of both	Centralized Redis: accurate, but a network call and a dependency. Local memory: fastest, no dependency, but inaccurate across 50 servers
+Fail open or closed	Per rule: open for most rules, closed for login	no single answer for the whole system	Open everywhere: limits slip for a while. Closed everywhere: nothing slips, but the limiter becomes an outage
+Build or buy	Build only when the rules are tied to your business	tiers, billing and custom limits need your own logic	Managed API gateway: throttles per key out of the box. Envoy: a global rate limit service backed by Redis. NGINX limit_req: each instance alone, with a leaky bucket. Otherwise start with what your gateway offers
+Follow-up questions
+Are all requests equal? No: weight them. A search costs 1 token, a big export costs 10; the script simply takes that many tokens at once.
+Limiting concurrent requests? A different limit: at most 10 in flight. +1 when a request starts, −1 when it ends, with a TTL in case a server dies.
+Monthly quotas and billing? Redis gives the fast check, but the bill comes from durable usage records in a database, counted from the logs.
+WebSocket messages? Limit on the socket server, with a local token bucket per connection, plus a cap on connections per user.
+Abuse that stays under every limit? Fixed limits aren't enough: add anomaly detection, IP reputation, and challenges for suspicious clients, especially on login.

@@ -1,0 +1,17 @@
+Seven steps, every time: requirements (5) → entities (5) → class diagram (10) → patterns (5) → code (25) → demo (5) → extensions (5) = 60 minutes.
+Clock: ~25 min design, 25 min code, 10 min to prove and extend. A 45-minute LLD interview keeps the order, shorter steps, less code.
+Two formats: LLD interview (45-60 min, whiteboard, key classes) vs machine-coding (60-120 min, IDE, must compile and run; judged on correctness, modularity, extensibility, readability).
+Requirements: ask scope, rules, actors and edge cases, out of scope; get them confirmed. Money in whole paise.
+Entities: nouns → classes, verbs → methods; not every noun is a class; is-a → interface, has-a → composition; no enum + switch for behaviour.
+Patterns: only what the requirements need (coupon engine: one Strategy). Singleton with care: prefer one object passed in.
+Coupon numbers: SYSTEM50 = 50% capped at 30,000 paise; FLAT100 = 10,000 off with a 29,900 minimum. ₹499 → ₹249.50, ₹299 → ₹199, ₹199 → ₹199, SALE90 → rejected.
+Mistakes: diving in, god class, over-engineering, ignored edge cases, silent assumptions, no demo. Think aloud, checkpoint, leave TODOs out loud.
+Note
+Module 22 complete. Up next, module 23: design patterns, starting with the creational patterns - Singleton, Factory and Builder. Decorator (the ExpiringRule extension) and concurrency come later in module 23.
+
+Interview questions
+How do you split 60 minutes in a machine-coding round? Requirements 5, entities 5, class diagram 10, patterns 5, code 25, demo 5, extensions 5. About 25 minutes of design makes the 25 minutes of code go smoothly.
+How do you decide which nouns become classes? Mark the nouns and verbs in the requirements, then keep only those with behaviour or rules: the cart is just a long totalPaise, the student just a name, but each coupon kind gets its own class behind a DiscountRule interface.
+Why not add Factory, Singleton and Observer to the coupon engine? Nothing in the requirements asks for them, so they'd be noise. DiscountRule as a Strategy is the only pattern the problem needs.
+How do you handle an unknown coupon code and a price below zero? apply throws IllegalArgumentException("unknown code") instead of silently charging the full price, and FlatOff uses Math.min(offPaise, totalPaise) so the discount never exceeds the total.
+How would you add "first purchase only"? A rule now needs to know the student, so the interface changes from a plain total to discountPaise(Cart cart) with the student and items. Say that trade-off out loud: it's where the design bends.

@@ -1,0 +1,248 @@
+Design a distributed cache like Redis or Memcached: an in-memory key-value store spread over many machines that still answers in about a millisecond. allcsvideos.com caches every course page, price and login session on one 64 GB server, and it's full, too slow for 1 million requests/s at the evening peak (one machine handles ~100,000), and comes back empty after every restart. This is the course's first full design problem, solved step by step as in an interview.
+
+Key idea
+Scope and numbers first: 1 billion 1 KB keys + 1 replica = 2 TB → 40 nodes (memory, not throughput, sets the size). Consistent hashing with virtual nodes spreads keys evenly and moves only ~1/N of them when a node joins or leaves. Async replication with automatic failover keeps it available. The database stays the source of truth, and TTLs limit staleness.
+
+The plan: ten parts in 45 minutes
+The 7-step framework from module 1 (requirements, estimation, API design, data model, high-level design, deep dive, wrap-up) becomes ten parts for a full design, because three steps split in two:
+
+1
+Scope → 2. Requirements → 3. Estimation → 4. API design → 5. Data model → 6. High-level design → 7. Deep dives → 8. Bottlenecks and scaling → 9. Trade-offs → 10. Follow-up questions.
+Requirements
+Scope questions
+Never start designing straight away. The answers change the design.
+
+Question	Answer	What it changes
+Key-value only? Max value size?	Yes: string keys, byte values. ≈ 1 KB typical, 1 MB max	a simple key → value hash map per machine
+Mix of lookups and updates?	≈ 90% gets, 10% sets	optimize the get path
+Persistence needed?	No: the database is the source of truth	everything in memory, durability optional
+Latency target?	p99 < 1 ms in the cache, ≈ 2 ms at the client (p99 = 99 of every 100 requests)	RAM only, no disk on the request path
+Scale?	1 billion keys, 1 million requests/s at peak	many machines
+Is eviction OK?	Yes: drop the least recently used keys	bounded memory per machine, evict LRU
+Consistency needs?	Eventual is fine, brief staleness OK	background copies between machines are OK
+The shape is already clear: an in-memory key-value store, spread over many machines, tuned for fast gets.
+
+Functional
+get(key) → value, or a miss.
+set(key, value, ttl): the TTL is optional.
+delete(key).
+TTL expiry: keys vanish on their own when the TTL runs out.
+Eviction: when memory is full, the cache makes room.
+Non-functional
+Very low latency: p99 of 1-2 ms.
+High availability: survives the loss of a node.
+Horizontal scalability: need more room or speed? Add machines.
+High throughput: 1M requests/s, and growing.
+Eventual consistency is acceptable; durability is optional.
+Out of scope for now: rich data types (lists, sorted sets), transactions, searching by value.
+
+Estimation
+Assumptions: 1 billion keys, ≈ 1 KB per entry (key + value + a little metadata), 1 replica per shard, 64 GB usable memory per machine, ~100,000 operations/s per node.
+
+Quantity	How	Result
+Data	1 billion × 1 KB	1 TB
+With a replica	1 TB × 2	2 TB
+Memory-bound	2,000 GB ÷ 64 GB ≈ 31	32 nodes
+Throughput	1,000,000 ÷ 100,000	10 leaders
++ a replica each	10 × 2	20 nodes
+Take the larger	max(32, 20)	32: memory-bound
++ 25% headroom (growth, failures)	32 × 1.25	40 nodes = 20 shards × 2
+Load check	1,000,000 ÷ 20 leaders	50,000/s each: 50% of capacity, a good margin
+Bandwidth	1M × 1 KB ≈ 1 GB/s ÷ 20	50 MB/s per node: a 10 Gbit card handles it easily
+40 nodes, 2 TB of memory, and plenty of network to spare. Memory, not throughput, sets the size.
+
+API
+Operation	Input	Returns
+get(key)	a key	the value, or a miss
+set(key, value, ttl)	key, value, TTL in seconds, e.g. course:42 with TTL 300	OK
+delete(key)	a key	OK
+As a REST API: GET, PUT and DELETE on /keys/{key}.
+But real caches don't use HTTP. Every HTTP request carries hundreds of bytes of headers, and parsing them takes time. With 1 KB values and a 1 ms budget, that overhead hurts.
+Instead: a compact protocol over long-lived TCP connections, with a few bytes of framing. In Redis a set is SET course:42 <value> EX 300.
+Pipelining: clients send many commands at once without waiting for each reply.
+App code never builds these by hand. It calls a cache client library, which picks the right node and reuses connections.
+Data model
+What one cache node keeps in its memory:
+
+Hash map + doubly linked list
+A hash map from key → entry: lookup is O(1) on average, however many keys there are.
+Each entry holds:
+Field	Purpose
+key	the key
+value	the bytes
+expires_at	the expiry time
+size	its size in bytes
+prev, next	pointers for the LRU list
+Entries are also linked in a doubly linked list for LRU: front = most recent, back = least recent. The same pairing as lesson 3 (and the DSA course).
+get: find the entry through the map, move it to the front. O(1).
+set: the new entry goes to the front. If memory is full, evict from the back (the least recently used key).
+Expiry
+1
+Lazy expiry: on every get, check expires_at. If it has passed, delete the entry and return a miss.
+2
+Background sweep: a key nobody asks for again would sit there forever, so 10 times a second, sample 20 keys that have a TTL and delete the expired ones. If more than 1/4 were expired, sample again right away. That's how Redis does it.
+Memory accounting
+The node adds up the bytes of every entry (including overhead) and compares the total with its limit: 64 GB.
+Before each set, if the total would go over the limit, it evicts from the back until the new entry fits.
+Like Redis, a node can run commands on one thread, so no locks are needed. Memcached uses several threads instead.
+High-level design
+App servers, each running the cache client library.
+Cache cluster: 20 shards.
+Database: the source of truth.
+Config service (e.g. ZooKeeper): holds cluster membership and the shard map (which nodes own which shards). Nodes register and send heartbeats; clients watch it and update their map the moment anything changes.
+text
+Copy
+App servers (client library) ──→ Shards 1 … 20 (cache cluster)
+      │        ↑ watch map              ↑ register, heartbeat
+      │        └──── Config service ────┘
+      └→ Database (source of truth, on a miss)
+Read path (get)
+
+1
+The client library hashes the key, picks the shard that owns it, and sends the request straight there: one network hop.
+2
+Hit: the value comes back.
+3
+Miss: the app fetches the row from the database, then sets it in the cache: cache-aside (lesson 2).
+Write path (set)
+
+1
+The client library hashes the key and sends the set to that shard's leader.
+2
+The leader applies it and replies at once, then copies it to the replica in the background (deep dive 2).
+Routing: two options
+Option	How	Cost
+1. Client-side routing	the client knows the map, no middle layer	every language needs a smart client library
+2. Proxy layer	the app sends every request to a proxy that knows the map	+1 hop per request, and more machines to run and scale
+Pick: client-side routing, the fastest path (compared again in Trade-offs).
+
+Deep dive: Partitioning
+How does a key map to a node? The simplest idea: hash(key) mod N.
+
+With 3 nodes, then a 4th added:
+
+Key	Hash	mod 3	mod 4	Moved?
+user:7	12	0	0	no
+course:42	17	2	1	yes
+cart:19	22	1	2	yes
+session:8	27	0	3	yes
+price:42	34	1	2	yes
+user:12	41	2	1	yes
+course:9	49	1	1	no
+cart:3	56	2	0	yes
+6 of these 8 keys move: the same problem as IP hash in module 4.
+Every moved key is a miss on its new node. Going from 20 to 21 nodes, ~95% of all keys move.
+The hit ratio collapses and a flood of misses hits the database, like the avalanche from lesson 4. Adding capacity takes the system down.
+Consistent hashing
+Bend the hash values into a ring: 0 at the top, clockwise up to about 4 billion, then wrap back to 0.
+
+1
+Hash each node's name and place it on the ring: A, B, C, D.
+2
+Hash each key onto the same ring.
+3
+The rule: from the key, walk clockwise; the first node you meet owns it. Each node owns the arc just before it.
+The example ring (positions drawn as angles: A 30, B 120, C 210, D 300; then E added at 90, then C removed):
+
+Key position	Owner	After adding E	After removing C
+10	A	A	A
+50	B	E	E
+80	B	E	E
+100	B	B	B
+160	C	C	D
+200	C	C	D
+250	D	D	D
+340	A (wraps)	A	A
+Adding E moves only the keys on the arc between A and E: 2 of 8. Everything else stays put.
+Removing C: its keys simply walk on to the next node, D. The other nodes don't notice.
+In general, adding or removing one node moves only ~1/N of the keys: with 20 nodes, ~5% instead of 95%.
+Finding the owner fast: the client keeps node positions in a sorted array and binary searches for the first one clockwise: O(log N).
+Virtual nodes
+With only a few nodes at random positions, the arcs come out uneven, and a failure dumps a whole arc on one neighbour:
+
+A	B	C	D
+1 spot per machine	22%	14%	45%	19%
+C dies	22%	14%	-	64% (may tip over too)
+3 spots per machine (virtual nodes)	26%	25%	23%	26%
+C dies	33%	32%	-	34%
+Virtual nodes: each physical machine is placed on the ring many times, at different points. The arcs interleave and the shares even out.
+When a machine dies, its small arcs go to different neighbours, so each survivor takes about a third.
+In practice, each machine gets ~100-200 virtual nodes, and a bigger machine can simply get more.
+How data moves between nodes is covered in full depth in module 7.
+Deep dive: Replication and failover
+Cache nodes will die: hardware fails and machines get replaced. Each shard has a leader and a replica on different machines, ideally in different racks.
+
+Asynchronous	Synchronous
+Flow	set → leader → reply OK → copy, later	set → leader → copy → replica → confirm → reply OK
+Speed	sets stay fast	every set waits for two machines; one slow replica slows every set
+Risk	leader dies before the copy → set lost (the replica has the old value)	nothing lost
+For a cache, async wins. The database is the source of truth, so a lost set just means a stale value until the TTL or the next invalidation fixes it.
+
+Failover
+1
+The config service expects a heartbeat every 1 s from every node.
+2
+The leader of shard 7 goes silent. After 3 missed heartbeats, it's declared dead.
+3
+The replica is promoted to leader, and the shard map is updated.
+4
+Clients see the change and send shard 7's traffic to the new leader.
+5
+The switch takes a few seconds. Meanwhile, requests for that shard fail fast, and the app treats them as misses and goes to the database.
+6
+A fresh replica starts and copies the data from the new leader. The shard is protected again.
+Instead of a central service, nodes can also watch each other with gossip, swapping health news with a few random peers (module 10).
+
+Deep dive: Eviction and TTL
+Each node evicts on its own. There's no global LRU list across the cluster: keeping one would mean coordinating every get between machines.
+You don't need one. Hashing spreads keys evenly, so every node sees a fair sample of traffic, and many local LRU lists behave almost like one global list.
+Approximate LRU (lesson 3): sample 5 keys, evict the oldest. It saves 16 bytes of pointers per key: × 1 billion keys = 16 GB.
+When memory is full (a policy you choose):
+
+Policy	Redis name
+evict any key, LRU	allkeys-lru
+evict only keys with a TTL	volatile-lru
+refuse new sets, return an error	noeviction
+Pick for a pure cache: allkeys-lru. Expiry stays local too (lazy checks + background sweep on every node), and add jitter to TTLs so thousands of keys don't expire in the same second.
+
+Deep dive: Hot keys and failures
+From lesson 4, here's where each fix lives in this design:
+
+The problem: during a sale course:42 gets 200,000 requests/s. It lives on one shard, and one node takes only ~100,000/s.
+Fix 1: a local cache inside the client library. Each app server keeps the hottest keys in its own memory for a few seconds.
+Fix 2: replicate the hot key as course:42#1, #2 and #3, landing on different shards. Each get picks one at random.
+Find them first: every node reports its busiest keys to monitoring.
+Stampedes (a hot key expires, or a shard fails over): the client library coalesces misses, so only one request per key goes to the database and the rest wait for its answer. Add early refresh or serve stale.
+If the database still struggles, a circuit breaker in front of it sheds the extra load.
+Deep dive: Consistency
+The cache is not the source of truth. The database is.
+On a change: the app updates the database first, then deletes the cache key. The next get misses and loads the fresh value.
+Many services changing the database? Watch the database's change log and delete keys from there: change data capture (module 8).
+text
+Copy
+App → Database (update first) → Change log → Invalidator → Cache
+App → Cache (then delete the key)
+Async replication adds a small window: a replica can be a few ms behind its leader.
+So every key gets a TTL as a safety net: however a stale value sneaks in, it can't outlive its TTL.
+Decide per kind of data: view counts, profile pictures and course pages can be seconds old. A price at checkout or an account balance always comes from the database.
+That's the eventual consistency agreed in step one, and it's what lets the cache be this fast.
+
+Scaling and bottlenecks
+#	Bottleneck	Problem	Fix
+1	Adding nodes	a new node takes over ~1/N of the keys	add its virtual nodes a few at a time, so data moves gradually
+2	Network bandwidth	50 MB/s per node today, but big values and hot keys can fill the card before the CPU is busy	compress large values
+3	Large values	1 MB takes ≈ 1,000 × longer to send than 1 KB, and on a single-threaded node everything else waits	cap value sizes, chunk big objects, or keep them in object storage and cache only a pointer
+4	Connection limits	1,000 app servers × 10 connections = 10,000 per node	pool and reuse connections in the client library, or a proxy to fan them in
+5	Multiple data centers	≈ 100 ms between continents: 100 × the budget	never stretch one cluster across regions: one cluster per region
+Trade-offs
+Decision	Choice	Why	Alternative
+Routing	Client-side	one hop, no extra machines	Proxy layer: simple clients and fewer connections, but an extra hop and more machines. Client routing needs a smart library per language
+Replication factor	1 replica	the sweet spot for a cache	No replica: cheapest, but a dead node means a burst of misses. 2 replicas: triple the memory bill (1 replica already doubles it)
+Key placement	Consistent hashing	no slot table; only a small share of keys moves	Fixed hash slots (Redis Cluster): 16,384 slots, slot = CRC16(key) mod 16,384, each node owns a set. Rebalance by moving whole slots; the small, explicit map is easy to reason about
+Style	Redis style	replicas, automatic failover, optional persistence: we promised high availability	Memcached style: simple, no replication, the client spreads keys, a dead node's keys are just lost
+Replication mode	Async	sets stay fast; a lost set is only a stale value	Sync: nothing lost, but every set waits for two machines
+Follow-up questions
+How do you handle a node failure mid-request? Use a short timeout (tens of ms). When it fires, treat it as a miss and go to the database. Don't keep retrying the dead node. Once the map updates, requests go to the new leader. The cache must never block the user.
+How do you warm up a new node? Before it takes traffic, copy its key ranges from the nodes that own them today, or bring its virtual nodes in gradually, so its hit ratio climbs while misses stay small.
+How would you add persistence? Log every set to an append-only file synced about once a second, plus periodic snapshots. After a restart, load the snapshot and replay the log: the AOF + RDB approach in Redis (lesson 4).
+How do you go cross-region? Run one cluster per region, and let apps use the local one. Send invalidations to every region through a message stream, and accept that regions can differ for a moment.

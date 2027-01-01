@@ -1,0 +1,97 @@
+What to build
+batch_counts gives exact counts per (course, window_start) by event time.
+The stream job uses 60-second windows by event_time, never arrival time.
+The watermark is the biggest event time minus 30 s. A window is upserted when the watermark passes its end.
+A late event is still counted within 15 minutes of lateness. After that, it goes to too_late.
+Every sink write is an upsert of the full count.
+snapshot() and restore give the same sink as a run with no crash. Old windows are dropped.
+
+1. State is a dict (course, window_start) -> count, plus a set of closed windows. 2. A too-late event goes to the side output. Otherwise count it, and re-upsert if the window was closed. 3. Then move the watermark and upsert windows it passed. 4. A snapshot is a deep copy of everything. restore replays from its offset.
+
+O(open windows) per event for the close scan (small and bounded). State: about (max_delay + allowed_lateness) / size windows per course.
+stream.py
+Python
+Copy
+"""Live per-minute view counts: a tiny stream job, plus the nightly batch job."""
+import copy
+import math
+from collections import Counter
+from collections.abc import Iterable
+ 
+from pipeline import UpsertTable, ViewEvent
+ 
+WindowKey = tuple[str, float]  # (course, window start in seconds)
+ 
+ 
+def window_start(t: float, size: float) -> float:
+    """Start of the tumbling window that holds time t."""
+    return math.floor(t / size) * size
+ 
+ 
+def batch_counts(events: Iterable[ViewEvent], size: float = 60.0) -> dict[WindowKey, int]:
+    """The nightly batch job: exact counts per (course, window), by event time."""
+    return dict(Counter((e.course, window_start(e.event_time, size)) for e in events))
+ 
+ 
+class StreamJob:
+    def __init__(self, sink: UpsertTable, *, size: float = 60.0, max_delay: float = 30.0, allowed_lateness: float = 900.0) -> None:
+        self.sink = sink
+        self.size = size
+        self.max_delay = max_delay
+        self.allowed_lateness = allowed_lateness
+        self.offset = 0
+        self.watermark = -math.inf
+        self.too_late: list[ViewEvent] = []
+        self.counts: dict[WindowKey, int] = {}  # keyed state
+        self.closed: set[WindowKey] = set()  # windows already written to the sink
+ 
+    def process(self, event: ViewEvent) -> None:
+        key = (event.course, window_start(event.event_time, self.size))
+        end = key[1] + self.size
+        if end + self.allowed_lateness <= self.watermark:
+            self.too_late.append(event)  # nothing can change this window any more
+        else:
+            self.counts[key] = self.counts.get(key, 0) + 1
+            if key in self.closed:  # late but allowed: correct the result
+                self.sink.upsert(key, self.counts[key])
+ 
+        self.watermark = max(self.watermark, event.event_time - self.max_delay)
+        for k in list(self.counts):
+            k_end = k[1] + self.size
+            if k not in self.closed and k_end <= self.watermark:
+                self.sink.upsert(k, self.counts[k])
+                self.closed.add(k)
+            if k_end + self.allowed_lateness <= self.watermark:
+                del self.counts[k]  # expired: free the state
+                self.closed.discard(k)
+ 
+    def run(self, log: list[ViewEvent], until: int | None = None) -> None:
+        stop = len(log) if until is None else until
+        while self.offset < stop:
+            self.process(log[self.offset])
+            self.offset += 1
+ 
+    def state_size(self) -> int:
+        return len(self.counts)
+ 
+    def snapshot(self) -> dict:
+        return copy.deepcopy(
+            {
+                "offset": self.offset,
+                "watermark": self.watermark,
+                "counts": self.counts,
+                "closed": self.closed,
+                "too_late": self.too_late,
+            }
+        )
+ 
+    @classmethod
+    def restore(cls, snapshot: dict, sink: UpsertTable, **settings) -> "StreamJob":
+        job = cls(sink, **settings)
+        snap = copy.deepcopy(snapshot)
+        job.offset = snap["offset"]
+        job.watermark = snap["watermark"]
+        job.counts = snap["counts"]
+        job.closed = snap["closed"]
+        job.too_late = snap["too_late"]
+        return job

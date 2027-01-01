@@ -1,0 +1,400 @@
+What to build
+parse_request and format_response handle HTTP text. Broken text raises ValueError.
+The API: GET /menu, POST /orders, GET /orders/<id>, DELETE /orders/<id>. All bodies are JSON.
+Bad bodies and non-HTTP text are 400, and save nothing.
+Every /orders request needs a bearer token. A missing or unknown token is 401, every time.
+A missing order, or someone else's, is 404. A DatabaseDown error is 500.
+place_order resolves foodbox.com with FakeDNS, and raises OrderFailed for 4xx or 5xx.
+Folder structure
+Set up the project like this. Files marked green are the ones you write or change. Then install what it needs and run the tests: the task is done when they all pass.
+
+foodbox-server/ when the task is done
+foodbox-server/
+wire.py
+your code: HTTP text <-> objects
+server.py
+your code: the stateless API server
+client.py
+your code: what the phone app does
+web.py
+given: Request, Response, Database, FakeDNS, Network
+conftest.py
+given
+tests/
+test_foodbox.py
+given: decides when you are done
+requirements.txt
+pytest
+Bash
+Copy
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+pytest -q
+Starter code
+wire.py
+Python
+Copy
+"""Turn HTTP text into objects and back. HTTP/1.1 is plain text: a start line,
+header lines, one empty line, then the body."""
+from web import REASONS, Request, Response
+ 
+CRLF = "\r\n"
+ 
+ 
+def parse_request(raw: str) -> Request:
+    """'GET /menu HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n' -> Request.
+ 
+    Header names become lowercase, values lose spaces at the ends.
+    Raise ValueError for broken text (no empty line, bad request line, bad header).
+    """
+    raise NotImplementedError
+ 
+ 
+def format_request(req: Request) -> str:
+    """Request -> HTTP text. The client uses this."""
+    raise NotImplementedError
+ 
+ 
+def format_response(resp: Response) -> str:
+    """Response -> 'HTTP/1.1 201 Created\\r\\n<headers>\\r\\n\\r\\n<body>'.
+ 
+    Use REASONS for the word after the code, and always add a content-length header.
+    """
+    raise NotImplementedError
+ 
+ 
+def parse_response(raw: str) -> Response:
+    """HTTP response text -> Response. The client uses this."""
+    raise NotImplementedError
+server.py
+Python
+Copy
+"""The FoodBox API server."""
+import json
+ 
+from web import Database, DatabaseDown, Request, Response
+from wire import format_response, parse_request
+ 
+ 
+class FoodServer:
+    def __init__(self, db: Database) -> None:
+        self.db = db
+ 
+    def handle_raw(self, raw: str) -> str:
+        """Raw HTTP text in, raw HTTP text out. Text that does not parse is a 400."""
+        raise NotImplementedError
+ 
+    def handle(self, req: Request) -> Response:
+        """Route one request. Every body is JSON, errors are {"error": "..."}.
+ 
+        GET /menu                public, 200
+        POST /orders             token needed, 201 {"order_id", "status": "placed"}, bad body 400
+        GET /orders/<id>         token needed, 200 the order, 404 if missing or not yours
+        DELETE /orders/<id>      token needed, 200 {"order_id", "status": "cancelled"}
+        anything else            404
+        """
+        raise NotImplementedError
+client.py
+Python
+Copy
+"""What the FoodBox phone app does when you tap Place order."""
+import json
+ 
+from web import FakeDNS, Network, Request
+from wire import format_request, parse_response
+ 
+HOST = "foodbox.com"
+ 
+ 
+class OrderFailed(Exception):
+    def __init__(self, status: int, message: str) -> None:
+        super().__init__(f"{status}: {message}")
+        self.status = status
+ 
+ 
+def place_order(dns: FakeDNS, network: Network, token: str, dish: str, qty: int) -> int:
+    """Resolve HOST, send POST /orders as HTTP text to that IP, return the new order id.
+ 
+    Raise OrderFailed(status, message) for any 4xx or 5xx answer.
+    """
+    raise NotImplementedError
+ 
+ 
+def order_status(dns: FakeDNS, network: Network, token: str, order_id: int) -> str:
+    """GET /orders/<id> the same way and return its "status"."""
+    raise NotImplementedError
+The tests
+These tests decide when the task is done. Copy them into the project as they are; do not change them to make them pass.
+
+requirements.txt
+Bash
+Copy
+pytest==9.2.0
+tests/test_foodbox.py
+Python
+Copy
+import json
+ 
+import pytest
+ 
+from client import OrderFailed, order_status, place_order
+from server import FoodServer
+from web import Database, FakeDNS, Network, Request
+from wire import format_response, parse_request, parse_response
+ 
+PRIYA = {"authorization": "Bearer tok-priya"}
+LUKAS = {"authorization": "Bearer tok-lukas"}
+ 
+ 
+def call(server, method, path, headers=None, body=""):
+    resp = server.handle(Request(method, path, dict(headers or {}), body))
+    return resp.status, json.loads(resp.body)
+ 
+ 
+def order(server, dish="paneer-wrap", qty=2, headers=PRIYA):
+    return call(server, "POST", "/orders", headers, json.dumps({"dish": dish, "qty": qty}))
+ 
+ 
+def test_parse_request_reads_method_path_headers_and_body():
+    raw = ('POST /orders HTTP/1.1\r\nHost: foodbox.com\r\nAuthorization: Bearer tok-priya\r\n'
+           'Content-Type: application/json\r\n\r\n{"dish": "paneer-wrap", "qty": 2}')
+    req = parse_request(raw)
+    assert (req.method, req.path) == ("POST", "/orders")
+    assert req.headers == {"host": "foodbox.com", "authorization": "Bearer tok-priya",
+                           "content-type": "application/json"}
+    assert req.body == '{"dish": "paneer-wrap", "qty": 2}'
+    with pytest.raises(ValueError):
+        parse_request("GET /menu HTTP/1.1\r\nHost: foodbox.com")  # no empty line at the end
+ 
+ 
+def test_format_response_is_real_http_text():
+    from web import Response
+    raw = format_response(Response(201, {"content-type": "application/json"}, '{"order_id": 42}'))
+    assert raw.startswith("HTTP/1.1 201 Created\r\n")
+    assert "content-length: 16\r\n" in raw.lower()
+    assert raw.endswith("\r\n\r\n" + '{"order_id": 42}')
+    back = parse_response(raw)
+    assert (back.status, back.body) == (201, '{"order_id": 42}')
+ 
+ 
+def test_menu_is_public_and_200():
+    status, body = call(FoodServer(Database()), "GET", "/menu")
+    assert status == 200
+    assert body == {"dishes": [{"dish": "paneer-wrap", "price": 149}, {"dish": "veg-biryani", "price": 199}]}
+ 
+ 
+def test_place_order_is_201_and_get_returns_it():
+    server = FoodServer(Database())
+    assert order(server) == (201, {"order_id": 42, "status": "placed"})
+    status, body = call(server, "GET", "/orders/42", PRIYA)
+    assert status == 200
+    assert body == {"order_id": 42, "dish": "paneer-wrap", "qty": 2, "total": 298, "status": "placed"}
+ 
+ 
+@pytest.mark.parametrize("body", [
+    "{not json",
+    '["paneer-wrap", 2]',
+    '{"dish": "pizza", "qty": 1}',
+    '{"dish": "paneer-wrap", "qty": 0}',
+    '{"dish": "paneer-wrap", "qty": "2"}',
+    '{"dish": "paneer-wrap"}',
+])
+def test_bad_orders_are_400_and_save_nothing(body):
+    db = Database()
+    status, data = call(FoodServer(db), "POST", "/orders", PRIYA, body)
+    assert status == 400 and "error" in data
+    assert db.orders == {}
+ 
+ 
+def test_orders_need_a_token_on_every_request():
+    server = FoodServer(Database())
+    assert order(server, headers={})[0] == 401
+    assert order(server, headers={"authorization": "Bearer stolen"})[0] == 401
+    assert order(server)[0] == 201
+    # the server must not remember Priya from the last request
+    assert call(server, "GET", "/orders/42")[0] == 401
+ 
+ 
+def test_missing_or_someone_elses_order_is_404():
+    server = FoodServer(Database())
+    order(server)
+    assert call(server, "GET", "/orders/99", PRIYA) == (404, {"error": "order not found"})
+    assert call(server, "GET", "/orders/42", LUKAS) == (404, {"error": "order not found"})
+    assert call(server, "GET", "/nope")[0] == 404
+ 
+ 
+def test_any_server_copy_can_answer_any_request():
+    db = Database()
+    a, b = FoodServer(db), FoodServer(db)
+    order(a)
+    assert call(b, "GET", "/orders/42", PRIYA)[1]["status"] == "placed"
+    assert call(b, "DELETE", "/orders/42", PRIYA) == (200, {"order_id": 42, "status": "cancelled"})
+    assert call(a, "GET", "/orders/42", PRIYA)[1]["status"] == "cancelled"
+ 
+ 
+def test_order_survives_a_server_restart():
+    db = Database()
+    order(FoodServer(db))
+    restarted = FoodServer(db)  # the old process is gone, the database is not
+    assert call(restarted, "GET", "/orders/42", PRIYA)[0] == 200
+    assert order(restarted)[1]["order_id"] == 43
+ 
+ 
+def test_database_down_is_500_not_a_crash():
+    db = Database()
+    server = FoodServer(db)
+    db.down = True
+    assert call(server, "GET", "/menu") == (500, {"error": "internal error"})
+    assert order(server)[0] == 500
+ 
+ 
+def test_raw_text_in_raw_text_out():
+    server = FoodServer(Database())
+    resp = parse_response(server.handle_raw("GET /menu HTTP/1.1\r\nHost: foodbox.com\r\n\r\n"))
+    assert resp.status == 200 and resp.headers["content-type"] == "application/json"
+    assert parse_response(server.handle_raw("hello there")).status == 400
+ 
+ 
+def test_the_app_resolves_dns_then_talks_to_that_ip():
+    db, net = Database(), Network()
+    net.attach("203.0.113.10", FoodServer(db))
+    dns = FakeDNS({"foodbox.com": "203.0.113.10"})
+    order_id = place_order(dns, net, "tok-priya", "paneer-wrap", 2)
+    assert order_id == 42 and dns.lookups == ["foodbox.com"]
+    ip, raw = net.sent[0]
+    assert ip == "203.0.113.10" and raw.startswith("POST /orders HTTP/1.1\r\n")
+    assert order_status(dns, net, "tok-priya", 42) == "placed"
+    with pytest.raises(OrderFailed) as err:
+        place_order(dns, net, "tok-priya", "pizza", 1)
+    assert err.value.status == 400
+web.py
+Python
+Copy
+"""Given: the small world around the FoodBox server. You do not need to change this file.
+ 
+Everything runs in one process: the "internet" is a dict of IP address -> server,
+DNS is a dict of name -> IP, and the database is a plain object.
+"""
+from dataclasses import dataclass, field
+ 
+REASONS = {
+    200: "OK",
+    201: "Created",
+    400: "Bad Request",
+    401: "Unauthorized",
+    404: "Not Found",
+    500: "Internal Server Error",
+}
+ 
+ 
+@dataclass
+class Request:
+    method: str
+    path: str
+    headers: dict[str, str] = field(default_factory=dict)  # names are lowercase
+    body: str = ""
+ 
+ 
+@dataclass
+class Response:
+    status: int
+    headers: dict[str, str] = field(default_factory=dict)
+    body: str = ""
+ 
+ 
+class DatabaseDown(Exception):
+    """Raised by every Database method while the database is down."""
+ 
+ 
+class Database:
+    """The one place where FoodBox data lives. Servers come and go; this stays."""
+ 
+    def __init__(self) -> None:
+        self.dishes = {"paneer-wrap": 149, "veg-biryani": 199}  # price in rupees
+        self.tokens = {"tok-priya": "priya", "tok-lukas": "lukas"}
+        self.orders: dict[int, dict] = {}
+        self.next_id = 42
+        self.down = False
+ 
+    def _check(self) -> None:
+        if self.down:
+            raise DatabaseDown("database is not answering")
+ 
+    def menu(self) -> dict[str, int]:
+        self._check()
+        return dict(self.dishes)
+ 
+    def user_for(self, token: str) -> str | None:
+        self._check()
+        return self.tokens.get(token)
+ 
+    def add_order(self, user: str, dish: str, qty: int) -> int:
+        self._check()
+        order_id = self.next_id
+        self.next_id += 1
+        self.orders[order_id] = {
+            "order_id": order_id,
+            "user": user,
+            "dish": dish,
+            "qty": qty,
+            "total": self.dishes[dish] * qty,
+            "status": "placed",
+        }
+        return order_id
+ 
+    def get_order(self, order_id: int) -> dict | None:
+        self._check()
+        order = self.orders.get(order_id)
+        return dict(order) if order else None
+ 
+    def set_status(self, order_id: int, status: str) -> None:
+        self._check()
+        self.orders[order_id]["status"] = status
+ 
+ 
+class FakeDNS:
+    """Name -> IP address. Counts lookups so tests can see the client used it."""
+ 
+    def __init__(self, records: dict[str, str]) -> None:
+        self.records = records
+        self.lookups: list[str] = []
+ 
+    def resolve(self, name: str) -> str:
+        self.lookups.append(name)
+        if name not in self.records:
+            raise LookupError(f"no DNS record for {name}")
+        return self.records[name]
+ 
+ 
+class Network:
+    """IP address -> server. deliver() hands raw request text to the server at that IP."""
+ 
+    def __init__(self) -> None:
+        self.servers: dict[str, object] = {}
+        self.sent: list[tuple[str, str]] = []  # (ip, raw request), for the tests
+ 
+    def attach(self, ip: str, server) -> None:
+        self.servers[ip] = server
+ 
+    def deliver(self, ip: str, raw_request: str) -> str:
+        self.sent.append((ip, raw_request))
+        if ip not in self.servers:
+            raise ConnectionError(f"nothing is listening at {ip}")
+        return self.servers[ip].handle_raw(raw_request)
+conftest.py
+Python
+Copy
+# An empty conftest.py in the project root puts the root on sys.path,
+# so the tests can import your modules.
+Done when
+
+pytest -q passes all 17 tests.
+
+FoodServer.__init__ stores only self.db.
+Stuck? Open one hint at a time
+Show hint 1 of 3
+Go further
+Add GET /orders that lists only the caller's orders, newest first.
+Write a short design note: requirements, one rough number, four endpoints and a diagram.
+At work and in interviews: What makes a server stateless, and why care? Say: Each request carries its token, and all data lives in the database. A restart loses nothing, and any copy of the server can answe

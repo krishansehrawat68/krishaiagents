@@ -1,0 +1,158 @@
+Consensus gets a group of machines to agree on one value, like who the leader is or what comes next in a log, even when some of them fail or messages arrive late. This lesson defines it, walks through Raft (elections, log replication, and the safety rules that prevent split brain), compares it with Paxos, and shows how you actually use it: through etcd or ZooKeeper, with leases and fencing tokens.
+
+Key idea
+Majorities always overlap, so 2F + 1 nodes tolerate F failures and two leaders can never both win the same term. Raft elects one leader per term with random timeouts and votes, and commits an entry once a majority stores it; higher terms win, so a stale leader steps down. Don't build it yourself: use etcd or ZooKeeper for leader election, locks and config, keep that data small, and fence every write.
+
+The hook: one seat, sold twice
+The October cohort sale: one seat left. The seat database runs as a leader with a standby (the replication lesson).
+A network blip: for 10 seconds the standby can't hear the leader's heartbeats. It decides the leader is dead and promotes itself, but the old leader never went down; it was only cut off.
+Two leaders: Asha buys the last seat from one, Lukas from the other. Both succeed. That's split brain.
+The real problem: the two nodes never agreed on who the leader was. Each decided alone.
+Intuition: a committee electing a chair
+5 members choose a chair. A candidate needs a majority: 3 of 5, and each member votes at most once per election.
+Could two candidates both win? Asha gets 3 votes; that leaves only 2 for Lukas. He can't reach 3.
+Any two majorities of 5 share at least one member, and that member votes only once: the same overlap as quorums (lesson 3).
+Every election gets a number. The chair from election 4 outranks anyone from election 3, so an old chair who missed the news is told: you're out.
+What consensus means
+A group of nodes must decide on one value, with three properties:
+
+Property	Meaning
+Agreement	every node that decides, decides the same value
+Validity	the decided value was proposed by some node: no made-up answers
+Termination	every node that doesn't fail eventually decides
+How many nodes?
+To survive F failed nodes you need 2F + 1 nodes, so a majority is still alive.
+
+Cluster	Tolerates
+3 nodes	1 failure
+5 nodes	2 failures
+7 nodes	3 failures
+4 nodes (majority 3)	only 1, the same as 3
+That's why clusters use odd numbers.
+
+The FLP result: in a fully asynchronous network, no algorithm can guarantee it always finishes if even one node may fail. So real systems use timeouts: they are always safe, and they finish whenever the network is calm for long enough.
+Where it's used: leader election, a replicated log, distributed locks, configuration, cluster membership, atomic metadata commits.
+Raft: roles and terms
+The most popular consensus algorithm today, on a cluster of 5 nodes with two jobs: agree on who leads the seat database, and on one ordered log of seat and config changes.
+
+Role	What it does
+Follower	passive: listens to the leader and answers
+Candidate	asking the others for votes
+Leader	handles every client request and sends out the log
+Time is split into terms, numbered 1, 2, 3... Each term starts with an election and has at most one leader.
+Terms are a logical clock (like Lamport clocks, lesson 5): every message carries the sender's term.
+A node that sees a higher term adopts it, and a leader or candidate steps down to follower.
+Raft: leader election
+1
+Node 1 leads term 1 and sends regular heartbeats (in Raft, an empty Append Entries message).
+2
+Each follower has an election timer. Hearing nothing before it runs out means the leader is gone. Timeouts are random, e.g. 150 to 300 ms, so one node usually times out first.
+3
+Node 1 goes down; heartbeats stop.
+4
+Node 3's timer runs out first. It becomes a candidate, moves to term 2, votes for itself, and sends Request Vote to every other node.
+5
+Each node votes at most once per term, and only for a candidate whose log is at least as up to date as its own.
+6
+Nodes 2 and 4 vote yes: with its own vote, node 3 has 3 of 5, a majority. It's the leader for term 2, starts heartbeats at once, and the others reset their timers.
+Split votes: two followers time out at almost the same moment, both become candidates, and the votes split 2 and 2. Nobody reaches 3, so that term has no leader. Each waits a new random timeout; one goes first in the next term and wins. Randomness keeps split votes rare.
+
+Raft: log replication
+Node 3 leads term 2.
+
+1
+A client sends a command to the leader: reserve seat 42 for Asha.
+2
+The leader appends it to its own log as entry 5, tagged term 2.
+3
+It sends the entry to every follower in Append Entries; they append it and acknowledge.
+4
+Once a majority (3 of 5, counting the leader) has stored it, the entry is committed. Node 5 is slow, but that doesn't matter.
+5
+Committed means it will never be lost. The leader applies it to its state machine (the seat table) and replies: seat confirmed.
+6
+The leader's commit index moves to 5, the next heartbeat tells the followers, and each applies committed entries in order.
+This is the replicated state machine: same starting state, same commands, same order → every node ends up with the same seat table. When Lukas asks for seat 42 too, it becomes entry 6, and every node applies it the same way: already taken.
+
+Raft: safety (how split brain is prevented)
+Two key rules:
+
+1
+Higher term wins. Messages from an older term are rejected, and a leader that sees a newer term steps down at once.
+2
+Only a candidate with an up-to-date log can win. Every committed entry is on a majority, and every winner needs a majority, so they overlap: any winner already has every committed entry. Committed entries are never lost, across any number of elections.
+Dry run: a partition
+Node 3 leads term 3; all 5 nodes have the same 6 entries. A partition splits the cluster.
+
+Step	Minority side: nodes 3, 1	Majority side: nodes 2, 4, 5
+1	Node 3 still thinks it leads term 3. Lukas asks for seat 7: entry 7 is sent out	heartbeats stop
+2	only node 1 receives it: 2 of 5, not a majority. Never commits; Lukas never gets a yes	node 4 times out, starts term 4, gets 3 votes (itself, 2, 5)
+3		Asha asks the new leader for seat 7: entry 7 (term 4) stored on 3 nodes, committed. Asha gets the seat
+4 (heal)	node 3 sees a term-4 message: higher term wins, it steps down. Its uncommitted entry 7 conflicts and is overwritten by the leader's. Lukas's request times out; he can retry	
+That's CP (lesson 1): the minority side can't accept writes, but it never gives a wrong answer.
+One seat, one owner. No split brain. Raft also handles membership changes and log snapshots, details for another day.
+Paxos and relatives
+Paxos (Leslie Lamport) is the classic: proven correct, but famously hard to understand and even harder to implement well.
+Raft (2014) was designed for understandability: the same kind of guarantees in a form engineers can follow.
+Multi-Paxos runs Paxos over a whole log with a stable leader. Zab is ZooKeeper's own protocol.
+The shared core: majorities, numbered leaders, and a log that only grows by agreement.
+Using a coordination service
+You'll rarely implement Raft yourself. ZooKeeper, etcd and Consul are small consensus clusters (usually 3 or 5 nodes) that store small but critical data: who the leader is, who holds a lock, configuration, service discovery, cluster membership.
+
+Leader election with an etcd lease
+Three database servers want to lead the seat inventory: db-1, db-2, db-3.
+
+1
+Each tries to create the key /election/seat-db, attached to a lease with a TTL of 10 s. The create only succeeds if the key doesn't exist yet.
+2
+The creates are ordered through Raft. db-1's comes first, so it wins. The other two see the key exists and watch it.
+3
+The winner keeps its lease alive, renewing every few seconds, like a heartbeat.
+4
+db-1 goes down: renewals stop, after 10 seconds the lease expires, and etcd deletes the key.
+5
+The watchers are notified; db-2 creates the key first and becomes the new leader.
+ZooKeeper does the same with ephemeral sequential nodes: each server creates one, and the lowest number leads. Ephemeral means it vanishes when the server's session ends.
+
+Fencing tokens
+What if db-1 wasn't dead, only frozen in a long garbage collection pause (like in the ID generator problem)? It wakes up still believing it's the leader and sends a write. Two leaders again?
+
+1
+A fencing token is a number that grows with every new leader. In etcd, it can be the revision at which the key was created.
+2
+db-1 became leader with token 33; later db-2 became leader with token 34.
+3
+Every write to storage carries the token. Storage remembers the highest token seen and rejects anything older.
+4
+db-1 wakes up and writes with token 33. Storage has already seen 34: rejected.
+Same idea as term 7 vs term 8 in the replication lesson. A full distributed lock is built on it in Problem 2 of this module.
+
+Watch out
+A coordination service is not a database for big data. Every write goes through the leader and a majority, so keep the data small and the write rate modest.
+
+What consensus costs
+Every write is a round trip from the leader to a majority, plus a disk write on each, before the client hears yes.
+Within one data center: a millisecond or two. Across Mumbai and Frankfurt: every write waits ≈ 150 ms. That's the latency side of PACELC.
+More nodes = more safety, not faster writes: 5 nodes tolerate 2 failures, but every write needs 3 acks. Keep the number odd and the group small: 3 or 5, rarely 7.
+Reads need care: a leader that was just cut off may not know it's stale yet. For linearizable reads, go through the leader with a read index check, or a leader lease.
+Three ways to keep a leader (or avoid needing one)
+Single leader + failover (replication lesson)	Leaderless quorums (quorums lesson)	Consensus: Raft (this lesson)
+Split-brain safety	two leaders possible, unless fenced	no leader to split	at most one leader per term
+During a partition	both sides may keep writing (the danger)	writes wherever W replicas answer	only the majority side writes
+Write latency	leader, plus any sync replicas	the fastest W replicas	a majority round trip
+Use it for	most app databases	huge, always-writable data, like watch progress	small critical state: leaders, locks, config, metadata
+Trade-offs
+Gain: strong safety: one leader per term, no lost committed writes, linearizable data when you need it.
+Cost: latency: every write waits for a majority.
+Cost: availability: the minority side of a partition can't write at all.
+Cost: operations: disks must be fast, timeouts tuned, and a cluster that loses its majority stops until someone fixes it.
+Keep the consensus group small, and use it only for the few decisions that must never go wrong.
+
+In the real world
+System	Consensus	Used for
+etcd	Raft	where Kubernetes stores all its cluster state
+ZooKeeper	Zab	coordinates Hadoop and HBase, and coordinated Kafka for years
+Kafka	KRaft	a Raft-based quorum of controllers (the Kafka lesson)
+Consul	Raft	service catalog and key-value store
+CockroachDB, TiKV, YugabyteDB	Raft	many Raft groups, one per range of data
+Google	Paxos	the Chubby lock service; Spanner runs Paxos for every split

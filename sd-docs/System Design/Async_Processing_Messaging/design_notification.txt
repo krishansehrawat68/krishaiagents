@@ -1,0 +1,201 @@
+Design one notification platform that every team at allcsvideos.com calls, for push, SMS, email and in-app messages. Today every team (enrollment, payments, login, marketing) has its own retry loop, opt-out check and templates: four copies, four sets of bugs, and nobody sees the whole picture. This problem puts the whole of module 8 to work: queues and pub/sub, Kafka, delivery guarantees and the outbox, plus WebSockets (module 3), caching (module 5) and databases (module 6).
+
+Key idea
+A notification system is a high-volume, multi-channel pipeline with priorities, preferences and no duplicates. Isolate by channel and priority (separate queues and worker pools), deliver at least once, then dedupe (outbox, idempotency keys, dedupe by notification ID + channel), and respect users and providers (preferences at send time, token buckets, webhooks).
+
+The hook: Monday, 10 a.m.
+Asha is logging in and waiting for her one-time password (OTP). At the same moment, marketing announces a festival sale to 5 million students, and 5 million messages pour into the same pipeline.
+Her code waits behind all of them. She gives up after 30 seconds; the code arrives 20 minutes later.
+She also gets her ₹499 payment receipt twice.
+Ravi, who turned off marketing messages, gets the sale announcement anyway.
+Requirements
+Scope questions
+Question	Answer	What it tells you
+Which channels?	Push (iOS, Android), SMS, email, in-app on the website	four provider integrations
+How fast?	OTPs: within seconds. Marketing: minutes	priority lanes
+Can users choose?	Opt out per channel and per category (marketing emails off, receipts on)	check preferences on every send
+Scale?	≈ 10 million a day; one campaign can target 5 million users at once	bursts → queues + throttling
+Templates and languages?	Yes: a template + parameters, each user in their own language	templates per language
+Track delivery?	Sent, delivered and opened, for every message	status store + webhooks
+Guarantees?	Never lose one; never send an OTP or a receipt twice	at least once + dedupe
+Functional
+Send to one user or many, on one or more channels.
+Templates with parameters, in many languages.
+Preferences and opt-out, per channel and per category.
+Scheduling: send now, or at a set time.
+Bulk campaigns to a whole segment of users.
+Status tracking: sent, delivered, opened.
+Non-functional
+High throughput: thousands of messages per second during a campaign.
+Low latency for priority messages: an OTP in under 5 seconds.
+Reliable: a notification is never lost.
+No duplicates: a retry must never send an OTP twice.
+Scalable: grow by adding workers.
+Respect provider rate limits, or the provider starts rejecting you.
+Extensible: adding a channel like WhatsApp shouldn't touch the others.
+Out of scope for now: running your own SMS network or push service, chat between users, marketing dashboards.
+
+Estimation
+Assumptions: 10 million notifications a day; a campaign of 5 million sent within 10 minutes; 60% push, 30% email, 10% SMS; 1 KB per log record, kept 90 days; SMS provider limit 1,000 / s.
+
+Quantity	How	Result
+Average	10,000,000 ÷ 86,400	≈ 116 / s (small)
+Campaign burst	5,000,000 ÷ 600 s	≈ 8,300 / s, ≈ 70 × average
+Push	60% × 8,300	≈ 5,000 / s
+Email	30% × 8,300	≈ 2,500 / s
+SMS	10% × 8,300	≈ 830 / s, close to the 1,000 / s limit
+Log / day	10 M × 1 KB	10 GB
+Storage	10 GB × 90 days	≈ 900 GB: write-heavy, old rows must expire
+Status writes	3 per notification → 30 M ÷ 86,400	≈ 350 / s average, far more in campaigns
+So: a quiet average, sharp bursts of 8,300 / s, a hard SMS ceiling (a bigger campaign would hit it), and a write-heavy log.
+
+API
+It's internal: other services call it, each authenticating with service credentials.
+
+Method	Endpoint	Purpose
+POST	/v1/notifications	Send. Body: users or a segment, template ID + parameters, optional channels, priority, idempotency key, optional send-at time. Returns 202 Accepted with a notificationId
+GET	/v1/notifications/{id}	Status per channel: queued, sent, delivered or failed
+GET | PUT	/v1/users/{id}/preferences	Read or change preferences (the app's settings screen), per channel and per category
+POST	/v1/devices	The mobile app registers its push token + platform on start. Returns 201 Created
+202, not 200: accepted, not done. The sending happens later (lesson 1).
+Each calling team gets a rate limit, so one buggy service can't flood everyone (rate limiter: module 11).
+Data model
+Five kinds of data.
+
+Table	What it holds	Columns
+users	contacts	user_id, email, phone, locale, time_zone
+devices	many per user (phone, tablet); tokens expire, so track last_seen	device_id, user_id, push_token, platform, last_seen
+preferences	per category × channel, plus quiet hours	user_id, category, channel, enabled, quiet_hours
+templates	versioned, one variant per channel and language	template_id, version, channel, locale, body
+notification_log	one row per message per channel	notification_id, user_id, channel, status, sent_at, delivered_at, provider_msg_id
+The log's ID comes from a generator like module 7's, so it's unique and sorts by time.
+
+Which databases?
+First four tables: small, related to each other, looked up on every send → relational (Postgres) with a cache in front.
+The log: hundreds of writes per second, read back by notification or by user, deleted after 90 days → wide-column store like Cassandra (module 6, lesson 5): fast writes, easy sharding, a TTL on every row.
+Key the log by notification_id for status updates, and keep a second table keyed by user_id for each user's history. Storing data once per query is normal in Cassandra.
+High-level design
+Producers: enrollment, payments, auth, marketing.
+Notification API: validates, checks the idempotency key, applies the caller's rate limit, returns 202. Stateless, behind a load balancer (module 4).
+Enrichment workers: fetch the user's contacts and preferences and render the template, from a database of users, preferences and templates with a cache in front.
+One queue per channel (push, SMS, email, in-app): the distributed queue from the last problem.
+Channel workers: one pool per queue; they talk to the outside world.
+Push → APNs (Apple) and FCM (Firebase Cloud Messaging).
+SMS → a gateway like Twilio.
+Email → Amazon SES or SendGrid.
+In-app → your own WebSocket service, with a connection open to every logged-in browser (module 3).
+Tracking store: providers report back with webhooks (delivered, bounced, failed).
+text
+Copy
+Producers → LB → Notification API → Enrichment (prefs, template)
+  → Push / SMS / Email / In-app queues → Channel workers
+  → APNs · FCM | Twilio | SES · SendGrid | WebSocket service
+  → webhooks → Tracking store
+Trace: Asha's OTP
+
+1
+The auth service calls the API, which accepts it right away (202).
+2
+Enrichment finds Asha's phone number, renders the message and puts it on the SMS queue.
+3
+An SMS worker takes it and calls Twilio. Seconds later her phone buzzes.
+4
+A delivered webhook updates the log.
+Trace: a campaign
+
+1
+Marketing sends one request.
+2
+Enrichment fans it out onto the push and email queues: millions of messages.
+Deep dive: Reliability - never lose one
+1
+The producer gap. Payments saves the payment, then calls the API. If it dies in between, the receipt is never sent: the dual write from lesson 4. Fix: the outbox. The payment and a send-receipt event commit in one transaction, and a relay calls the API, at least once.
+2
+Queues are durable and replicated. A message is safe once all in-sync replicas have it (lesson 2).
+3
+Workers ack only after the provider accepts the message. If a worker dies first, the message comes back. So delivery is at least once.
+4
+Temporary provider failures (a timeout, a 503): retry with exponential backoff + jitter: 1 s, 2 s, 4 s, 8 s, 16 s.
+5
+After 5 attempts → a dead-letter queue with the error attached. The main queue keeps flowing; you alert, fix the cause and re-drive.
+6
+Provider down for longer: fail over to a secondary SMS or email provider. A circuit breaker decides when (module 11).
+Deep dive: Reliability - never twice
+Delivery is at least once, so copies will happen. This is where Asha's second receipt sneaks in.
+
+Copy	How it happens	Fix
+1. The producer calls again	The response is lost, so the caller retries	Every request carries an idempotency key (module 3), e.g. enroll-asha-sd. The API keeps each key in Redis for 24 hours; a repeat gets the same notification ID back, and nothing new is queued
+2. The message comes back	A worker sends the SMS, then dies before it acks; another worker gets it	Dedupe on notification ID + channel. After the provider accepts, the worker marks that key sent with a conditional write. A copy that finds it sent just acks and skips: the idempotent consumer (lesson 3)
+The tiny window: the worker dies after the provider call but before marking the message sent, so a copy can slip through. That's why exactly-once delivery is impossible; you keep the window as small as you can.
+
+Delivery: at least once. Effect: once. Asha gets one receipt.
+
+Deep dive: Priorities
+Why was the OTP 20 minutes late? One shared queue: 5 million sale messages went in first. That's head-of-line blocking.
+Fix 1: a queue per channel. A slow email provider can't hold up push or SMS.
+Fix 2: a queue per priority inside each channel:
+High: OTPs, security alerts.
+Normal: receipts, enrollment confirmations.
+Low: marketing.
+Each priority gets its own worker pool. High-priority workers never touch a sale message, so a campaign can't delay a single OTP. That's the bulkhead pattern: like the walls inside a ship, one flooded compartment doesn't sink the rest (module 11).
+Share provider capacity on purpose: reserve 200 of the 1,000 / s SMS limit for high priority; normal and marketing get the rest.
+With Kafka, priorities mean separate topics. Inside one partition, an urgent record can't jump ahead (lesson 2).
+Deep dive: Campaigns
+1
+Marketing sends one request: the festival sale to the segment "active students", 5 million users.
+2
+The API doesn't expand it inline. It saves the campaign, returns 202, and hands it to a fan-out service.
+3
+The fan-out service pages through the segment 1,000 users at a time and queues one job per batch: 5 million users → 5,000 jobs.
+4
+Many enrichment workers take batches in parallel, check preferences, render the template, and queue each message on the low-priority lanes.
+Scheduling: a send time can be in the future. A scheduler stores pending sends and every minute releases the ones that are due.
+Time zones: 9 a.m. means 9 a.m. for each user. The scheduler groups users by time zone and releases each group when it's 9 there.
+Throttling: go faster than a provider's limit (SMS: 1,000 / s) and it rejects you. Each worker pool shares a token bucket: tokens refill at the provider's rate, each send takes one, no token → wait (module 11 builds the rate limiter).
+The campaign may now take 20 minutes instead of 10. That's fine for a sale: the queues hold the backlog. That's back-pressure (lesson 1).
+Deep dive: Preferences
+Where to check? At send time, as late as possible, not when the campaign was created. If Ravi opts out a minute before his message goes, that must count.
+Per category and per channel. Ravi: marketing email off, marketing push on, everything transactional on.
+Transactional messages (OTPs, receipts, security alerts) ignore a marketing opt-out. You can't turn off your own login codes.
+Every marketing email carries an unsubscribe link (often one click) that writes straight to the preferences table.
+Quiet hours: no marketing push between 10 p.m. and 8 a.m. in the user's own time zone; a message due at night waits until morning. OTPs ignore quiet hours.
+Cache preferences in Redis (checked millions of times per campaign) and invalidate on every change (module 5).
+Keep a record of every consent and unsubscribe: regulators can ask for proof.
+Deep dive: Templates
+Teams send a template ID + parameters, never raw text.
+A template has versions, and one variant per channel and per language: e.g. enrollment_confirmed v3, in English and Hindi.
+Rendering fills the placeholders: "Hi Asha, you're enrolled in System Design."
+Each channel has limits: an SMS fits 160 characters, a push title is short, an email can be rich HTML. So each channel gets its own variant.
+No translation yet? Fall back to the default language, English.
+Each queued message records the template version it used. Teams preview and test a new version before switching it on, and messages already queued don't change.
+Read often, change rarely → a perfect cache: in memory on each worker, backed by Redis (module 5).
+Deep dive: Tracking
+Status lifecycle: queued → sent → delivered → opened.
+
+Status	Where it comes from
+Sent	You know it yourself: the provider accepted the request and returned its own message ID, stored in the log
+Delivered	Later, from the provider: a webhook with that message ID and a status (delivered, bounced, failed)
+Opened	Emails carry a tiny tracking image, and links go through a click-counting redirect (like the URL shortener). The app reports push opens itself
+The webhook receiver checks the signature, maps the provider's ID back to your notification, and updates the status.
+Webhooks also arrive at least once and out of order, so a status only moves forward: once delivered, a late update can't move it back.
+Stale tokens: when a user uninstalls the app, APNs and FCM report the token as unregistered. Delete it and stop sending to nowhere.
+Every status change is also published to a Kafka topic; analytics, dashboards and A/B tests consume it, each at its own pace (lesson 2).
+Scaling and bottlenecks
+#	Bottleneck	Problem	Fix
+1	Provider rate limits	The real ceiling is theirs, not your servers	Spread sends across several accounts or providers; agree higher limits before a big campaign
+2	Hot campaigns	5 million messages at once	Batched fan-out, low-priority lanes, spread over time
+3	Workers	Bursts need more hands	Channel workers are stateless: autoscale on queue depth, or consumer lag in Kafka (lessons 1 and 2)
+4	The log	Hundreds of status writes / s, thousands in campaigns	Wide-column store sharded by notification ID, 90-day TTL
+5	Regions	A whole region can go down	API, queues and workers in several regions; traffic moves over, WebSocket clients reconnect to the nearest one
+Trade-offs
+Decision	Choice	Why	Alternative
+Send now vs batch	Both: right away for high priority, batches for campaigns	Right away = lowest latency; batches = fewer provider calls, lower cost	Right away only: more provider calls. Batches only: adds delay
+One queue vs many	A queue per channel + priority	Isolation, at the cost of more queues to run	One queue: simplest, but a campaign blocks everything
+Build vs buy	Build the platform, buy delivery from providers	Control, cheaper at your scale (more to run)	A notification vendor: live in days, but cost per message and less control
+Delivery guarantee	At least once + idempotency keys and dedupe	Exactly-once is impossible over a network; costs dedupe storage	Exactly-once delivery: not possible
+Follow-up questions
+A user gets 20 notifications in an hour. Can you combine them? Yes, with a digest: hold low-priority messages for a window, group them per user, and send one summary like "5 new lessons this week".
+How would you build an inbox with read and unread? Store in-app messages per user, newest first, in Cassandra. Marking one read is an update. Push the unread count over the WebSocket.
+How do you A/B test a template? Create two versions, assign each user to one by hashing their ID, and compare open and click rates from the Kafka events.
+How do you stop spamming a user? A frequency cap, e.g. at most 3 marketing messages a day per user, with a Redis counter that expires after 24 hours. Transactional messages don't count.
+What if a critical push is never delivered? Escalate: if a push with an OTP isn't delivered within 30 seconds, send it as an SMS, with the same notification ID so it's tracked as one.

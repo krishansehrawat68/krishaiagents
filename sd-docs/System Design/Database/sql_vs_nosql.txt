@@ -1,0 +1,17 @@
+Relational: tables with a schema, a primary key per row, foreign keys on the "many" side (one-to-many), a join table for many-to-many (enrollments).
+Normalization: each fact once (Asha's name only in users), so renaming is one row and no update anomaly (Asha Rao vs Asha Mehta).
+SQL strengths: joins answer unplanned questions, ACID transactions (payment + enrollment, all or nothing), strong consistency on one server, mature tooling, scale up first; sharding is harder because joins and transactions span machines.
+Documents: denormalized around the page (one fetch by key), flexible schema (certificate on course 43), easy scale-out by key, often eventual but tunable consistency, limited joins → duplication or app-side joins.
+Start from access patterns: course page constantly, student's courses very common, post review rare, rename almost never → favour cheap fetches.
+Embed vs reference: embed small, bounded, fetched-together data (tags); reference unbounded data (50,000 reviews × 300 B ≈ 15 MB vs MongoDB's 16 MB cap). Middle ground: embed the 10 newest.
+Schema-on-write (SQL rejects 'great' as a rating, ALTER TABLE migrations) vs schema-on-read (handle stars and rating).
+Myths: NoSQL isn't automatically faster, SQL does scale (sharded MySQL/Postgres, distributed SQL), and the lines blur (JSON columns, multi-document transactions). Unsure → relational is the safe default.
+Note
+Next up: indexes, B-trees and LSM trees (Module 6, Lesson 2): how a database finds one row among millions, fast. ACID and isolation levels come in lesson 3, the NoSQL families in lesson 4, and choosing a database in lesson 5.
+
+Interview questions
+SQL or NoSQL for this system? Never "NoSQL, because it scales". Describe the data, its relationships and the main queries, then choose: SQL for connected data, transactions and changing questions; NoSQL for massive scale with simple, known access patterns. State the trade-off you're accepting.
+What is normalization and why does it matter? Storing each fact exactly once and pointing to it by key. If the instructor's name were copied into every course, a crash midway through a rename would leave the database disagreeing with itself (an update anomaly). Normalized, a rename is one row.
+When do you embed vs reference in a document database? Embed data that's small, bounded and fetched together, like tags. Reference data that grows without limit or is shared by many parents, like reviews: 50,000 reviews at ~300 bytes is ~15 MB, near MongoDB's 16 MB document cap, and every page view would drag them all. A middle ground embeds the 10 newest.
+What's the cost of denormalization? Fetches are fast (one document, no joins), but every update must find every copy, so renaming an instructor touches every course she teaches, and new questions may need full scans or a new copy of the data.
+Can SQL databases scale? Yes. Scale up first, since one well-tuned server goes far, then shard. Many very large systems run on sharded MySQL and Postgres, and distributed SQL databases shard for you. Sharding is harder because joins and transactions span machines.

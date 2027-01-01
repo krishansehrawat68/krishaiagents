@@ -1,0 +1,259 @@
+Design a web crawler so allcsvideos.com can search programming tutorials from the whole web: start from a few known pages, download them, extract their links, follow those links, over and over. As a loop it's tiny (take a URL from a queue, fetch the page, save it, push its links onto the queue), but at a billion pages a month it breaks four ways: it hammers small sites, downloads the same page again and again, falls into traps like an endless calendar, and waits on a DNS lookup for every host.
+
+Key idea
+The frontier is the heart. Front queues decide what to crawl (priority); per-host back queues and a min-heap decide when (politeness). Around it: be polite and robust (one connection per host, a delay, cached robots.txt, timeouts, limits, trap checks), and never do work twice (normalize links + a Bloom filter, content hashes + SimHash, conditional GETs on re-crawls). Partition everything by host with consistent hashing.
+
+Requirements
+Scope questions
+Question	Answer	What it tells you
+What is it for?	Search indexing: every page feeds the indexer that builds the inverted index (module 9)	the output goes to an indexer
+How big?	1 billion pages / month	distributed, many fetchers
+Which content types?	HTML only for now; skip images and video, but easy to add more	one parser per content type
+How fresh?	popular pages often; the rest about once a month	a re-crawl scheduler
+Store the pages?	yes: raw HTML for 5 years	a big, cheap content store
+Politeness?	respect robots.txt, never overload a site	per-host limits + a robots cache
+Duplicates?	skip duplicate content: one page often lives at many URLs	URL dedup + content dedup
+So: a billion pages a month, polite, free of duplicates, and stored for years.
+
+Functional
+Start from a list of seed URLs.
+Fetch each page and extract its links.
+Add the new links to the list of pages to visit.
+Store the content for the indexer.
+Re-crawl pages on a schedule to keep them fresh.
+Non-functional
+Scalable: many machines, fetching in parallel.
+Polite: never send a site more than it can handle.
+Robust: bad HTML, traps, timeouts and dead servers are normal on the web. Expect them.
+Extensible: adding images or PDF files later is a new module, not a rewrite.
+Fresh: important pages are re-crawled often.
+Efficient: never fetch or store the same thing twice.
+Estimation
+Assumptions: 1 billion pages a month, 500 KB per page (with markup and inline scripts), kept 5 years, ~100 bytes per waiting URL.
+
+Quantity	How	Result
+A month	30 × 24 × 3,600 s	≈ 2.6 million s
+Average rate	1 B ÷ 2.6 M s	≈ 385 pages / s
+Peak	385 × 2	≈ 770 pages / s
+Storage per month	1 B × 500 KB	500 TB
+5 years	60 months × 500 TB	30 PB; compressed ÷ 5 ≈ 6 PB
+Bandwidth	385 × 500 KB ≈ 190 MB/s × 8 bits	≈ 1.5 Gbps; ≈ 3 Gbps peak
+Seen-URL set	1 B × ~10 bits (Bloom filter)	≈ 1.2 GB (an exact set ≈ 100 GB)
+Frontier	1 B × ~100 B	≈ 100 GB, on disk
+The numbers are manageable. The hard parts are politeness and duplicates.
+
+API
+A crawler has no public API for users. Its parts talk through internal calls, plus a small admin API.
+
+Call	Kind	Purpose
+addUrls(urls, priority)	frontier	add links with a priority
+nextUrl(workerId) → url	frontier	a fetcher gets the next link; only links that are polite to fetch right now
+fetch(url)	fetcher	returns the status code, headers and HTML body
+store(url, content, fetchedAt)	content store	saves the raw HTML with a timestamp
+POST /admin/seeds	admin	add seed links (operators only)
+POST /admin/blocklist	admin	block domains that must never be crawled
+Being internal, each can be a function call, a gRPC call, or a queue message (examples in the Code tab).
+
+Data model
+Four stores, four shapes.
+
+1. Frontier entry (billions, queues on disk)
+Field	Example
+url	https://tutorials.example.com/graphs/bfs
+priority	high
+host	tutorials.example.com
+next_fetch_time	now + its delay
+2. Seen-URL set
+A Bloom filter in memory answers: have we seen this link? (No, or probably yes.)
+An exact store backs it up for important links.
+3. Content + metadata
+Store	Key	Value
+Object storage (blob storage, module 9)	hash(url)	raw HTML, compressed
+Metadata DB, one row per URL	url	last fetch time, content hash, status code, ETag, Last-Modified
+Why split them? Pages are big and written once; metadata is small and updated on every re-crawl.
+
+4. robots.txt cache
+Field	Meaning
+host	key
+rules	allow / disallow
+fetched_at	when you got it
+High-level design
+Seed URLs: a hand-picked list of good starting pages, like big tutorial sites and documentation hubs.
+URL frontier: the links waiting to be crawled; decides what to fetch next, and when.
+Fetchers: take a link from the frontier and download the page over HTTP.
+DNS resolver with its own cache: turns host names into IP addresses.
+Content parser: valid HTML? Too big? Then pulls out the text.
+Content seen?: hashes the page; if the same content is already stored under another URL, drop it.
+Content store (object storage): new content lands here; the indexer picks it up and builds the search index.
+Link extractor: pulls every link out and turns relative links into full URLs.
+URL filter: drops blocked domains, file types you skip, and paths robots.txt forbids.
+URL seen?: asks the Bloom filter; new links go back into the frontier.
+text
+Copy
+Seed URLs → URL frontier → Fetchers ⇄ DNS resolver (cache)
+  → Content parser → Content seen? → Content store → Indexer
+  → Link extractor → URL filter → URL seen? → URL frontier
+The crawl loop
+
+1
+The frontier hands a fetcher a link that is polite to fetch now.
+2
+The fetcher resolves the host (cached DNS) and downloads the page.
+3
+The parser validates it; content seen? drops duplicates; new content goes to the content store for the indexer.
+4
+The link extractor pulls out links; the URL filter drops unwanted ones.
+5
+URL seen? checks the Bloom filter; new links go back to the frontier.
+6
+The loop runs about 385 times a second, across many machines.
+Deep dive: The URL frontier
+Crawl order. The web is a graph: pages are nodes, links are edges.
+
+Depth-first search follows one path deeper and deeper, and may never come back up.
+Breadth-first search crawls ring by ring (seeds, then everything they link to, then the next ring). That's the default.
+Two problems with plain BFS:
+
+Most links on a page point to the same host, so a first-in, first-out queue fires a burst at one site.
+It treats every page as equal: a popular tutorial waits behind spam.
+The fix: a two-level frontier, from Mercator (a research crawler); many large crawlers use a version of it.
+
+Front queues (priority): a prioritizer scores each URL on popularity (like PageRank) and how often it changes, then picks one of 3 front queues: F1 high, F2 medium, F3 low. A selector pulls from them with a biased pick: high more often, but never starving low.
+Back queues (politeness): one back queue per host, holding links only for that host.
+A min-heap tracks, for each host, the earliest time you may hit it again.
+One fetch, step by step:
+
+1
+Pop the host with the earliest time from the heap.
+2
+Take one link from its back queue.
+3
+Fetch, then push the host back into the heap: now + its delay. A slow host never blocks the others.
+4
+When a back queue runs empty, the selector refills it with links for a new host.
+Priority decides what. The back queues decide when.
+
+Deep dive: Politeness
+A crawler that's too eager looks like an attack: site owners will block it, and they'd be right to.
+
+1
+One connection per host at a time. The back queues already give you that: one host, one queue, one fetcher.
+2
+Wait between requests to the same host: a common default is ≈ 1 second. Adapt: a rule of thumb is to wait ≈ 10 × as long as the last download took; if a site slows down or returns errors, back off further.
+3
+Respect robots.txt. Before crawling a host, fetch /robots.txt and obey its allow and disallow rules. The example blocks /admin/ and /search and asks for Crawl-delay: 2. Crawl-delay isn't in the official standard: Bing honors it, Google ignores it.
+- Fetching robots.txt before every page would double your requests, so cache it per host. Google, for example, generally caches it for up to 24 hours.
+4
+Identify yourself: a clear User-Agent header with a link to a page explaining the bot and how to reach you.
+This is per-host rate limiting (module 11), but applied on yourself, to protect the sites you visit.
+
+Deep dive: URL dedup
+The same page hides behind many different links, so first normalize to one canonical form:
+
+Rule	Found	Normalized
+Lowercase the scheme	HTTPS://	https://
+Lowercase the host	Tutorials.Example.COM	tutorials.example.com
+Drop the default port (443 for HTTPS)	:443	(removed)
+Resolve .., . and relative links	/java/../graphs/./bfs	/graphs/bfs
+Sort query parameters	?b=2&a=1	?a=1&b=2
+Drop the #fragment (it never changes what the server sends)	#intro	(removed)
+Have we seen it? For 1 billion links, an exact set is ≈ 100 GB; the Bloom filter (lesson 1) needs ≈ 1.2 GB.
+
+Hash the normalized URL a few times and check those bits.
+Any bit 0 → definitely new: set its bits and send it to the frontier.
+All bits 1 → probably seen: skip it. About 1% of the time that's a false positive, and you skip a link that was actually new.
+Acceptable for a crawler: the web has far more pages than you'll ever crawl, so skipping ~1% of new links costs very little.
+For important links (seeds, top sites), also keep an exact store, so they're never skipped by mistake.
+Deep dive: Content dedup
+Different links can still serve the same page: mirrors, copied tutorials, printer-friendly versions. Studies of the web have found a large share of pages are duplicates or near-duplicates.
+
+Exact duplicates: hash the normalized HTML (MD5 or SHA-1) and look it up. tutorials.example.com/bfs and mirror.example.net/bfs both hash to bead…cafe: same hash, same page, skip it. That hash is the content hash in the metadata DB, so the check is one index lookup.
+Near-duplicates break exact hashing: change one ad, one date or one visitor counter, and the hash is completely different (face…beef). You need a hash where similar → similar.
+SimHash: turns a page into a 64-bit fingerprint where similar pages get fingerprints that differ in only a few bits.
+Split the page into features (words or short phrases).
+Hash each one.
+Let every feature vote on each of the 64 bits.
+≤ 3 bits differ → near-duplicate. (In the example, 2 bits differ.) Google researchers described exactly this: SimHash, 64-bit fingerprints, a 3-bit threshold, for near-duplicates in a web crawl.
+Duplicates aren't stored again: just record that this URL points to content you already have.
+Deep dive: DNS
+Every fetch needs an IP address first (tutorials.example.com? → your resolver → .com servers → the site's DNS).
+
+A lookup can take tens of milliseconds, sometimes hundreds, and many DNS libraries are synchronous: the thread just waits.
+At 385 pages a second that adds up fast. The Mercator team found DNS was one of their biggest bottlenecks.
+The fixes:
+
+Your own resolver with a cache, close to each group of fetchers (DNS caching, module 3). Pages on the same host share one lookup; respect each record's TTL so the cache never goes too stale.
+Resolve ahead: when a host enters the back queues, look up its address before its turn comes.
+Asynchronous lookups: one slow DNS server never stalls a fetcher.
+Deep dive: Distributing the crawl
+One machine can't keep up at 770 pages a second, so you run many crawler nodes.
+
+Partition by host: hash(host) picks the node that owns it (the next node clockwise on the ring). One node owns all of a host's politeness: its back queue, its delay, its robots.txt cache. No two nodes ever hit the same site at once.
+Consistent hashing (module 7): when node E joins, only a small slice of hosts move (only blog.example).
+Foreign links: node B finds wiki.example/graphs, owned by node D, so it sends the link to the owner, in batches, not one message per link.
+Fetchers near the sites: a fetcher in Europe crawls European sites faster, with less traffic across oceans (likewise US and Asia).
+One catch: a huge host still lives on one node. That's fine: politeness caps how fast you can crawl it anyway.
+Deep dive: Robustness
+The web is messy, and some of it is hostile.
+
+Problem	Defense
+Hung servers	timeouts on everything, connect and read: a hung server can't hold a fetcher
+Failures	retry with exponential backoff (module 11); after a few tries, give up until the next crawl
+Huge responses	limits: max page 10 MB, max URL 2,000 characters; stop reading past the limit
+Spider traps: endless calendars ("next month"), session IDs in links, repeating paths	a max depth per site, a cap on pages per host, pattern checks (the same path segment repeated)
+Hostile links pointing at an internal address	never fetch private IP ranges (the SSRF risk, module 13)
+Malformed HTML (normal on the web)	a forgiving parser; one bad page never takes down a worker
+Checkpoint the frontier to disk: if a crawler node goes down, it resumes where it stopped, not from the seeds.
+
+Deep dive: Freshness and re-crawls
+Pages change, so you crawl them again. Which ones, and how often?
+
+Schedule by change rate and importance: a docs home page might change daily (crawl daily); an old blog post almost never (crawl rarely).
+Learn from each re-crawl: changed → come back sooner; same → wait longer.
+Popular pages get a boost: a stale result for a top page costs more than one nobody visits.
+Conditional GET: send the stored ETag in If-None-Match, or the last change time in If-Modified-Since. If nothing changed, the server answers 304 Not Modified with no body: you skip the download, the parse and the store. For quiet pages, most re-crawls become cheap 304s.
+The scheduler puts re-crawls back into the front queues with a priority, like any other link.
+Scaling and bottlenecks
+#	Bottleneck	Problem	Fix
+1	The frontier	a billion waiting links won't fit in memory	queues on disk, only their heads in memory; or Kafka topics partitioned by host (module 8)
+2	The seen set	1.2 GB per billion links, and growing	shard it by host, along with the crawler nodes
+3	DNS	a lookup for every host	cached, resolved ahead, asynchronous
+4	Storage	+500 TB every month	compress, move old crawls to a cheaper tier, keep only the latest few versions of each page
+5	Huge sites	politeness limits each host, so millions of pages take a while	crawl the most important pages first
+6	Throughput	at 1 request/s per host, 385 pages/s needs ≥ 385 hosts in flight	in practice, thousands of hosts at once
+Trade-offs
+Decision	Choice	Why	Alternative
+Crawl order	Priority on top of BFS	important pages first	plain BFS: simple and fair
+Seen set	Both: Bloom filter + exact store for important links	≈ 1.2 GB, skips ~1% of new links	exact set only: no mistakes, but ≈ 100 GB
+Frontier	Distributed by host	scales, and politeness stays local	central: simple, but a bottleneck and a single point of failure
+Storage	Raw HTML, compressed (as required)	you can parse again later when the parser improves	parsed text: smaller
+JavaScript pages	Headless browser only when HTML comes back nearly empty	a plain HTTP fetch is cheap and fast	render everything: far more time and CPU per page
+Follow-up questions
+How do you handle pages built with JavaScript? Spot pages whose HTML is nearly empty and send them to a small, separate pool of headless browsers.
+Can it crawl images and PDF files? Yes: add one parser module per content type. The fetcher and frontier don't change. That's the extensibility requirement.
+What about pages behind search forms or logins? No. That's the deep web; the crawler only follows public links.
+How do you avoid spam and low-quality pages? Score hosts and pages on quality, demote link farms, and cap how much of any one host you crawl.
+Any legal or ethical limits? Obey robots.txt, crawl at a polite rate, respect site terms, and honor removal requests.
+Can sites help you crawl? Yes: sitemap.xml lists a site's pages and when they last changed. Use it as hints for discovery and re-crawls, not as truth.
+Final design
+text
+Copy
+Seeds + re-crawl scheduler → Frontier
+  front queues (priority) + back queues per host (politeness)
+Fetchers in several regions ← cached DNS + robots.txt rules
+  → Parsers → Content seen? (hash + SimHash)
+  → Object storage + metadata DB → Indexer
+  → Links: normalize → filter → Bloom filter → Frontier
+All partitioned by host with consistent hashing
+1
+Seed links and the re-crawl scheduler feed the frontier: front queues for priority, per-host back queues for politeness.
+2
+Fetchers in several regions pull from it, with a cached DNS resolver and robots.txt rules.
+3
+Parsers check each page; content seen? drops duplicates by hash and by SimHash.
+4
+New pages land in object storage, metadata in a database; the indexer picks them up.
+5
+Links are normalized, filtered and checked against the Bloom filter before going back to the frontier.
+6
+It's all partitioned by host with consistent hashing, so each node owns its hosts' politeness and the system scales out node by node.

@@ -1,0 +1,154 @@
+Most real systems are read-heavy, about 100 reads for every write. Read scaling is how you serve a flood of reads without drowning the database. This lesson climbs a five-step ladder (indexes, cache, read replicas, denormalization, CQRS), with the cost each step adds.
+
+Key idea
+Do the work once, when the data changes, so every read is cheap. Climb the ladder in order and only when you must: indexes → cache → replicas → denormalization → CQRS. Replicas multiply read capacity but lag (send fresh reads to the leader) and don't help writes, data size or slow queries. Denormalize so a read is one lookup. CQRS goes further with read models fed by events, at the cost of eventual consistency.
+
+The hook: launch day
+A new course launches on the learning platform, and thousands of students open the course page at once.
+At peak, the page is read 50,000 times per second. It changes only a few times an hour.
+Every view builds it with a 5-table join: course, instructor, reviews, enrollments and lessons.
+The leader's CPU is pegged at 100%, and pages start timing out.
+Most real systems look like this: about 100 : 1 reads to writes. Reads are a flood, changes are a trickle.
+
+Intuition: a menu board and a newspaper
+In a busy restaurant, hundreds of customers want to know what's on offer. They don't walk into the kitchen and ask the chef. They read the menu board: written once, and everyone reads the same copy.
+Changes happen in the kitchen. When a dish sells out, someone updates the board. A few changes, hundreds of glances.
+A newspaper is printed once, overnight, and a million people read the same edition over breakfast.
+That's the core idea: do the work once, when the data changes, so every read is cheap.
+
+The read-scaling ladder
+Start at the bottom, and climb only when you must. Each step up adds more read capacity, and more complexity.
+
+Step	Tool	What it does	Where
+1	Indexes and query tuning	a missing index turns a quick lookup into a full table scan. Cheap: always check it first	module 6
+2	Cache	cache-aside keeps hot pages in memory, so most reads never reach the database	module 5
+3	Read replicas	spread the reads	this lesson
+4	Denormalize	precomputed views	this lesson
+5	CQRS	separate read models	this lesson
+Step 3: read replicas
+You met them in lesson 1: a leader, plus followers that copy every change. Now the app has to use them.
+
+Read-write splitting: writes go to the leader, reads go to the replicas.
+The split lives in the app (two connection pools) or in a database proxy that routes each query for you.
+Clicking enroll is a write → the leader. Opening the course page is a read → a replica.
+A load balancer spreads reads across the replica pool, just like a pool of app servers.
+How many replicas?
+
+Quantity	Value
+Peak page reads	50,000 / s
+One replica handles	≈ 5,000 / s
+Replicas needed	50,000 ÷ 5,000 ≈ 10
+Plus	a few spares, for headroom and for the day one fails
+Lag-aware routing
+Replicas lag behind the leader (lesson 1). A student enrolls, the page reloads from a replica that hasn't caught up, and it still says "Enroll now": a stale page.
+
+Route fresh reads to the leader: right after a user's own write, and for critical reads, like a payment status.
+Watch the lag: if a replica falls more than, say, 5 seconds behind, take it out of the pool until it catches up.
+Where replicas stop helping
+Limit	Why
+Every write, everywhere	each replica still applies every write, so the write load is unchanged
+A full copy on each	every replica holds the whole dataset, so no help when the data outgrows one machine. That's sharding (lesson 2)
+The same query, again	10 replicas just run the same 5-table join 10 times over. The query is still expensive
+Replicas multiply reads, not writes, not data size, not slow queries. Fixing the query is the next step.
+
+Step 4: denormalization
+Normalized (module 6): courses, instructors and reviews each live in their own table, and every fact is stored once. Every course page read does JOIN + JOIN + AVG: find the instructor, then scan the reviews to average the ratings.
+
+Denormalized: copy what the page needs into the course row itself.
+
+Column	Value
+course_id	(key)
+title	System Design Basics
+instructor_name	Asha Rao (copied)
+rating_avg	4.7 (copied)
+enrollment_count	12,000 (copied)
+A page view is now a single lookup by course ID. No joins.
+In a document database, it's one document, shaped exactly like the page.
+Precomputed counters
+Before: on every read	After: a little work per write
+COUNT(*) over enrollments	student enrolls → enrollment_count + 1
+AVG(rating) over reviews	review arrives → rating_avg updated
+thousands of rows scanned, on every page view	the page view just reads the columns
+A little work per write saves a lot per read.
+
+Materialized views
+The database can do this for you. A materialized view is a query whose result is stored, like a table (e.g. course_page_view built from the base tables).
+
+Full refresh	Incremental
+How	reruns the whole query, say every 5 minutes	applies each change as it happens
+Good	simple	stays fresh
+Catch	data can be up to 5 minutes old	not every database supports it
+The cost of copies
+1
+More storage: the instructor's name is copied into every one of her courses.
+2
+Write amplification: she changes her name, and 1 write becomes 40 writes, one per course.
+3
+Copies can disagree: miss one update, and two pages show two different names (course A: "Asha Verma", course B: "Asha Rao").
+Keeping copies in sync
+Option	How	Effect
+Same transaction	update every copy together	copies consistent, slower writes
+Database trigger	the database updates the copies	copies consistent, slower writes
+Async events	publish an event, then update the copies	fast writes, copies lag a little
+Remember lesson 2: joins across shards are hard. Denormalizing keeps each page's data together, on one shard.
+
+Step 5: CQRS
+Command Query Responsibility Segregation: separate the model that changes data from the models that read it.
+
+text
+Copy
+App ─ commands → Write side (write model, source of truth)
+                     │ events
+                     ▼
+                 Event stream → Projector → Read side
+App ─ queries  → Read side: course page doc, search index,
+                            instructor table
+1
+Write side handles commands, like enroll or post a review. It uses a normalized model, enforces the rules, and is the source of truth.
+2
+Every change emits an event, like student enrolled or review added.
+3
+A projector consumes those events and updates the read side.
+4
+Read side holds one or more read models, each shaped for one screen: the course page document (one document per course), a search index for the catalog, a table for the instructor's dashboard.
+5
+Queries only touch the read models. Each read is one fast lookup, and the read side scales on its own.
+CQRS in practice
+Eventual consistency: the read side lags. An enrollment goes write committed → event delivered → read model updated, often in a few hundred milliseconds. The UI has to handle it:
+
+Optimistic UI: the screen shows "enrolled" right away, before the read model catches up.
+Read your writes (lesson 1): for a user's own changes, read from the write side for a short while. Everyone else reads the read model.
+Many read models:
+
+A new screen needs a different shape (say, a mobile feed)? Add another read model, fed by the same events.
+A read model has a bug? Throw it away and rebuild it by replaying the events from the start.
+Related ideas and limits:
+
+Event sourcing: the events themselves are the source of truth (current state = the events, replayed). Related but separate: CQRS doesn't require it.
+The plumbing: how events leave the write side reliably is change data capture and the outbox pattern (module 8).
+When not to use it: a simple CRUD app, where reads look like writes. CQRS adds moving parts: queues, projectors, lag, and more to monitor. Use it when read and write shapes really differ.
+Replicas vs cache vs denormalization vs CQRS
+Replicas	Cache	Denormalize	CQRS
+Fixes	more read capacity	hot keys in memory	removes joins	a model per screen
+Freshness	lags a little	stale until a key expires or is deleted	same transaction: fresh	eventually consistent
+Complexity	fairly simple	fairly simple	medium	the highest
+Cost	whole machines	memory	storage, write work	extra stores, plumbing
+The trade-offs
+Every tool trades four things: read speed, freshness, write cost and complexity.
+
+Faster reads usually mean staler data, or more work on every write.
+Each step up the ladder adds read capacity, but also moving parts you'll run forever.
+Match the tool to the problem. One slow query is the bottleneck? Fix the query. Climb only when the simpler steps run out.
+In the real world
+Where	How
+Amazon RDS, Aurora	add read replicas in a few clicks, and get an endpoint for reads
+Social feeds, analytics dashboards	precomputed when data arrives, not when someone opens the page
+Search indexes	classic read models: the database stays the source of truth, a stream of events keeps the index up to date
+The course page	a cache in front, replicas behind it, and one denormalized course document
+The interview answer
+Part	Sentence
+Ratio	"It's read-heavy, about 100 to 1,"
+Cache, replicas	"so I'll add a cache in front, and route reads to replicas, with fresh reads going to the leader."
+Denormalize	"I'll denormalize the course page into one document, so a read is a single lookup."
+If shapes diverge	"And if read and write shapes diverge a lot, I'd split them with CQRS."
+The ratio, the cheap steps first, and CQRS only when it's needed.

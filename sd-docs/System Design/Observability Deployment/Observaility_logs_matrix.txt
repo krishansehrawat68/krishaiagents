@@ -1,0 +1,186 @@
+Observability is being able to see inside a running system and find the problem fast. It rests on three pillars: metrics (numbers over time), traces (one request's path across services) and logs (detailed events). This lesson covers each pillar, how to collect it at scale and keep it affordable, how to connect the three, and how to alert on what users actually feel.
+
+Key idea
+Metrics tell you something is wrong. Traces tell you where. Logs tell you why. Emit RED metrics with percentile histograms and small, bounded labels; propagate one trace ID through every service and put it in every structured log line; and alert on SLO burn rate, not on causes like CPU.
+
+The hook: 40 minutes of guessing
+Friday, 8 p.m. at allcsvideos.com. Lukas messages support: checkout is slow.
+His request travels gateway → enrollment → payments → the payment provider. Behind it all are 12 services on 200 instances.
+On the graph, checkout's p99 has jumped from 300 ms to 4 seconds.
+Meera, the on-call engineer, starts guessing: she SSHes into a random server and greps its logs. Nothing. Another server. Then another.
+text
+Copy
+$ ssh enrollment-a   grep -i error app.log    → no matches
+$ ssh search-c       grep -i timeout app.log  → no matches
+$ ssh video-b        grep -i slow app.log     → no matches
+$ ssh courses-d      grep -i error app.log    → no matches
+$ ssh payments-b     grep -i error app.log
+ERROR connection pool exhausted
+40 minutes later she finds it: payments has run out of database connections. Its connection pool is exhausted.
+The evidence was there all along. She just couldn't ask the right question fast enough.
+Monitoring vs observability
+Monitoring	Observability
+Questions	known ones, decided in advance	new ones, about failures you never predicted
+Examples	Is the CPU high? Is the disk full?	Which checkouts are slow? Only for one payment provider? Since which deploy?
+How	a dashboard or alert per question	asked from the outside, without shipping new code
+Intuition: a car on a road trip
+In the car	Pillar	Strength	Limit
+Dashboard: speed, fuel, engine temperature, changing over time	Metrics	cheap to watch, great for spotting that something is wrong	the fuel gauge can't tell you why
+Trip diary: 2:14 stopped for fuel; 3:40 a warning light came on	Logs	rich detail about single moments	a lot of it to read
+GPS track: one journey across many roads, time spent on each	Trace	shows exactly where the journey got stuck: 25 minutes in one traffic jam	one journey at a time
+Logs
+A log is a record of one event, with a timestamp, written by a service as it runs.
+
+Plain text (payments at 20:03) is easy for a human to read. But finding every slow charge for one user means fragile text searches across billions of lines.
+A structured log writes the same event as JSON with named fields: timestamp, level, service, request ID, user ID, message, and the duration in ms (3,512). The store can now index every field, so "all payments errors slower than 1 second, for one user" is one query (examples in the Code tab).
+Levels:
+
+Level	Meaning
+DEBUG	developer detail
+INFO	normal events
+WARN	something odd
+ERROR	a failure
+In production you usually keep INFO and above, and switch DEBUG on only while you investigate.
+Watch out
+Never log secrets or PII: passwords, tokens, card numbers. Mask them before they're written (more in lesson 3).
+
+Centralized logging
+With 200 instances you can't SSH into each one. The logs have to come to you.
+
+text
+Copy
+App → Agent → Queue → Indexer → Store → Search
+1
+App: each app writes its logs to standard output or a local file.
+2
+Agent: one on every machine collects them and ships them off the box.
+3
+Queue (like Kafka): buffers them, so a burst of logs doesn't flood the store.
+4
+Indexer: parses each line and writes it into a searchable store.
+5
+Search: engineers search all of it from one screen.
+The ELK stack (module 9): Elasticsearch to store and search, Logstash to process, Kibana to explore.
+Grafana Loki is cheaper: it indexes only labels (like service and level), not the full text.
+The cost of logs
+Quantity	How	Result
+Log rate	200 instances × 50 lines/s × 500 B	5 MB/s
+Per day	5 MB/s × 86,400 s	≈ 430 GB / day
+Keeping it affordable:
+
+Sample the noise: keep maybe 1 in 10 successful requests, but every single error.
+Retention tiers: 7 days hot and searchable, 30 days warm, 1 year in cheap object storage.
+Metrics
+A metric is a number measured over time: a time series, with a name, labels, a value and a timestamp.
+
+Example: http_requests_total with labels {service="payments", status="200"}, value 18,204.
+Each sample is tiny, about 1-2 bytes compressed, so metrics are cheap to keep for months.
+Type	Behaviour	Examples
+Counter	only goes up; you watch how fast it grows (its rate)	requests total
+Gauge	goes up and down	queue depth, memory in use, consumer lag (module 8)
+Histogram	counts values into buckets: < 100 ms, < 250, < 500, ...	request latency; estimate p50, p95, p99 (module 11) from the buckets
+Averages lie
+100 checkout requests: 98 take about 40 ms, 2 take 4 seconds.
+The average is about 120 ms. Looks fine.
+But the p99 is 4 seconds. On a busy evening, thousands of students wait that long.
+The average hides the tail. Always watch percentiles.
+Collecting metrics: pull vs push
+Model	How	Notes
+Pull	each service exposes /metrics; Prometheus scrapes it, typically every 15 s	a failed scrape tells Prometheus the target is down; targets come from service discovery (module 12)
+Push	the service sends its metrics (StatsD or the OpenTelemetry protocol) to a collector	suits short-lived jobs (like a nightly job) and services the collector can't reach
+The cardinality trap
+Every unique combination of label values is its own time series, and each one costs memory and storage.
+
+Labels	Series
+endpoint × status: 20 endpoints × 5 status codes	100: fine
++ a user ID label: × 2,000,000 users	up to 200 million: out of memory, the bill explodes
+Keep labels to small, bounded sets. Per-user detail belongs in logs and traces.
+
+What to measure
+Recipe	From	For	Signals
+RED method	Tom Wilkie	request-driven services	Rate (requests per second), Errors (how many fail), Duration (how long they take, as a histogram)
+USE method	Brendan Gregg	resources: CPUs, disks, connection pools	Utilization (how busy), Saturation (work waiting in line, e.g. requests waiting for a payments pool connection), Errors (error events)
+Four golden signals	Google SRE book	any service	Latency, Traffic, Errors, Saturation
+Put them on one dashboard per service. Checkout on Friday night: traffic 850 req/s, errors 0.4%, p99 latency 4 s, pool 50 / 50 connections in use.
+
+Traces
+Metrics told Meera checkout is slow, but not which of the 12 services. A trace is the journey of one request through every service it touches.
+
+It's made of spans. A span is one unit of work: a service, an operation, a start time and a duration. Here: payments, charge, starting 100 ms in, lasting 3.7 s.
+Each span records its parent span ID, so the spans form a tree.
+Propagating the trace ID
+The trace ID travels with the request, in a header. The standard is the W3C traceparent header:
+
+Field	Value
+version	00
+trace ID	4bf92f3577b34da6a3ce929d0e0e4736
+calling span ID	00f067aa0ba902b7
+flags	01
+Every service reads it, starts its own span, and passes it on. Even through a queue: the trace ID rides in the message headers.
+Mesh sidecars (module 12) time each call, but the app itself must still copy the header from incoming to outgoing calls.
+The waterfall: trace 4bf92f… · POST /checkout
+Service	Span	Starts at	Duration
+gateway	POST /checkout	0	3.9 s
+enrollment	create	50 ms	3.8 s
+payments	charge	100 ms	3.7 s
+payments	wait for DB connection	120 ms	3.5 s
+payments	DB query	3.62 s	20 ms
+payments	provider call	3.64 s	150 ms
+The query takes 20 ms and the provider call 150 ms. The time isn't spent working, it's spent waiting: the culprit is payments' database connection pool, found in one picture.
+
+Sampling traces
+Head-based	Tail-based
+Decides	at the start, e.g. keep 1%; every service follows that choice	after the trace is complete
+Keeps	a random 1%	every error and every slow trace, plus a small share of normal ones
+Pro	simple and cheap	keeps exactly what you need
+Con	the slow request you need is probably in the 99% dropped	a collector must hold whole traces in memory before deciding
+OpenTelemetry and correlation
+OpenTelemetry: a vendor-neutral standard, with libraries, for traces, metrics and logs. Instrument once, send to any backend: Jaeger, Zipkin, Grafana Tempo, or a commercial tool.
+Connect the pillars:
+Put the trace ID in every log line, so one click takes you from a slow trace to its exact logs.
+Exemplars attach sample trace IDs to metric buckets, so you can jump from a spike on a graph to a real slow trace.
+Alerting
+Data is useless if nobody looks at it.
+
+Alert on symptoms users feel (error rate, slow responses), not on causes like CPU at 80%. High CPU might hurt nobody; a slow checkout hurts everyone, whatever the cause.
+Every alert must be actionable. If the person paged can't do anything about it, it shouldn't page.
+Alert fatigue: too many noisy alerts (disk filling, CPU high, GC pause, retry spike, pod restart) and people stop trusting the pager, and miss the real one.
+SLOs and burn rate
+Checkout SLO (module 2): 99.9% of requests fast and successful, over 30 days.
+Error budget: the other 0.1%. In time: 30 × 24 × 60 × 0.001 = 43.2 minutes.
+Burn rate: how fast you spend it. A burn rate of 1 uses up the budget in exactly 30 days.
+Alert	Condition	Action
+Fast burn	burn rate 14.4: one hour uses 2% of the month's budget; the whole budget gone in about 2 days	page someone now
+Slow burn	10% of the budget spent over 3 days	open a ticket for working hours
+Around the alerts: an on-call rotation, a runbook for every alert, a dashboard for every service, and after every incident a blameless postmortem: fix the system, not the person.
+
+Friday, 8 p.m., take two
+1
+Minute 1: the checkout dashboard shows p99 jumping 300 ms → 4 s. The SLO burn-rate alert fires, and Meera is paged before most students notice.
+2
+Minute 2: she clicks an exemplar on the latency graph and opens one slow trace. The waterfall points straight at payments: 3.5 s waiting for a DB connection.
+3
+She copies the trace ID and searches the logs: connection pool exhausted, 50 / 50 in use.
+4
+Minute 3: she knows what, where and why. 40 minutes of guessing became 3 minutes of looking.
+Three pillars, side by side
+Logs	Metrics	Traces
+What it is	detailed events	numbers over time	one request's path across services
+Best for	why	what and when, alerts	where
+Cost	highest, by volume	cheap, until cardinality grows	costly, so you sample
+Retention	days to weeks, searchable	months, usually downsampled	usually days
+Example tools	Elasticsearch, Loki	Prometheus, Grafana	Jaeger, Zipkin, Tempo
+The trade-offs
+Detail vs cost: more logs and labels answer more questions, but every byte is shipped, indexed and paid for.
+Sampling vs completeness: sampling saves money, but the trace you need might be gone. Tail-based helps, at a cost.
+Cardinality vs insight: rich labels feel useful, until one label multiplies your series by millions.
+Instrumentation effort: auto-instrumentation and mesh sidecars cover the basics. Business details (which course, which payment step) are up to you.
+In the real world
+Area	Tools
+Metrics and dashboards	Prometheus, Grafana
+Logs	ELK stack or OpenSearch, Grafana Loki
+Traces	OpenTelemetry to instrument, Jaeger or Zipkin to store
+All-in-one	Datadog, New Relic, Honeycomb bring all three pillars together
+Google SRE book	gave the industry the four golden signals
+Tip
+Say it in one sentence: every service emits RED metrics with p99 histograms to Prometheus, structured JSON logs carrying the trace ID to a central store, and OpenTelemetry traces with tail-based sampling; you alert on SLO burn rate, not CPU, so the page says checkout is slow and the trace shows where.

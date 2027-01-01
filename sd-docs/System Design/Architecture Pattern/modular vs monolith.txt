@@ -1,0 +1,17 @@
+Monolith: one deployable unit, one process (many copies behind an LB), one database. Simple, nanosecond function calls (vs ≈ 0.5 ms network), ACID across features, easy refactoring.
+At scale (150 engineers): coupled deploys, 45-minute builds, no fault isolation (PDF leak kills video), scaling everything for search's 10 ×, team contention, technology lock-in.
+Modular monolith: one deploy, modules owning their code and tables behind public interfaces enforced by build tools. Often the best start; boundaries ready to extract.
+Microservices: one business capability each (bounded contexts), deployed independently, own their data, one small team each. Buys independent deploys and scaling (40 vs 2 machines), fault isolation (with module 11 tools), autonomy (Conway's law, two-pizza teams), polyglot persistence.
+Premium: failing network calls, sagas instead of transactions, eventual consistency, no joins, tracing, discovery/gateway, automation, contract tests, versioned APIs.
+Distributed monolith: deployed together, shared database, sync chains: 6 × 99.9% ≈ 99.4% (≈ 52 h vs ≈ 9 h downtime), 6 × 20 ms = 120 ms.
+Split when: teams block each other, scaling/reliability needs differ, release speeds differ, the domain is stable. Not for a small team, a young product, or without automation. Monolith first.
+Strangler fig: gateway in front → carve out notifications → small share, then all → delete → repeat; split the schema, sync with CDC or events, then cut over.
+Note
+Up next: Module 12, lesson 2 - service discovery, API gateway and service mesh: how services find each other and how clients get one front door.
+
+Interview questions
+What is a modular monolith and why start there? One deployable app split into modules with strict, tool-enforced boundaries, each owning its code and tables behind a public interface. You keep one deploy, in-process calls and ACID, but the code stays untangled and each boundary is ready to become a service later.
+What is the microservice premium? The extra cost of running many services: network failures and latency, sagas instead of transactions, eventual consistency, no cross-service joins, distributed tracing, service discovery, heavy automation, harder testing and versioned API contracts. For a small team it can outweigh the benefits.
+What is a distributed monolith and how do you spot one? Services that can't change or run without each other: they deploy together, share one database, or call each other in long synchronous chains. A chain of 6 services at 99.9% each gives ≈ 99.4% availability and 120 ms of hops.
+When would you split a monolith? When many teams block each other, parts have very different scaling or reliability needs, release speeds differ, and the domain boundaries are well understood and stable. Not for a small team, a young product, or without automated deploys and monitoring.
+How do you migrate safely? The strangler fig: put a gateway in front, carve out one low-risk capability (notifications), route a small share of traffic, then all of it, delete the old code, and repeat. Split the schema first, sync with CDC or events, then cut over so the service owns the data.

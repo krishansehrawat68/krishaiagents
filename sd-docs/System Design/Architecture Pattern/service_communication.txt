@@ -1,0 +1,153 @@
+After a split into services, two questions decide whether the split works: who owns which data, and how services talk. This lesson covers database per service and its costs, synchronous request-response vs asynchronous messages and events, the two ways to show data you don't own (API composition and a local read model), and how to evolve API and event contracts without breaking anyone.
+
+Key idea
+Each service owns its data: others use its API or its events, never its tables; you trade cross-service joins and ACID for independence. Use sync calls only when you need an answer now (guarded with timeouts, retries and breakers), and async events for side effects, fan-out and long work. To show data you don't own, compose API calls in parallel or keep a local read model fed by events, and keep every contract backward compatible.
+
+The hook: two bad ideas after a split
+Asha opens My Learning on allcsvideos.com: her courses, enrollments, progress and certificates. Last year the monolith was split into services (lesson 1): courses, enrollment, progress, certificates and payments. Right after a split, teams reach for two bad ideas.
+
+1
+Bad idea 1: one shared database. Every service still reads and writes the same tables. At 2 a.m. the payments team renames a column (RENAME COLUMN amount) in a table they thought was theirs. The enrollment service reads that table too, and it breaks.
+2
+Bad idea 2: every call is synchronous, in a chain. To build the dashboard, services call each other one after another:
+- latency: 50 + 80 + 120 + 60 ms = 310 ms before the page can render;
+- availability: each 99.9%, all 4 must be up: 0.999⁴ ≈ 99.6%;
+- if any one is slow or down, the whole page fails.
+Intuition: two pictures from everyday life
+Picture	How it works	Idea
+A phone call	you dial; both of you must be free at the same moment, and you stay on the line until you get your answer	synchronous
+An email	you send it and move on with your day; they reply when they can	asynchronous
+A company	finance keeps its own files in its own cabinet; when sales needs a number, they ask finance for a copy, and never rummage through finance's cabinet themselves	data ownership
+Data ownership
+Start with data, because how services talk depends on who owns what. Data ownership means each service owns its data: only it reads and writes its tables, and everyone else goes through its API or its events.
+
+The anti-pattern: a shared database
+Enrollment, payments and progress all read and write the same tables.
+
+Coupling: nobody knows who reads which column, so every schema change is a risk.
+Schema lock: to rename one column, you must coordinate a release with every team that touches it.
+Noisy neighbours: one team's heavy report query slows the database down for everyone.
+The fix: database per service
+Each service gets its own private database, and nobody else touches it.
+
+It doesn't have to start as separate servers: early on, separate schemas on one database server are fine; later they can move to separate databases.
+Enrollment needs payment data? It calls the payments API, or listens to payment events.
+What you gain:
+
+Independent schema changes: payments renames that column, and nobody else notices.
+Independent scaling, and the right store for each job: a key-value store for progress, a relational database for courses: polyglot persistence (module 6).
+Fault isolation: if the progress database goes down, enrollment keeps working.
+The price of owning data
+Cost	What it means
+No cross-service joins	enrollments JOIN courses across two databases is no longer one query: call both services, or keep a copy
+No cross-service ACID	a write spanning enrollment and payments needs the saga pattern (module 11, lesson 5)
+Duplication	copies live in several services and are eventually consistent: for a moment the courses service has title v2 while the dashboard's copy still has v1
+Coupling or duplication: most teams accept a little duplication to get a lot less coupling.
+
+Synchronous: request and response
+The caller sends a request over REST or gRPC (module 3) and waits for the response (e.g. authorize payment).
+
+Good: simple; you get an answer right away; the code reads like a normal function call.
+Cost	Detail
+Temporal coupling	both services must be up at the same moment, like a phone call; if one is down, the call fails too
+Latency adds up	every hop adds: the dashboard chain took 310 ms
+Availability multiplies	4 services at 99.9% ≈ 99.6%: about 35 h of downtime a year instead of about 9 h
+Failures cascade	when certificates gets slow, every caller waits, threads pile up, and the slowness spreads up the chain
+So every sync call needs the module 11 tools: timeouts, retries with backoff, and a circuit breaker.
+
+Use it when the caller needs the answer now: is this payment authorized? Is this coupon valid? And for user-facing reads.
+
+Asynchronous: messages and events
+Through a message broker (module 8):
+
+Command → queue, for one consumer ("generate this invoice"): point-to-point.
+Event → topic, every subscriber gets a copy (EnrollmentCreated): pub/sub.
+The sender doesn't wait: it hands the message to the broker and moves on, like sending an email.
+Benefits	Costs
+Temporal decoupling: the invoice service is down? Its messages wait in the queue until it's back	Eventual consistency: the invoice appears a moment after the enrollment
+Load leveling: a burst of 1,000 enrollments/s lands in the queue; consumers work through it at their own, steady pace	Harder debugging: one enrollment flows through several services, so you need a correlation ID to trace it
+Easy fan-out: analytics wants enrollments too? Add a subscriber; the enrollment code doesn't change	Duplicates and ordering: delivery is at least once, so consumers must be idempotent (module 8, lesson 3)
+-	More infrastructure: a broker to run, monitor and scale
+Use it for side effects that can happen later (emails, invoices, analytics), long-running work (video transcoding), and whenever many services need to know.
+
+Showing data you don't own
+Asha's dashboard needs data from 4 services it doesn't own. Two options.
+
+Option one: API composition
+A composer, often the gateway or a BFF (lesson 2), calls the services and merges the answers.
+
+It calls all 4 in parallel, not in a chain (Courses 50 ms, Enrollment 80 ms, Progress 120 ms, Certificates 60 ms), so the latency is the slowest call, ≈ 120 ms, not the sum of 310 ms.
+Good: simple, and the data is always fresh.
+Bad: if one service is down, the composition fails, unless it degrades gracefully: show the dashboard without certificates (3 of 4 panels), like the fallbacks in module 11, lesson 2.
+Bad: every page view still hits all 4 services and their databases.
+Option two: a local read model
+The dashboard service builds its own table, fed by events. It subscribes to CourseUpdated, EnrollmentCreated and ProgressRecorded.
+
+Event	What happened	Dashboard's table
+EnrollmentCreated	Asha enrolls in System Design	row added
+ProgressRecorded	she finishes a lesson	progress 40% → 45%
+CourseUpdated	the course gets a new title (Kafka Basics → Kafka Fundamentals)	title updated
+Now the dashboard is one query on one table: the denormalized read model from CQRS (module 7).
+Good: fast, and it keeps working even when the progress service is down.
+The price: eventually consistent. Right after a lesson, the dashboard may lag by a second or so.
+What goes in the event?
+Style	Content	Effect
+Event notification	thin: just an ID	the consumer calls back for the details: one more call per event
+Event-carried state transfer	fat: the data itself	no call-back needed; what a read model wants
+Both were covered in module 8, lesson 4.
+
+Keeping copies correct: three habits
+1
+Publish reliably: with an outbox, or CDC.
+2
+Idempotent consumers: dedupe on the event ID, so a duplicate event changes nothing.
+3
+Rebuild from the log: if a copy ever goes wrong, reset the read model and play the events again from the start (module 8, lesson 2).
+Contracts and evolution
+Once services depend on each other's APIs and events, those become contracts, and contracts must evolve without breaking anyone.
+
+Tool	How
+API versioning	add /v2/progress next to /v1/progress, and retire the old one slowly (module 3, lesson 5)
+Backward-compatible events	add new fields (+ certificateId ✓); don't rename (courseId → course_id ✕) or remove (− title ✕) old ones, because consumers you don't know still read them
+Schema registry	checks every new event schema against the old one: compatible → accepted, breaking → rejected
+Consumer-driven contract tests	each consumer writes down what it expects from a provider (the dashboard expects GET /progress → percent); the provider runs those expectations in its own build, so a breaking change fails the build before anything is deployed. Pact is a popular tool
+Sync and async, side by side
+Sync	Async
+Immediate answer?	yes	no, the result comes later
+Coupling	in time: both sides must be up	decoupled through the broker
+Latency	every hop adds to the response	returns right away; the work finishes later
+Failure impact	spreads to the caller	messages wait; the caller is unaffected
+Consistency	fresh reads	eventual
+Examples	payment authorization, coupon checks	emails, invoices, analytics, transcoding
+Choosing, for our two examples
+My Learning dashboard:
+
+1
+Start simple with API composition: parallel calls, and a fallback per panel.
+2
+As traffic grows, move to a local read model fed by events: one fast query, and it survives other services going down.
+Enrollment:
+
+1
+Payment authorization is a sync call (gRPC): you must know the card is approved before you say yes.
+2
+Then the enrollment is saved with an EnrollmentCreated event in its outbox, in one transaction.
+3
+Email, invoice and analytics each consume that event at their own pace, like the design in module 8, lesson 1.
+Sync where you need an answer. Async for everything that can happen later.
+
+Trade-offs
+Trade-off	Detail
+Consistency, availability, simplicity	sync calls are simple and fresh, but fragile. Events and read models stay available and fast, but are eventually consistent, with more moving parts
+Duplication vs coupling	copies cost storage and sync work; shared tables cost independence. Most teams accept copies, and keep exactly one owner for every piece of data
+There's no free option. Pick the costs your users and your team can live with.
+
+In the real world
+Where	What
+gRPC	widely used for internal service-to-service calls: compact binary messages over HTTP/2, with generated clients
+Kafka	the event backbone between services at many companies: services publish facts, others build their own views
+microservices.io (Chris Richardson)	database per service is a core pattern, next to API composition, CQRS and sagas
+Pact	a widely used tool for consumer-driven contract testing
+allcsvideos.com	gRPC for payment authorization, Kafka events for everything after enrollment, and a read model behind My Learning
+The interview answer
+Say it in one sentence: each service owns its data and exposes it only through its API and events; user-facing queries that need several services read from a local read model updated by events, and only calls that need an immediate answer, like payment authorization, are synchronous - with timeouts, retries and a circuit breaker.

@@ -1,0 +1,220 @@
+Design a distributed job scheduler: something like cron, but distributed, reliable and huge. allcsvideos.com runs Priya's nightly ETL at 2 a.m., Lukas's daily digest at 9 a.m. Frankfurt time, Asha's one-off "remind me in 1 hour", Meera's instructor payout on the 1st of every month, and a transcoding task for every video Rahul uploads: millions of jobs a day.
+
+Key idea
+A job scheduler is three steps: find, claim, enqueue. Index schedules by next_run_at in UTC, claim each due job atomically, and never let the scheduler be a single point of failure (a leader lease or partitions). Delivery is at-least-once, so leases, heartbeats and fencing tokens stop zombie workers, and idempotent jobs make repeats harmless.
+
+The hook: one cron file on one server
+Today all of this runs from one cron file, on one server:
+
+0 2 * * * runs the ETL, 0 * * * * sends digests every hour, 0 0 1 * * pays instructors on the 1st (the file is in the Code tab).
+One night the server dies at 1:59. The ETL never runs, and nobody notices until finance asks why the numbers are stale.
+So someone adds a second server with the same cron file, just in case. Now both run the payout, and Meera gets paid twice.
+The design reuses a lot: leases and fencing tokens (the distributed lock, module 10), leader election, heartbeats and clock skew (module 10), queues, at-least-once delivery and idempotency (module 8), retries and bulkheads (module 11), partitioning (module 7), batch jobs and DAGs (module 12), and observability (module 13).
+
+Requirements
+Scope questions
+Question	Answer	What it changes
+What kinds of jobs?	one-off at a set time, delayed ("in 1 hour"), recurring cron. Dependencies (DAGs) later	three kinds of job
+What scale?	≈ 10 million runs a day, bunched at round times like midnight and 9 a.m.	spiky: a thundering herd at the top of the hour
+How precise?	within a few seconds	seconds, not milliseconds
+How long do jobs run?	a few seconds to a few hours (a transcode takes minutes, the ETL hours)	long jobs need leases
+What guarantee?	at-least-once execution, so jobs must be idempotent → exactly-once effects	idempotent handlers
+Priorities? Many teams?	yes and yes: payouts beat digests, many teams share it	fairness and quotas: multi-tenant
+Huge, spiky, never miss a job, and never let one team starve another.
+
+Functional
+Create, update, delete schedules: delayed (Asha's reminder, "in 1 hour"), one-off at a set time (a launch email), recurring cron (Priya's nightly ETL, Meera's monthly payout).
+Trigger each job on time and run it on a shared fleet of workers.
+Retry failures with backoff, and kill jobs that run past their timeout.
+Status and logs for every run.
+Run now, pause, cancel.
+Non-functional
+Reliability: never miss a job, and never run the same job twice at once, unless that's allowed.
+Scalability: millions of schedules, 10 million runs a day.
+Timeliness: a job starts within a few seconds of its time.
+High availability: no single point of failure, including the scheduler itself.
+Observability: every run is visible, and missed jobs raise alerts.
+Isolation: one team's flood of jobs can't starve everyone else.
+Estimation
+Assumptions: 10 M runs a day, 50 M schedules, 1 KB per job, 500 B per run, an average run takes 30 s.
+
+Quantity	How	Result
+Runs	10 M ÷ 86,400 s	≈ 116 / s on average
+9 a.m. spike	1 M digests due at 09:00:00, spread over 5 min: 1 M ÷ 300 s	≈ 3,300 / s
+Schedules	50 M × 1 KB	50 GB (most run rarely)
+Run history	10 M × 500 B	5 GB / day, ≈ 150 GB for 30 days
+In flight	116 / s × 30 s	≈ 3,500 jobs at once
+Workers	3,500 ÷ 16 slots	≈ 220, more at peaks
+Small data, hard timing. The hard parts are time and coordination.
+
+API
+Method	Endpoint	Purpose
+POST	/v1/jobs	Create a job: name, schedule (a cron, or runAt, or a delay), time zone, handler, payload, retry policy. Returns { jobId: "job_42" }
+GET	/v1/jobs/{id}	Status and next run time: { status: ACTIVE, nextRunAt }
+GET	/v1/jobs/{id}/runs	Run history: [ { runId, status, attempt, logs } ]
+POST	/v1/jobs/{id}/run-now	Trigger it immediately
+PATCH	/v1/jobs/{id}	Pause or resume: { paused: true }
+DELETE	/v1/jobs/{id}	Remove it
+The schedule is a cron expression with five fields: 0 2 * * * is minute 0, hour 2, any day, any month, any weekday, so every day at 02:00. The time zone is Asia/Kolkata, for the team in India.
+Instead of a cron: runAt (a timestamp, one-off) or delay: 3600 (Asha's "in 1 hour").
+What to run: a handler and a payload, plus up to 5 attempts, a timeout of 7,200 s, a priority and an idempotency key (the full request is in the Code tab).
+Internal API, workers only: claim a run, send heartbeats, and complete (report the result).
+Data model
+Table jobs - one row per schedule
+Column	Notes
+job_id	primary key
+tenant_id, name	which team owns it
+cron, timezone	the schedule, with an IANA time zone
+handler, payload	what to run
+retry_policy, timeout_sec, priority, status	how to run it
+next_run_at	in UTC, with INDEX (next_run_at)
+The key column is next_run_at. Finding due jobs is just a range scan on that index.
+
+Table job_runs - one row per execution
+Column	Notes
+run_id	primary key
+job_id, scheduled_for, attempt, status	which run, of which schedule
+worker_id, lease_until, fence_token	who runs it, until when, with which token
+started_at, finished_at	timing
+UNIQUE (job_id, scheduled_for): one schedule can only ever create one run for each time.
+A run's states: SCHEDULED → QUEUED → RUNNING → SUCCEEDED. Or FAILED and tried again, or DEAD.
+Partitioning (module 7): jobs by hash(job_id) → partition, each partition with its own next_run_at index. job_runs gets a partition per day, so old days are dropped in one go.
+High-level design
+Teams (services, apps) call the Job API (create, run now).
+Jobs DB: the schedules, with the next_run_at index.
+Scheduler: finds due jobs. Only one is active at a time; a coordinator (etcd) holds the leader's lease.
+Queues: Kafka or Amazon SQS, one per priority.
+Workers: pull runs, hold a lease, send heartbeats.
+Retries: backoff and a reaper. Dead letters: runs that failed their last try.
+Run history: status and logs. Metrics: schedule delay, queue lag.
+text
+Copy
+Teams → Job API → Jobs DB → Scheduler → Queues → Workers
+Scheduler ↔ Coordinator (etcd · leader lease)
+Workers → Run history (status · logs)
+Workers → Retries (backoff · reaper) → Queues
+Retries → Dead letters (after the last try)
+All of it → Metrics (delay · lag)
+Write path: creating Priya's nightly ETL
+
+1
+Her team calls POST /v1/jobs with the cron 0 2 * * *, in India time.
+2
+The API checks the cron, computes the first next_run_at in UTC, 20:30 the evening before, and saves the row in the jobs DB.
+Run path: 2 a.m.
+
+1
+The scheduler wakes up every second and asks the jobs DB: which jobs have next_run_at at or before now?
+2
+At 2 a.m. the ETL is due. The scheduler claims it, creates a run (r_77), and moves next_run_at to the same time tomorrow.
+3
+The run goes onto the priority queue.
+4
+A worker with a free slot pulls it (workers pull, they are never pushed), takes a lease, and runs the handler: extract, transform, load the warehouse.
+5
+While it runs, the worker sends heartbeats to extend its lease and writes status and logs to the run history.
+6
+If it fails, the retry scheduler waits with backoff and puts it back on the queue. After the last attempt, it goes to the dead letter queue.
+7
+Metrics and alerts watch it all: how late jobs start, how long the queues are, what fails.
+8
+At 02:40 the ETL succeeds, and the finance dashboards are fresh by morning.
+Deep dive: Finding due jobs
+How does the scheduler find due jobs, quickly, every second? Four options.
+
+Option	How	Pro	Con
+1. Poll the database	every second, select jobs with next_run_at <= now(), oldest first, 1,000 at a time	the index makes it a cheap range scan; already durable; simple, goes a long way	constant polling load; every scheduler hits one hot end of one index
+2. Time buckets	file each job under its minute (09:00); each minute, fetch exactly one bucket	cheap to fetch	the 09:00 bucket can hold a million jobs: a hot partition
+3. Delay queue (Redis sorted set)	member = job ID, score = run time. ZRANGEBYSCORE due -inf now returns everything due, in order	fast; ZREM due etl:nightly returns 1 to exactly one caller, so only one scheduler wins (another gets 0)	a second copy that must stay in sync with the database
+4. Hierarchical timing wheel	a ring of 60 one-second slots and a hand that ticks once a second; jobs further out wait on a minute wheel or an hour wheel and drop down as their time gets close	add a job in O(1); Kafka uses timing wheels for its delayed operations	lives in memory: after a crash it's rebuilt from the database
+Pick: the database stays the source of truth, and the scheduler loads the next few minutes of jobs into a sorted set or a timing wheel (DB + an in-memory window).
+
+Deep dive: No single point of failure
+The scheduler itself must not be a single point of failure.
+
+Option 1: one leader (module 10). Run three instances (sch-a, sch-b, sch-c), but only one is active. It holds a lease in etcd or ZooKeeper. If sch-a dies, its lease expires within seconds, a standby (sch-b) wins the election and carries on from the database. Simple, but one node does all the polling, so it can become the bottleneck.
+Option 2: partition the job space. hash(job_id) → one of 12 buckets, and each scheduler owns some buckets. If sch-c dies, its buckets move to sch-a and sch-b with consistent hashing (module 7). Every instance does useful work.
+Either way, the claim must be atomic. During a handover, two schedulers might briefly both think a job is theirs.
+
+Conditional update: set job_42 to CLAIMED, owned by sch-b, only if its status is still SCHEDULED. 1 row updated → it's yours. 0 rows → someone else got it.
+Postgres: SELECT … LIMIT 100 FOR UPDATE SKIP LOCKED. Each scheduler gets a different batch of due jobs, and nobody waits for anyone.
+The safety net: UNIQUE (job_id, scheduled_for). A duplicate run can't even be inserted, so there are never two runs for one time.
+Deep dive: Exactly one runner
+Once a run is queued, exactly one worker should be running it.
+
+Step	What happens	job_runs r_77
+1	Worker W1 pulls run r_77 and takes a lease: 30 s, fencing token 7	owner W1, token 7
+2	Every 10 s it sends a heartbeat and the lease is extended (failure detection, module 10)	lease extended
+3	W1 freezes: a long garbage collection pause, or its machine dies. Heartbeats stop	lease running out
+4	30 s later the lease expires. A reaper notices and puts the run back on the queue	requeued
+5	Worker W2 picks it up with a new lease and a higher token: 8	owner W2, token 8
+6	W1 wakes up, a zombie, and reports its result with token 7. 7 < 8, so the write is rejected	W1 rejected
+That is the fencing token from the distributed lock.
+
+But W1 may have done part of the work, and W2 does it again. Delivery is at-least-once: a job can run more than once.
+So every job must be idempotent (module 8). Meera's payout uses the key payout:meera:2026-10. Run it twice, and the payment system dedupes the key and pays her once.
+Deep dive: Retries, timeouts, dead letter queue
+A digest job fails because the email service is briefly down. Don't try again instantly, and don't let every job try again in lockstep.
+
+Exponential backoff: wait 1 s, then 2, 4, 8 and 16 s, doubling each time, up to a cap.
+Jitter: add a random part to each wait, so 1,000 failed jobs don't all come back at the same instant (module 11).
+Only retry what can succeed later: a timeout or a 503 (unavailable) → try again. A bad payload, a 400 → don't: the same input fails the same way every time.
+Timeouts: every job has one. The ETL gets timeoutSec: 7200. Past that, the worker kills the process, and it counts as a failed attempt.
+Dead letter queue: after 5 attempts, all failed, the run goes to the DLQ instead of retrying forever. One poison job can't clog the system. An alert fires; someone fixes the bug and runs the job again from the DLQ.
+Deep dive: The thundering herd
+At 9 a.m., a million digest jobs come due in the same second. The scheduler, the queue, the workers and the email service all get hit at once.
+
+1
+Jitter. A digest doesn't need to go at exactly 09:00:00. Run it at a random time between 09:00 and 09:05. The spike of 1 million becomes 5 minutes of about 200,000 each. Payouts and the ETL keep their exact times.
+2
+Per-tenant limits. A token bucket per team, from the rate limiter problem. One team's million jobs can't flood the queue.
+3
+Priorities + bulkheads (module 11). Separate queues and worker pools: high for payouts, normal for digests, low for backfills.
+4
+Scale ahead. The peak is known in advance, so add workers at 08:50, before it arrives. Kubernetes can scale on a schedule (module 13).
+Deep dive: Time zones and cron
+Lukas wants his digest at 9 a.m. in Frankfurt. Store the cron 0 9 * * * plus the IANA time zone name: Europe/Berlin.
+Never store a fixed offset like +01:00. Offsets change with daylight saving time.
+Compute next_run_at in UTC: in summer 09:00 Berlin → 07:00 UTC; in winter 09:00 Berlin → 08:00 UTC.
+Edge case	What happens	Rule
+Spring: clocks jump 02:00 → 03:00	a job at 02:30 never happens that day	pick a rule, like run once, and document it
+Autumn: clocks fall back 03:00 → 02:00	02:30 happens twice	same rule
+India time (Asia/Kolkata)	no daylight saving	02:00 India is always 20:30 UTC, the day before
+0 0 31 * *	runs in only the 7 months that have a 31st	Meera's payout uses the 1st, which every month has
+Clock skew (module 10): servers can disagree by seconds. Use one clock to decide what's due, the database's or the leader's, and keep every machine synced with NTP.
+
+Deep dive: Workflows and DAGs
+Priya's nightly ETL is really a chain: extract payments and extract enrollments, then transform (clean, join), then load the warehouse, then refresh the dashboards.
+That is a DAG, a directed acyclic graph. A task runs only when all its parents have succeeded (module 12). If transform fails, you retry just transform; the extracts don't run again.
+Airflow: the classic DAG scheduler for data pipelines. You define the DAG in Python, and its scheduler runs each task when it's ready.
+Temporal: durable workflows. It saves the state after every step, so a workflow can wait for days, survive a crash and resume where it stopped. Meera's payout could be one: compute the amount → check her details → send the transfer → wait for the bank to confirm.
+Our scheduler's part stays simple: start the workflow at the right time. The workflow engine runs the steps.
+Deep dive: Tenants and observability
+Quotas, jobs at once: Data 800 slots, Growth 1,000, Payments 400, Video 1,300.
+Fair share: the scheduler takes from each team's queue in turn, weighted by quota. A team over its limit waits, and nobody else does.
+Logs per run go to object storage, linked by run_id from the run history, so anyone can open a failed run's logs.
+Metrics (module 13): schedule delay (how late jobs start), queue lag, success rate, runs per second. Here: schedule delay 1.2 s at p99, success rate 99.6%.
+Alert on a missed window: if nightly-etl hasn't succeeded by 04:00, page the data team.
+Watch out
+A job that silently never runs is the worst failure. Alert on missed windows, not just on errors.
+
+Scaling and bottlenecks
+#	Bottleneck	Problem	Fix
+1	Polling the jobs DB	every scheduler, every second	index next_run_at, fetch in batches, partition by job ID
+2	Hot time buckets	everyone picks 9 a.m. or midnight	jitter, split the big buckets
+3	Queue backlog	workers fall behind	autoscale on queue lag, high priority first
+4	Long-running jobs	a 2-hour ETL holds a slot all night	give long jobs their own pool, enforce timeouts
+5	History growth	5 GB a day	partition runs by day, drop partitions older than 30 days
+6	Retry storms	a downstream outage fails everything at once	backoff with jitter, a circuit breaker per downstream
+Trade-offs
+Decision	Choice	Why	Alternative
+Finding due jobs	DB polling + an in-memory window	simple and durable	delay queue: fast, but a second copy. Timing wheel: fastest, but in memory
+Running the scheduler	one leader to start	simple	partitions: scale out, but must rebalance. Switch when you outgrow the leader
+Workers	pull	each worker takes only what it can handle	push: the scheduler assigns and must track every worker's capacity
+Build or use	know what to build and what to reuse	managed tools exist	Kubernetes CronJob (a few jobs, one cluster), Airflow (data pipelines), Temporal (durable workflows), Amazon EventBridge Scheduler (managed, millions of schedules)
+Follow-up questions
+How would you handle job dependencies in depth? Store the edges and each task's state, and start a task when all its parents succeed. Or hand the DAG to Airflow or Temporal.
+Can an urgent job preempt a running one? Only if the running job can checkpoint and resume. Otherwise, reserve capacity for high priority, so it never has to wait.
+What about GPU jobs, like transcoding? Label workers by what they have (GPUs, memory), place each job on a matching pool, and use cheaper spot machines for batch work.
+The ETL was broken for 3 days. How do you backfill? Create one run per missed day, at low priority and rate-limited. Each run is idempotent per day, so running one again is safe.
+How do you pause a whole tenant? Flag the tenant as paused so the scheduler skips its jobs. On resume, choose: run every missed run, or only the latest, so it doesn't cause a stampede.

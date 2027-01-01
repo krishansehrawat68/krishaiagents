@@ -1,0 +1,17 @@
+Proxy: a server between clients and servers that passes requests on someone else's behalf.
+Forward proxy works for clients and hides them (office filtering and logging, VPN-style privacy). Reverse proxy works for servers and hides them. Test: who set it up?
+Reverse proxy's seven jobs: hide and protect servers, TLS termination, compression (200 KB → ~50 KB), caching, static files, load balancing, buffering slow clients. NGINX, HAProxy, Envoy.
+Load balancer vs reverse proxy: the load balancer is the spreading part of the reverse-proxy role. An L4 balancer can't cache, compress or route by path.
+API gateway: a specialized reverse proxy, the single entry point (api.allcsvideos.com) that routes by path (/v1/payments → payments) and does shared work once: auth, rate limits (100/min, 10,000/day), transformation, REST → gRPC, aggregation, observability, canary (5%).
+Pipeline order: auth → rate limit → route. Bad token → 401; request #101 → 429 with Retry-After: 30; valid → 201. No service touched on a rejection.
+BFF: one gateway per kind of client (lean mobile, rich web), owned by each frontend team, at the cost of more gateways and duplicated logic.
+Trade-offs: single point of failure (run several behind a load balancer), an extra hop (a few ms), keep it thin, one more thing to run. Layering: DNS → CDN → load balancer → gateway → services, and the middle three are all reverse proxies.
+Note
+That wraps up module 4. Next up: why cache, and where (Module 5, Lesson 1). CDNs come in module 5 and service meshes in module 12.
+
+Interview questions
+What's the difference between a forward proxy and a reverse proxy? A forward proxy sits in front of clients and hides them, set up by the office for its users (filtering, logging). A reverse proxy sits in front of servers and hides them, set up by your team (TLS, compression, caching, static files, load balancing, buffering).
+How is a load balancer different from a reverse proxy? A reverse proxy is the broad role of standing in front of servers and handling requests for them. A load balancer focuses on spreading traffic and avoiding unhealthy servers. Tools like NGINX and HAProxy do both; an L4 load balancer only forwards connections, so it can't cache or route by path.
+What does an API gateway do, and why use one? It's the single entry point for many services: it routes by path and handles shared work like auth, rate limits, transformation, protocol translation, aggregation and observability. Clients know one address, services can move without breaking apps, and the plumbing is written once instead of in every service.
+Why does the gateway check auth before the rate limit? It needs to know who is calling to count against the right budget, and cheap checks reject bad requests (401) before any real work happens.
+What are the downsides of an API gateway? It's a potential single point of failure and bottleneck (run several instances behind a load balancer), it adds an extra hop of a few ms, it tempts teams to add business logic (keep it thin), and it's one more critical thing to deploy, monitor and scale.

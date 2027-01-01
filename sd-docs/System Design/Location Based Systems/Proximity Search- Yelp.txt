@@ -1,0 +1,210 @@
+Design a proximity service like Yelp. At 1 PM in Mumbai, Asha's phone sends her location (19.076, 72.878) and asks for cafés within 2 km that are open now. In under 200 ms she gets 20 cafés, close and well rated first, each with a photo and a rating, while millions of people worldwide ask the same question. Meanwhile Priya adds her new chai café, and Rahul posts a review with three photos.
+
+Key idea
+A huge, mostly static data set searched all the time: reads are the whole game. Index the map with geohash cells + 8 neighbours, keep that small index read-only and replicated everywhere, send writes to a separate path that reaches the index later, and answer each search with filter, then rank: exact haversine distance, the filters, then a score.
+
+Requirements
+Scope questions
+Question	Answer	What it tells you
+Core features?	Nearby search + filters (category, open now, rating), business pages with reviews and photos, owner updates	search · filters · detail pages
+What scale?	For this design: 200 M businesses, 100 M DAU, 5 searches / user / day	200 M places · 100 M users
+Which radius options?	0.5 · 1 · 2 · 5 · 20 km	the radius sets the cell size
+How fresh must new businesses be?	Showing up the next day is fine	batch updates are fine
+Read : write ratio?	Extremely read-heavy: millions of searches per business change	cache + replicas everywhere
+How many results?	Top 20, ranked by distance + rating, with a page token	rank · return 20 · paginate
+Do businesses move?	Almost never: same address for years	static places → a static index
+Functional
+1
+Nearby search: location + radius + filters → a ranked list.
+2
+Business details: name, address, opening hours, photos, rating.
+3
+Reviews and photos: read them, write your own.
+4
+Owner updates: add, update or close a business.
+5
+Pagination: a page token returns more results.
+Out of scope: reservations, food delivery, turn-by-turn directions.
+
+Non-functional
+Low latency: search < 200 ms.
+Highly available: search survives a whole data-center outage.
+Scales for peaks: lunch and dinner, in every time zone.
+Eventually consistent business updates: a new café can appear hours later, or the next day.
+Global: Asha in Mumbai and Lukas in Frankfurt both get answers from servers near them.
+Estimation
+Quantity	How	Result
+Searches per day	100 M DAU × 5 searches	500 M
+Average	500 M ÷ 86,400 s	≈ 5,800 / s
+Peak (meal times)	5,800 × 5	≈ 29,000 / s
+Business data	200 M × 1 KB	200 GB (a few machines)
+Index entry	ID 8 B + lat/lng 16 B + geohash 8 B	32 B
+Geo index	200 M × 32 B	≈ 6.4 GB, fits in the RAM of one server
+Writes	100,000 new or updated businesses / day	≈ 1 / s, tiny
+Photos	object storage + CDN	the big bytes
+The index is small enough to copy everywhere, and the reads are what you must scale.
+
+API
+Method	Endpoint	Purpose
+GET	/v1/search/nearby	The main call: lat, lng, radius, optional category, open_now, page_token. Returns 20 results (businessId, name, distance, rating, thumbnailUrl) + next_page_token
+GET	/v1/businesses/{id}	Full details: address, hours, photos, review summary
+POST	/v1/businesses	An owner adds a business
+PUT	/v1/businesses/{id}	An owner updates a business
+POST	/v1/businesses/{id}/reviews	A user posts a review
+To get the next 20, the client sends the page token back.
+Search is a pure read, so it's easy to cache. Writes use separate endpoints, sent to a separate service.
+Data model
+businesses
+Column	Notes
+business_id	key
+name, address, category, hours	the listing
+lat, lng	location
+rating_avg, review_count	kept on the row, so search never counts reviews
+geohash	computed once, on save; near Asha it starts te7ud…
+Geo index: cell → business IDs
+Cell	Business IDs
+te7ud	[ b17, b42, b88, … ]
+te7u6	[ b05, b31, … ]
+Small, and always rebuilt from the businesses table.
+
+reviews
+Column	Notes
+business_id	partition key
+created_at	sort key, so a business page reads its latest reviews in one go
+user_id, stars, text	the review
+Photos and the database
+Photos live in object storage (e.g. photos/b42/1.jpg). The database stores only their links.
+Which database? The data is simple and structured: a relational database with read replicas, split by business_id (module 6).
+High-level design
+Two paths: a read path for search and a write path for owners and reviews.
+
+Load balancer: routes by path.
+Location-Based Service (LBS): read-only and stateless. It stores nothing itself, so you run as many copies as you like.
+Geo index: Redis, geohash cells. Business cache: Redis, business details. Read replicas of the business database.
+Business service: handles writes from owners and reviewers, to the primary DB.
+Index builder: refreshes the geo index from changes (CDC or an hourly batch).
+CDN + object storage: photos.
+text
+Copy
+Clients → Load balancer ─┬→ LBS ─┬→ Geo index (Redis, geohash)
+                         │       ├→ Business cache (Redis)
+                         │       └→ Read replicas (on a miss)
+                         └→ Business service → Primary DB
+Primary DB → Index builder (CDC · hourly) → Geo index
+Clients → CDN ← Object storage (photos)
+Read path (Asha's search)
+
+1
+GET nearby → load balancer → LBS.
+2
+The LBS asks the geo index for the businesses in Asha's geohash cell + the 8 neighbouring cells.
+3
+The index answers with candidate IDs, a few hundred of them.
+4
+The LBS hydrates them: names, ratings and hours from the business cache; a miss falls back to a read replica.
+5
+It filters by exact distance and open now, ranks the rest, and returns the top 20. Photos load straight from the CDN.
+Write path (Priya adds her café)
+
+1
+The request goes to the separate business service, which writes to the primary DB.
+2
+Read replicas copy the change within seconds, so her business page works right away.
+3
+The index builder picks up the change (CDC or an hourly batch) and refreshes the geo index.
+Search never waits on a write. Keeping reads apart from writes keeps search fast and simple.
+
+Deep dive: Which geo index?
+Option 1: Geohash	Option 2: Quadtree
+How	a geohash string per business; nearby = shared prefix	a box splits into 4 when it holds more than ~100 businesses
+Asha's search	cell te7ud, precision 5 (≈ 4.9 km cells) + 8 neighbours = 9 cells	walk down to the leaf around Asha, and its neighbours, in memory
+Storage	a Redis set per geohash (or GEOSEARCH), or a DB index + prefix query	in memory on every LBS server, built from the DB at startup (a few minutes for 200 M)
+Strength	simple, Redis or any database, easy updates	adapts to density (tiny boxes downtown, big ones in the countryside)
+Weakness	fixed cell sizes	every server must rebuild it on restart
+Pick: geohash in Redis. Simple, shared and small. If density varied wildly and cells overflowed, switch to a quadtree.
+
+Deep dive: The search algorithm
+1
+Pick the precision from the radius (cell ≥ radius, table below). Asha asked for 2 km → precision 5, cell te7ud.
+2
+Fetch the IDs in her cell and its 8 neighbours: 9 lookups, sent together in one batch.
+3
+Filter: 9 cells cover far more than a 2 km circle, so compute the exact haversine (great-circle) distance per candidate and drop anything beyond 2 km. 340 candidates → 210 within 2 km.
+4
+Rank them and return the top 20.
+Radius	Precision
+0.5 km	6
+1 km	5
+2 km	5
+5 km	4
+20 km	4
+Sparse areas: Meera searches from a small village and finds only 3 cafés within 2 km. Fewer than 20, so drop one precision level to 4 (cells ≈ 39 × 20 km) and search again. Stop when you have enough results or reach the largest radius, and label the extra results as farther away.
+
+Deep dive: Filters and ranking
+Simple filters (category, price level, rating) are precomputed per business and checked while filtering candidates.
+Open now is trickier: hours are stored per day of the week and checked at query time, in the business's own time zone. At 1:10 PM in Mumbai, Brew House (8 AM - 10 PM) stays; Night Owl Café (opens 6 PM) is dropped.
+Ranking score, each signal scaled 0 to 1: score = 0.5 × closeness + 0.3 × rating + 0.2 × popularity.
+Distance	Rating	Score
+300 m	4.6 ★	0.86 (wins)
+100 m	3.1 ★	0.72
+Personal ranking (what Asha likes) comes later, in the recommendations module.
+Alternative: Elasticsearch. One geo_distance query (within 2 km) combines location, text like "filter coffee" and every filter in a single request (module 9). Accurate and flexible, but another cluster to run and keep in sync. Use it when the user types a search term.
+Deep dive: Scaling reads to 29,000 searches/s
+Stateless LBS fleet: ~2,000 searches/s each → 29,000 ÷ 2,000 ≈ 15 servers cover the peak, plus extra for safety.
+Geo index: only 6.4 GB, so every Redis replica holds all of it. No sharding needed for 200 million points.
+Business cache (Redis): popular places are read again and again, so the hit rate is well above 90%. Misses go to read replicas (module 7).
+Photos never touch your servers: the CDN serves them from the edge.
+Multiple regions: the whole read stack runs in each. Lukas in Frankfurt uses the European copy, Asha the one in Mumbai. The index is the same everywhere, so any region can answer for any place, and a failed region can hand its traffic to another.
+Deep dive: Do you need sharding?
+Geo index: no. At 6.4 GB, replicate it, never split it.
+Business data: yes. 200 GB plus reviews that grow every day.
+Tempting: shard by geohash, so each city's businesses live together. But downtown Mumbai at lunch hammers one machine while the farmland shard sits idle: the hot partition problem (module 7).
+Instead: shard by business ID. Hashing spreads businesses evenly, and every lookup by ID goes to exactly one shard. It fits the read path: the geo index gives IDs, and you fetch them by ID, in parallel.
+Reviews use the same key, so a business and its reviews live on the same shard.
+Deep dive: Updates and freshness
+Priya adds Chai Corner. The business service writes it to the primary DB with a new ID and its geohash: { id: b9001, geohash: te7ud2… }.
+
+Option 1: Batch rebuild	Option 2: Change data capture
+How	every hour or night, rebuild the geo index from the DB and swap it in	every DB change becomes an event; an index updater applies it, e.g. { op: insert, id: b9001, cell: te7ud }
+Freshness	meets "by the next day"	within seconds (module 8)
+Cost	simple and safe	more moving parts
+Moving or closing a business works the same way: remove it from the old cell, add it to the new one.
+Pick: both. CDC for speed, plus a nightly rebuild to fix anything that drifted.
+The business cache: when Priya changes her hours, delete the cached entry, so the next read loads the new hours (invalidation, module 5).
+Deep dive: Reviews and ratings
+Rahul reviews Chai Corner: 5 stars and 3 photos. The review goes to the reviews table, partitioned by business ID, newest first.
+
+Never recompute the rating from every review. Keep a running sum of stars and a count, and update both per review:
+
+Before	After Rahul's 5 ★
+Sum of stars	180	185
+Review count	40	41
+Average	4.50	≈ 4.51
+That's the counter pattern: a cheap update instead of a full recount.
+Photos go straight from the phone to object storage with a presigned URL (the Instagram upload pipeline), are resized into thumbnails, and are served by the CDN.
+Spam check before a review goes live: fake accounts, sudden bursts of 5-star reviews, copied text.
+Deep dive: Edge cases
+Boundaries: Asha is only ~400 m from the bottom edge of her cell. The café 470 m away sits in te7u6, a different prefix. Prefix te7ud only → missed; + 8 neighbours → found.
+Sparse areas: in a village even 9 cells may hold almost nothing, so expand to bigger cells, like Meera's search.
+The antimeridian and the poles: near longitude 180, neighbours wrap around from +180° to −180°. Good geohash libraries handle this, but test it.
+Dense spots: a mall can hold 300 businesses at almost the same point. Rank within the crowd and page through it with the page token.
+Scaling and bottlenecks
+Bottleneck	Problem	Fix
+Meal-time peaks	Lunch in Mumbai: 5 × the traffic	Scale the stateless LBS ahead of the daily curve
+Hot cities	A few dense cities get most searches	More replicas there; cache whole result lists per cell and filter, for 1 minute
+Index rebuilds	200 M entries take minutes	Build the new index on the side, then swap, so search never pauses
+Cache stampedes	A famous restaurant's entry expires, thousands of requests hit the DB	One request reloads it; the rest wait or use the old value (module 5)
+Multiple regions	Index + cache in every region	Writes go to one primary and replicate out
+Trade-offs
+Decision	Choice	Why	Alternative
+Geo index	Geohash in Redis	Simple, shared, small, easy updates	Quadtree: adapts to density. S2 / H3: more even cells (Google, Uber)
+Where to search	Dedicated geo index	Fast and cheap	Elasticsearch: text + rich filters, but costs more to run. PostGIS: solid if you already use Postgres
+Ranking	Precompute the rating part, add distance at query time	Precomputed scores are fast but can't know the distance	Fully precomputed scores
+Freshness	CDC + nightly rebuild	Fresh within seconds, and drift gets fixed	Nightly only: simple but slow. CDC only: more moving parts
+Sharding	By business ID	Even spread, one lookup → one shard	By geohash: hot shards at lunch
+Follow-up questions
+Asha drags the map and taps "search this area". What changes? The client sends the map's bounding box instead of a radius. Find the geohash cells that cover the box, and filter by its edges.
+How do you autocomplete business names? A prefix index on names, ranked by popularity and distance: the typeahead design (module 9).
+How do you personalize results? Add a personal score from Asha's past visits and likes to the ranking (the recommendations module).
+What about table reservations? A separate booking service with its own strongly consistent database, so two people can't book the same table. Search just links to it.
+Can you show how busy a place is right now? Count recent check-ins per business in short time windows with a streaming job. Approximate counts are fine (module 14).

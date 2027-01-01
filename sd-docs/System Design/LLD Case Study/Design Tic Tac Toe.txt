@@ -1,0 +1,16 @@
+Method: 7 steps in 60 minutes (5, 5, 10, 5, 25, 5, 5). Clarify players, board size, rules and undo before any code.
+Model: Game composes a Board and a history of Move records; players are an association behind a Player interface (HumanPlayer, BotPlayer). Symbol and GameStatus are enums. A cell is two ints, not a class.
+Validation: game over → IllegalStateException; off board or taken → IllegalArgumentException. The symbol comes from current(), so turns are enforced by design.
+O(1) win check: counters per row, per column, diagonal (r == c) and anti-diagonal (r + c == n - 1). X = +1, O = −1, win when |count| = n. Memory 2n + 2 ints.
+Undo (Command, light): pop the move, clear the cell, update with the negative sign. Turn flips back only if the game was in progress; status resets to IN_PROGRESS.
+Patterns: Strategy twice (WinningStrategy, MoveStrategy), Factory (PlayerFactory), Command (move stack), Observer (GameListener, optional). State skipped: 3 statuses, 2 checks → an enum.
+Demo: 10 calls, one rejected move ("cell taken"), one undo, Lukas wins on the diagonal.
+Note
+Follow-ups: K < N in a row → a new WinningStrategy that walks 4 directions in O(K). A perfect bot → MinimaxMove (perfect play always draws). Online play is an HLD problem (WebSockets, Modules 3 and 16). Spectators are just more listeners. Next up: design a vending machine, where the State pattern finally earns its place.
+
+Interview questions
+How do you check for a win in O(1) per move? Keep a counter per row, per column, and one each for the two diagonals. X adds 1 and O subtracts 1 to the lines through the move, and a line wins when the absolute value of its counter equals N.
+How does undo work with the counters? Pop the last Move from the history stack, clear its cell, and call update with the negative sign, so every counter returns exactly to its previous value.
+Why not use the State pattern for the game status? There are only three statuses and two methods check them (makeMove and undo), so an enum is enough. Add a pause or a move timer and you'd revisit it.
+How would you support 5 in a row on a 15 × 15 board? Whole-line counters no longer work when K < N, so add a new WinningStrategy that walks outwards from the last move in 4 directions counting matching symbols: O(K) per move, and Game doesn't change.
+How do you add an easy, medium and hard computer player? Put move choice behind a MoveStrategy (RandomMove, SmartMove, a new MinimaxMove) held by BotPlayer, and let PlayerFactory map a level to the right player.

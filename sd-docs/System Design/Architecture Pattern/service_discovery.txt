@@ -1,0 +1,146 @@
+Once a system is split into services, three problems appear: services can't find each other because addresses keep moving, outside clients face too many front doors, and every team rewrites the same plumbing. Three tools solve them: service discovery (where is a service right now?), the API gateway (one front door for outside clients) and the service mesh (safe, reliable calls between services, with no code changes).
+
+Key idea
+Discovery: instances register and heartbeat, and callers look up names, never addresses, through a registry, a router or DNS, with health checks keeping the list honest. The API gateway is the front door for north-south traffic: keep it thin and run many copies. A service mesh puts a sidecar next to every service for east-west traffic (mutual TLS, retries, traffic splits, tracing). Add each tool only when its problem shows up.
+
+The hook: three problems
+allcsvideos.com has split into 12 services, each running 3 to 20 copies in containers that start and stop all day. Every new container gets a new IP address.
+Problem 1, addresses keep moving: enrollment needs to call payments, which yesterday ran at 10.0.3.17. Overnight, autoscaling replaced it with 4 new instances at 4 new addresses. The hard-coded address points at nothing, and every call from enrollment to payments fails.
+Problem 2, too many front doors: should the mobile app really know the addresses of 12 services?
+Problem 3, the same plumbing everywhere: every team writes its own retries, TLS setup and metrics, in its own language.
+Intuition: three everyday pictures
+Picture	How it works	Tool
+A self-updating phone directory	when someone moves, the new number appears right away and old numbers disappear; you look up a name, never a number	service discovery
+A hotel reception desk	every guest comes in through the front door; the desk checks them in, hands out keys and points them to the right room; no wandering the corridors	API gateway
+A personal assistant next to every employee	handles all their calls the same way: screens them, redials, keeps a log; the employee just does the job	service mesh, with its sidecar
+The service registry
+A service registry is a database of live service instances: each one's name, address, port and health.
+
+1
+Register: when a payments instance starts, it registers itself: payments, at 10.0.5.42, port 8080.
+2
+Heartbeat: it keeps sending heartbeats every 10 seconds to say it's alive (the heartbeat idea from module 10).
+3
+Expire: if the heartbeats stop, its lease (TTL) runs out, and the registry drops it.
+4
+Deregister: on a clean shutdown, an instance deregisters itself right away.
+5
+Look up by name: callers ask "where is payments?" and the registry answers with every healthy address.
+A registry must not lose entries or give wrong answers, so it's replicated and kept consistent with consensus: etcd, Consul or ZooKeeper (module 10).
+Netflix's Eureka makes the other choice: it favors availability and may briefly serve a stale list.
+Who asks the registry?
+Client-side discovery	Server-side discovery
+How	enrollment asks the registry itself, gets the list of payments instances, and a client library picks one (say round robin) and calls it directly	enrollment sends its call to one stable address (a load balancer or router), which asks the registry, picks a healthy instance and forwards the call
+Good	one fewer network hop; the client can choose smartly	simple clients; any language works
+Bad	the logic lives in every service, in every language, and must be kept in sync	one extra hop; one more component to run and scale
+Examples	-	cloud load balancers, Kubernetes Services
+Discovery through DNS
+A third option hides the registry behind something every program already speaks: DNS. The service name becomes a DNS name; ask for payments and DNS answers with IP addresses (module 3).
+
+In Kubernetes the full name is payments.default.svc.cluster.local: the service name, its namespace, then svc, then the cluster domain. CoreDNS answers it, inside the cluster.
+Usually it returns one stable virtual IP for the Service, and Kubernetes sends each connection on to a healthy pod. That's server-side discovery again.
+Watch out
+DNS caching: answers carry a TTL, and some clients keep an old answer even longer (module 3). If payments moves while a client still holds the old address, its calls fail until the cache expires. Keep the TTL short, or put a stable address in front.
+
+Health checks keep the list honest, whichever way you discover (like the load balancer checks in module 4). A failing instance stops passing its health check and is removed from the list before callers see it.
+
+The front door: API gateway
+The API gateway (module 4) is one entry point that does the shared work once. With 12 services it matters even more: Asha's app talks to one address, api.allcsvideos.com.
+
+Routes by path: /courses → the courses service, /pay → payments.
+Uses service discovery to find a healthy instance behind each route, like any other caller.
+Edge work, done once for everyone:
+terminates TLS (module 3);
+checks the login token once, often a JWT, so the services behind it can trust the request (module 13);
+rate-limits each client, like the limiter from module 11;
+can transform requests, cache popular responses, route API versions, and log and measure every call.
+API composition
+Asha opens a course page. It needs the course details, her progress and the reviews: three services. Instead of the app making 3 calls over a slow mobile network, it makes one: the gateway fans out to all 3 in parallel and merges the answers. One round trip from the phone; the extra hops stay inside the data center.
+
+Backend for Frontend (BFF)
+Different clients want different shapes, so many teams run one gateway per client type:
+
+Mobile app → mobile BFF: small, phone-shaped responses.
+Web app → web BFF: richer responses.
+Sam Newman popularized the pattern, which grew out of work at SoundCloud.
+
+The risks
+Risk	Fix
+Single point of failure: every request passes through it	run many instances behind a load balancer
+Bottleneck	scale it out, and keep slow work out of it
+God component: stuffed with business logic every team must change	keep the gateway thin: routing and edge work only
+The service mesh
+Two directions of traffic
+North-south: between clients outside and your system. That's the gateway's job.
+East-west: between services inside (courses → enrollment, enrollment → payments). There's usually far more of it.
+Each inside call needs timeouts, retries, encryption and metrics. A service mesh moves all of that out of the code.
+
+Sidecars and the control plane
+text
+Copy
+service → its own sidecar (localhost) → network → sidecar → service
+Next to every service instance runs a small proxy, a sidecar. Envoy is the most common one.
+The service talks only to its own sidecar, on localhost. The sidecar makes the real network call, to the other service's sidecar.
+All the sidecars together form the data plane: every request flows through them.
+Above them sits the control plane (e.g. Istio). It never touches requests; it pushes config to every sidecar: routes, retry rules and certificates.
+Change a rule once in the control plane and every sidecar follows, with no redeploy of any service.
+What the mesh gives you, with no code
+Feature	What it does
+Mutual TLS	both sides prove who they are with certificates (cert: enrollment, cert: payments), and every call is encrypted: module 3's TLS in both directions; the control plane issues and rotates the certificates
+Resilience	timeouts, retries with backoff and circuit breaking (module 11), set in config instead of code, per route
+Load balancing	each sidecar spreads calls across healthy instances (the list comes from discovery), and can favor the least busy one
+Traffic splitting	send 5% of calls to payments v2 while 95% stay on v1, watch its errors and latency, then shift the rest: a canary release (module 13)
+Observability	every sidecar reports request rates, errors and latency, and passes tracing headers (the same trace ID) along, so you can follow one request across services
+Policy	who may call whom: only enrollment may call payments; anyone else is refused. Identity comes from the mTLS certificate
+What a mesh costs
+Cost	Detail
+Latency	each call passes through two extra proxies, one on each side: typically ≈ 1 ms more
+Resources	every pod runs its own proxy, with its own memory and CPU; × thousands of pods, that adds up
+Complexity	a distributed system of its own, with its own upgrades, config and ways to fail
+Sidecar-less designs: Istio's ambient mode moves that work into shared proxies on each node, and eBPF-based networking like Cilium handles much of it inside the Linux kernel.
+
+One request, end to end
+1
+Asha taps Enroll in the app. The request reaches the API gateway first.
+2
+The gateway terminates TLS, checks her token and checks her rate limit: she's under it.
+3
+It routes by path to the courses service, through its sidecar.
+4
+Courses calls enrollment. The sidecar finds a healthy instance through discovery and wraps the call in mutual TLS.
+5
+Enrollment calls payments. The first attempt (payments A) times out, so the sidecar tries again on another instance (B). This time it succeeds.
+6
+The answer travels back the same way. No service wrote a single line for TLS, retries or metrics.
+All along, the control plane keeps every sidecar's config current, and the registry keeps every address fresh.
+
+Three tools, side by side
+Service discovery	API gateway	Service mesh
+Problem	where is a service right now?	one front door for outside clients	safe, reliable calls between services
+Traffic	every caller	north-south	east-west
+Where it runs	a registry, or DNS	at the edge	next to every instance + a control plane
+Examples	Consul, etcd, Eureka, CoreDNS	Kong, AWS API Gateway, NGINX, Envoy	Istio, Linkerd, Consul Connect
+When do you need which?
+Situation	Answer
+A few services, one team?	a load balancer + DNS is enough. Don't build more
+Outside clients (mobile, web) or a public API?	add an API gateway
+Dozens of services, many languages, strict security?	that's when a service mesh pays off
+Tip
+Don't adopt a mesh on day one. Add each tool when its problem actually shows up.
+
+The trade-offs underneath:
+
+Centralization: one place for policy, and also one place to become a bottleneck.
+Features vs latency: every proxy hop buys control and costs time.
+Complexity: every tool is one more system to run, upgrade and debug.
+In the real world
+Area	Examples
+Discovery	Kubernetes Services + CoreDNS, Consul, etcd, ZooKeeper, Netflix's Eureka
+Gateways	Kong, AWS API Gateway, NGINX, Envoy-based gateways
+Meshes	Istio, Linkerd, Consul Connect
+Envoy	built at Lyft during its own move to microservices; today it powers many gateways and meshes
+allcsvideos.com	Kubernetes DNS inside, one gateway at the edge, and a mesh only once 12 services and many teams need it
+The interview answer
+Say it in one sentence: external clients hit an API gateway that terminates TLS, checks the token, rate-limits and routes by path; inside, services find each other through Kubernetes DNS, and a service mesh with Envoy sidecars gives us mutual TLS, retries with timeouts and tracing without changing application code.
+
+Expect follow-ups: what if the gateway goes down? How fresh is the registry? And is a mesh worth its latency?

@@ -1,0 +1,17 @@
+Money: whole paise in a long (₹1,200 = 120,000 paise), never double (0.1 + 0.2 ≠ 0.3). Every expense sums to zero across the group.
+Splits as strategies: EqualSplit (first amount % n users get +1 paisa: 1,000 / 3 → 334, 333, 333), ExactSplit (must equal the total), PercentSplit (must total 100, round down, first user gets the rest). Validate first, then compute.
+Factory: an exhaustive switch over SplitType; a new split = enum value + class + case.
+Net balances: one number per person per group; payer + amount, each participant − share; settle moves the debtor up and the creditor down. Overall balance = sum across groups.
+Simplify: two priority queues (biggest first, ties by name); the debtor pays min(creditor, debtor). At most n − 1 payments, O(log n) per round. Not always the true minimum (that's NP-hard).
+Concurrency: ConcurrentHashMap makes single updates atomic but not a whole expense, so history + sheet change inside synchronized (g), one lock per group. Notify listeners after the lock.
+Demo: Goa nets to Asha +600, Lukas −100, Priya +150, Meera −650; 9 arrows → 6 net debts → 3 payments (Meera → Asha 600, Lukas → Priya 100, Meera → Priya 50).
+Patterns: Strategy, Factory, Observer, Facade. Command not yet (edit and undo); Singleton skipped.
+Note
+Follow-ups: per-currency balances converted at settle time, edits as reversing entries (append-only ledger, Module 19), 6 tables with 64-bit paise, more listeners, a SharesSplit, and at millions of users a service split by group with database transactions (→ HLD). Next up: design an in-memory cache with pluggable eviction.
+
+Interview questions
+Why store money as a long in paise instead of a double? A double can't represent values like 0.1 exactly, so tiny errors accumulate and balances stop summing to zero. Whole paise in a long is exact.
+How do you split ₹10 equally among three people? 1,000 paise / 3 = 333 with 1 paisa left over; give the first left users one extra paisa (334, 333, 333) by a fixed, deterministic rule so the shares sum to the total.
+How does simplify debts work, and is it optimal? Put creditors and debtors in two max-heaps and repeatedly have the biggest debtor pay the biggest creditor the smaller amount. It needs at most n − 1 payments, but the true minimum is NP-hard, so the greedy is the practical answer.
+Why lock the group if balances are already in a ConcurrentHashMap? One expense updates several balances and the history; the map only makes each single update atomic. A synchronized block on the group applies the whole expense at once, and different groups never block each other.
+How would you support editing an expense? Never edit balances in place: append a reversing entry that undoes the old shares, then add the new version, like an append-only ledger. Modelling each change as a command also makes undo easy.

@@ -1,0 +1,228 @@
+Design Dropbox: Meera fixes one slide in her lecture deck on her laptop and hits save. A few seconds later the new slides are on her phone and on the laptop of Priya, her teaching assistant. The deck is 20 MB, but only about 4 MB crossed the network: just the part she changed. Offline on the train she keeps editing, and everything catches up on its own when she's back. Now do that for 500 million users with billions of files, and never lose a single one.
+
+Key idea
+A file is a list of block hashes: chunk it, hash it, and upload only the blocks the server doesn't have. Metadata is the truth: commit every version as an ACID transaction, append it to a per-namespace journal, and let devices sync from their cursor. Never lose a byte: durable, immutable blocks, careful garbage collection, and conflicted copies instead of overwrites.
+
+The plan and callbacks
+The same ten-part plan, with eight deep dives: chunking, de-dup, sync, conflicts, metadata, storage, large files, security. This delivers on the teaser from the video pipeline lesson: content-hashed blocks, de-duplication, resumable uploads and delta sync.
+
+From	Idea reused	Used for
+M09 · L01	object storage: durable blocks	block storage
+M09 · L02	resumable uploads: presigned URLs	large files
+M06 · L03	transactions, ACID: every commit	metadata
+M07 · L02	sharding: by namespace	metadata
+M03 · L06	long polling: change notifications	sync
+M14 · L01	hashing: content addresses	chunking
+M16 · L01	OT, CRDTs: vs conflicted copies	conflicts
+M13 · L03	encryption: in transit, at rest	security
+Requirements
+Scope questions
+Question	Answer	What it changes
+How big are the files?	Up to ~50 GB, but most are small (documents, slides, photos)	split big files into blocks
+What scale?	500 M users, 100 M daily, thousands of files each	billions of file rows
+How fast is sync?	Seconds, to every online device	tell devices fast
+Offline?	Yes: edit locally, sync on reconnect	local state + catch-up
+Collaboration?	Shared folders yes; real-time co-editing inside a file is out (Google Docs, module 16)	shared namespaces
+Version history?	30 days of versions, restore deleted files (for this design)	keep old versions
+Bandwidth limits?	Phones and home links can be slow: upload as little as possible	send only what changed
+So: a sync engine: correct metadata, durable bytes, and as little data on the wire as possible.
+
+Functional
+Files: upload and download from any device.
+Auto-sync: a change on one device shows up on all the others.
+Offline: edit now, sync later.
+Sharing: shared folders and links.
+Versions: history and restore.
+Conflicts: handle two devices changing the same file.
+Notify devices the moment something changes.
+Non-functional
+Durable: a saved file is never lost. The top priority: the one you can't get wrong.
+Consistent metadata: a file's name, version and block list must always be correct, so every change is an ACID transaction.
+Efficient: send and store as few bytes as possible.
+Scalable: hundreds of millions of users, billions of files.
+Fast sync: changes reach other devices in seconds.
+Secure: encrypted in transit and at rest; shared only with the right people.
+Estimation
+Quantity	How	Result
+Storage	500 M users × 10 GB	5 EB (5,000 PB)
+After de-dup	save ~30% (same videos, installers, shared files)	≈ 3.5 EB
+Changes	100 M daily users × 20	2 bn / day
+Commits	2 bn ÷ 86,400 s	≈ 23 K / s; peak × 3 ≈ 70 K / s
+Whole files	2 bn × 2 MB	4 PB / day
+New blocks only	≈ ¼	1 PB / day ≈ 12 GB / s
+Metadata	500 bn rows (1,000 files each) × 1 KB	≈ 500 TB
+Connections	100 M × 2 devices	≤ 200 M notification connections
+The hard parts: exabytes of durable blocks and half a petabyte of metadata that must always be correct.
+
+API
+A sync client talks to two services, with a two-round commit.
+
+Metadata service
+
+Method	Endpoint	Purpose
+POST	/v1/files/commit	{ path, blockHashes[ ], baseVersion } → first reply { missingBlocks: [ … ] }; after the upload, commit again → { newVersion }
+GET	/v1/changes?cursor=…	a page of changes: { entries[ ], cursor, hasMore }
+GET	/v1/notify?cursor=…	long poll (module 3): returns when something changes (or use a WebSocket)
+POST	/v1/shares	{ folderId, user, role }: share a folder
+POST	/v1/links	{ path, expiresAt }: create a link
+Block service
+
+Method	Endpoint	Purpose
+PUT	/v1/blocks/{sha256}	upload one block per request, presigned (module 9)
+GET	/v1/blocks/{sha256}	download by hash: the mirror image
+The two-round commit
+
+1
+Commit: the path, the ordered block hashes, and the base version you started from.
+2
+Reply: the metadata service checks which blocks it already has and answers with the missing ones.
+3
+Upload only those blocks, straight to block storage.
+4
+Commit again: nothing is missing, so the server records the new version.
+Data model
+Two very different stores.
+
+Relational metadata (ACID, module 6)
+Every user, and every shared folder, is a namespace (Meera · user, Course · shared folder, Priya · user).
+
+Table	Fields	Notes
+files	file_id, ns_id, path, latest_version, size, deleted	one row per file
+file_versions	file_id, version, block_list, modified_by, device_id, created_at	block_list = [a3f9…, 7c21…, 5d08…, 41d2…, 9b77…]: a file = a list of hashes
+journal (one per namespace)	ns_id, seq, file_id, version, op	every change gets the next seq (n, n + 1, n + 2): append-only, like the Docs operation log (module 16, problem 3)
+blocks	hash, location, ref_count	where it lives, how many versions use it
+devices	device_id, user_id, cursor	the last journal entry applied
+shares	ns_id, user_id, role	who can access which namespace
+Block store (object storage)
+Content-addressed: key = sha256 → bytes, up to 4 MB.
+
+High-level design
+text
+Copy
+Meera · laptop (watcher · chunker · local DB)
+  → Metadata svc (commits · changes)
+      → Metadata DB (versions · journal)
+      → Cache (hot metadata)
+  → Block svc (upload · download)
+      → Block storage (sha256 → bytes)
+Metadata DB → Notification svc (long poll) → other devices
+Meera saves slides.pptx
+
+1
+Split + hash: the client's watcher notices the change; the chunker splits the 20 MB deck into five 4 MB blocks and hashes each one. Only block 3 has a new hash (e90b… → 5d08…). A local DB records what's already synced.
+2
+Commit → block 3 missing: the client commits the new block list to the metadata service.
+3
+Upload 1 block through the block service into block storage.
+4
+Commit again + journal: the metadata service writes the new version and a journal entry in one transaction.
+5
+Notify devices: the notification service sees the namespace changed and answers the long polls from Meera's phone and Priya's laptop.
+6
+Changes since cursor: each device asks for the changes since its cursor and gets the new block list.
+7
+Download 1 block, rebuild: it already has four of five blocks, so it downloads just block 3, rebuilds the file, and advances its cursor. 4 MB moved, not 20.
+Deep dive: Chunking and content hashing
+The client cuts each file into fixed-size blocks; Dropbox has described using 4 MB blocks.
+Each block is hashed with SHA-256 (module 14). The hash is the block's name: same bytes, same hash.
+A 20 MB file is five blocks; the file itself is just the ordered list of five hashes.
+Meera edits a slide in the middle: only block 3 changes, so only its hash changes. Upload 1 block of 5 and save 80% of the bytes.
+The weakness of fixed blocks: insert a few bytes near the start and every boundary after it shifts, so every later block gets a new hash.
+
+Chunking	How	After an insert
+Fixed-size	cut every 4 MB	every later block changes
+Content-defined	a rolling hash (like a Rabin fingerprint) slides over the bytes and cuts wherever the hash matches a pattern	only the block around the insert changes; the rest line up again
+It's the same idea as rsync's delta transfer: find the parts the other side already has, and send only the rest.
+
+Deep dive: De-duplication
+Before uploading, the client asks: which of these hashes do you already have? A block that exists is never sent again.
+Across files: a copied or renamed file costs nothing; the new version just points at the same hashes.
+Across users: if Lukas uploads a lecture video Meera already stored, the server has every block. His upload finishes instantly, and the bytes are stored once.
+Each block keeps a reference count: how many file versions point to it (needed to delete safely).
+Watch out
+Cross-user de-dup leaks information. If an upload finishes instantly, you've learned someone already has that exact file. An attacker could probe for a known document one guess at a time (like every possible salary in an offer letter). Fixes: de-duplicate only within a namespace, or require proof of ownership: the client must prove it really has the bytes before it can skip the upload.
+
+Deep dive: The sync protocol and notifications
+1
+Every namespace has a journal whose sequence number only goes up: 40 (renamed notes), 41 (added a lecture), 42 (edited slides).
+2
+Each device keeps a cursor: the last entry it has applied. Meera's phone is at 41.
+3
+The phone holds a long poll open to the notification service. If nothing changes for a minute or so, it times out and the phone simply asks again.
+4
+When Meera's laptop commits entry 42, the notification service answers at once: something changed. It doesn't say what.
+5
+The phone asks for the changes after cursor 41, gets entry 42, applies it, and moves its cursor to 42.
+Dropbox's public API has exactly this pair: a long-poll call and a list-folder call with a cursor.
+Offline devices just resume from their cursor: a laptop closed for a week fetches every entry after its cursor, page by page.
+The notification is only a hint. If one is lost, the next poll still catches up, because the journal is the truth.
+Deep dive: Conflicts
+Meera and Lukas both edit slides.pptx offline, starting from version 7.
+
+Step	Commit	Server	Result
+1	Meera reconnects first: base version 7	latest is 7 → accepted	version 8
+2	Lukas commits: base version 7	latest is now 8 → rejected: conflict	-
+3	Lukas's client doesn't merge or overwrite	Meera's version stays as the file	his is saved as slides (Lukas's conflicted copy).pptx
+That's what Dropbox does: nothing is lost, and a person decides how to combine the two.
+Why not merge automatically? A slide deck or a photo is binary; there's no safe way to merge two of them. For text edited live, OT or CRDTs can merge (module 16), but that's a different product.
+Detecting the clash: the base version check is optimistic concurrency. For devices that sync peer to peer, version vectors (module 10) can detect concurrent edits.
+Deep dive: Metadata at scale
+One commit = one ACID transaction (module 6): check the base version, insert the new version, update the file, append a journal entry. All of it, or none of it (code in the Code tab).
+
+If a server dies halfway, nothing is applied: there's never a version without its journal entry, so no device misses a change.
+Shard by namespace (module 7): half a petabyte doesn't fit in one database. A namespace's files and journal live together on one shard (A, B, C), so a commit never spans two databases. Dropbox has described running its metadata on sharded MySQL.
+Cache (module 5) hot metadata like folder listings and hot file rows; a commit invalidates the entries it touched.
+Metadata is strongly consistent; notifications are eventually consistent. That's fine: a late hint still leads to the correct journal.
+Deep dive: Block storage and durability
+Blocks go to object storage (module 9), replicated or erasure-coded across zones (A, B, C): a lost disk, or even a whole zone, loses nothing.
+Where the blocks live: Dropbox started on Amazon S3; around 2016 it moved most data to its own system, Magic Pocket, to cut costs at exabyte scale.
+Immutable blocks: a hash always means the same bytes, so blocks are easy to cache and copy between regions.
+Tiers: current versions in a hot tier; old versions (rarely opened) in a colder, cheaper tier, still restorable.
+Deleting safely (garbage collection)
+
+A block can go only when no version, of any file, of any user points to it (block 7c21… may be shared by Meera's slides, Lukas's copy and an old version).
+Reference counts track that, but a count off by one deletes someone's data, so it's paired with a mark-and-sweep check that walks every live version before anything is removed.
+Delayed deletion: a block whose count reaches zero waits a while first, in case a commit is about to reuse it; then it's deleted.
+Deep dive: Large files and bandwidth
+A 50 GB video ≈ 12,800 blocks; the client uploads several at once, in parallel.
+Resumable (module 9): if the connection drops, finished blocks are already stored; resume at the next missing block.
+Compress before upload: text and slides shrink a lot; videos and photos are already compressed, so they don't.
+LAN sync: when Priya's laptop is on the same network as Meera's, Dropbox can fetch blocks from the nearby laptop instead of over the internet.
+Bandwidth throttling: cap uploads so a big upload doesn't take over Meera's home connection while she's on a video call.
+Deep dive: Security and sharing
+Encryption (module 13): in transit with TLS, at rest in block storage, with keys in a key management service.
+Sharing a folder is a row in the share table (ns: Course, user: Priya, role: editor); every request checks it (the authorization lesson).
+The shared folder is mounted into Priya's own tree, so her devices sync it like any other folder, through the same journal.
+Shared links are signed URLs with an expiry date; they can require a password and be revoked at any time.
+Knowing a hash is never enough: permissions are checked on the file and its namespace before a block is served.
+Scaling and bottlenecks
+#	Bottleneck	Problem	Fix
+1	Hot namespaces	a huge team folder makes one database work hard	own databases for the biggest namespaces, batch their commits
+2	Notification fan-out	one change in a big shared folder must wake every member's devices (the celebrity problem, module 15)	send a tiny hint, spread over many notification servers
+3	Storage cost	exabytes keep growing	erasure coding, cold tiers for old versions, de-duplication
+4	Tiny files	10,000 small files mean 10,000 commits	batch many files into one commit, pack small blocks together
+5	Small devices	phones and small disks can't hold everything; battery and data are limited	download on demand: Smart Sync / online-only files: see every file, bytes arrive only when you open one
+Trade-offs
+Decision	Choice	Why	Alternative
+Chunking	Fixed 4 MB blocks (Dropbox's described choice)	simple and fast	Content-defined: survives inserts, but more CPU on every device
+De-duplication	Within a namespace	safer; still catches copies and old versions	Across all users: saves the most, but can leak what others store
+Conflicts	Conflicted copies	never lose data, work for any file type	Automatic merge: smoother, but only for text-like formats
+Notifications	Long polling on desktops, push on phones	long polling works through any proxy; mobile push wakes a sleeping phone	WebSockets: full duplex
+Storage	Cloud object storage to start, your own at scale	simple to start	Your own system (Magic Pocket): pays off only at exabyte scale
+Follow-up questions
+Real-time co-editing inside a file? That's the Google Docs design: OT on a server (module 16, problem 3). Dropbox's sync stays at the file level.
+Selective sync and smart sync? Each device subscribes only to the folders it wants and keeps placeholders for the rest, fetched when opened.
+Version history and restoring deleted files? Old versions are just old block lists. Restoring writes a new version that points at the old hashes: no bytes are copied.
+Search inside files? Extract the text in a background pipeline after each commit and build an inverted index (module 9).
+Ransomware encrypts every file? Versions are immutable, so roll the whole folder back to before the attack. Detect mass changes (thousands of files rewritten in minutes), then pause sync and alert the user.
+Final design
+1
+Clients watch, chunk and hash files, keep a local database, and send only new blocks.
+2
+The metadata service commits each version in an ACID transaction, on databases sharded by namespace, with a cache in front.
+3
+The block service stores immutable, content-addressed blocks: de-duplicated, erasure-coded and tiered.
+4
+Every commit appends to the namespace journal, and the notification service wakes the long-polling devices.
+5
+Devices pull the changes after their cursor, download missing blocks, and save conflicted copies when versions clash.

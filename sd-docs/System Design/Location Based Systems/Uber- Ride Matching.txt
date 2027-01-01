@@ -1,0 +1,210 @@
+Design Uber's ride matching. At 7 PM in Mumbai, Asha opens Uber and sees five cars crawling around her. She taps Request, and a few seconds later Rahul, a driver 2 minutes away, accepts; then each watches the other move live. Behind the screen about 1 million drivers are online, each sending its location every 4 seconds. Unlike Yelp's businesses, everything you index here is moving, all the time.
+
+Key idea
+Three ideas carry the design. Keep moving data in memory: 250,000 updates a second go into Redis cells, split by city, never one database row each. Match by road time, not distance, and claim each driver atomically (compare-and-set), so one driver gets one trip. Everything else is a stream: history, live traffic, surge and tracking all flow from the same location updates.
+
+Requirements
+Scope questions
+Question	Answer	What it tells you
+Which features?	Nearby cars, request, match, live tracking, ETA + fare, pay at the end	core: match + track
+What scale?	100 M riders, 5 M drivers, 1 M online at peak, 20 M trips / day (plausible design numbers, not official figures)	big, and busy at peak
+How often does a driver send its location?	About every 4 s (a commonly cited figure)	a firehose of writes
+How fast must matching be?	Under about 10 s	a tight latency budget
+Which cities?	Global, but every trip is local: Mumbai is never matched with Frankfurt	partition by city
+Surge pricing?	Yes, briefly: the price rises when demand outruns supply in an area	demand per area
+Payments?	Charge when the trip ends; full design in module 19	a saga at the end
+So: a firehose of location writes, fast lookups by area, and one strict rule: one driver, one trip.
+
+Functional
+Location: drivers send it constantly; nearby cars: riders see them on the map.
+Request + match: a nearby driver, who can accept or decline.
+Live tracking: both sides see each other, with an ETA and a fare estimate up front.
+Trip lifecycle: requested → matched → driver arriving → in trip → completed, then both sides rate each other.
+State	What happens
+requested	Asha taps Request
+matched	a driver accepts
+driver arriving	Rahul drives to the pickup
+in trip	Asha is in the car
+completed	the fare is charged
+Non-functional
+Low latency: a match in seconds, nearby cars in < 1 s.
+High write throughput: a constant stream of location updates.
+Highly available: a rider who can't book simply opens another app.
+Consistent where it matters: one driver, one trip, never two.
+Scale per city: each city grows on its own, so the design splits cleanly by region.
+Estimation
+Quantity	How	Result
+Location writes	1 M ÷ 4 s	250,000 / s
+Bytes in	250,000 × 100 B (ID, lat, lng, heading, timestamp)	25 MB / s
+Latest positions	1 M × 100 B	100 MB, fits in memory easily
+History	25 MB/s × 86,400 s	≈ 2.2 TB / day (upper bound) → Kafka → Cassandra
+Ride requests	20 M ÷ 86,400 s	≈ 230 / s
+Peak requests	230 × 5	≈ 1,200 / s
+Nearby queries	riders opening the app (assumed)	≈ 10,000 / s
+Connections	1 M ÷ 50,000 per server	20 gateways + spares
+The hard part isn't storage. It's 250,000 tiny writes a second into an index that must stay fresh.
+
+API
+Method	Endpoint	Purpose
+POST (or WebSocket)	/v1/drivers/{id}/location	Driver streams { lat, lng, heading, ts }, sent in small batches to save battery
+POST	/v1/rides/{id}/accept	Driver accepts an offer
+POST	/v1/rides/{id}/decline	Driver declines an offer
+GET	/v1/drivers/nearby?lat=&lng=	Cars near Asha
+POST	/v1/rides	Book a ride: { pickup, dropoff, product } (product: small car, XL). Returns a ride ID with status requested
+After booking, the server pushes every change over a WebSocket: MATCHED, the driver's position, ARRIVING. No polling (module 3, lesson 6).
+
+Data model
+Four stores, each fit for its job: hot, short-lived state in memory; durable records in databases.
+
+Driver location - Redis hash driver:d42
+Field	Notes
+lat, lng	latest position
+cell	current cell
+status	e.g. available, on trip
+updated_at	last update
+TTL ≈ 30 s. A driver who stops sending updates expires and goes offline by himself: the online-status trick from the presence / live comments problem.
+
+Cell index - Redis sets
+Cell ID → set of available drivers only (e.g. { d42, d88 }). Lesson 1's grid, with drivers instead of restaurants.
+
+Trips - relational, strongly consistent
+Column	Notes
+trip_id	key
+rider_id, driver_id	who
+status	the lifecycle state
+pickup, dropoff, fare	the trip
+created_at, updated_at	timestamps
+Strongly consistent, because money and matching depend on it.
+
+Location history - Cassandra
+Append-only, in a wide-column store: partition by trip_id, cluster by ts ascending, with lat, lng, speed.
+
+High-level design
+Two loops run all the time: drivers reporting where they are, and riders asking for rides.
+
+Gateway: WebSocket + API, holds every open connection.
+Location service: writes the latest position + cell. Geo index: Redis cells.
+Kafka: the location stream → History (Cassandra) and Surge (per hexagon).
+Nearby service: the rider's cell + k-ring.
+Matching (dispatch), the ETA service (road graph), and the Trip service (state machine) on the strongly consistent Trip DB.
+text
+Copy
+Driver app → Gateway → Location svc → Geo index (Redis cells)
+                                   └→ Kafka → History, Surge
+Rider app  → Gateway → Nearby svc → Geo index
+                     → Matching → ETA service (road graph)
+                                → offer → Driver app
+                     → Trip service → Trip DB → push to both apps
+Write loop (keeping the map fresh)
+
+1
+Rahul's app keeps a WebSocket open to the gateway and sends his location every 4 seconds.
+2
+The location service writes his latest position into the geo index in Redis. If he crossed into a new cell, it moves his ID from the old cell's set to the new one.
+3
+It publishes every update to Kafka, for trip history, live traffic and surge pricing.
+Request loop (turning a tap into a trip)
+
+1
+Asha opens the app. The nearby service reads her cell and the ring of cells around it, and returns the cars inside.
+2
+She taps Request. Matching finds available drivers near her pickup.
+3
+It asks the ETA service how long each would take by road, and offers the ride to the best driver.
+4
+The offer reaches Rahul over his open WebSocket. He accepts.
+5
+The trip service records the trip in a strongly consistent database, moves it through its states, and pushes every change to Asha: matched, the driver's position, arriving.
+Deep dive: Location updates at scale
+Naive: write every update into a database row. A quarter of a million disk writes a second, mostly overwriting the same rows.
+Instead: you only need the latest position, so keep it in memory in Redis (roughly 100,000 simple operations a second per node).
+Split into shards by city (module 7): Mumbai's drivers live on one group of servers, Frankfurt's on another, and every other city follows the same pattern.
+Most updates don't change the cell: in the example, 15 updates and only 1 cell change. The cell index is written far less often than the position.
+History goes to Kafka, in order per driver, and on to Cassandra (module 8).
+The app adapts: every 4 s while driving, every 10 s or more when parked, less often on a low battery.
+Deep dive: A geo index for things that move
+Fixed cells (geohash or H3): each cell holds a set of driver IDs. A move is just two steps, both constant time, and nothing else in the index changes (commands in the Code tab):
+remove from the old set (SREM cell:A d42)
+add to the new one (SADD cell:B d42)
+A quadtree adapts to density, but under constant movement its leaves keep splitting and merging. Lesson 1 warned: costly for moving objects.
+Fixed cells win. Uber has described using its own H3 hexagons, and earlier Google's S2 cells.
+Nearby drivers: the rider's cell and its k-ring: ring 1 adds 6 neighbours, ring 2 adds 12 more.
+Cities are independent: each city or region has its own cluster, a natural partition. A query never crosses the world.
+Deep dive: Matching and dispatch
+1
+Collect the available drivers in Asha's cell and the rings around it: here, 4 candidates.
+2
+Rank by ETA, not straight-line distance. A driver 300 m away across a river can be 12 minutes out. The routing service computes road time:
+Driver	Road ETA
+Priya	3 min
+Rahul	4 min
+Meera	6 min
+Driver across the river	12 min
+3
+Offer the ride to the best driver, Priya, and wait (a typical timeout is 10-15 s).
+4
+Priya declines, so the offer moves on to Rahul. Rahul accepts: Asha is matched in about 8 seconds.
+Variations:
+
+One at a time is simple, but slow when drivers decline. Some systems offer to a few drivers at once; the first to accept wins.
+Batch matching is better still: collect requests for a few seconds, then match all riders and drivers together to cut the total wait.
+Rider 1	Rider 2	Total wait
+Greedy (first rider grabs the closest car)	2 min	9 min	11 min
+Batched (match everyone together)	4 min	3 min	7 min
+Deep dive: Never double-book a driver
+Rahul (d42) gets two offers at almost the same moment: one for Asha, one for Lukas, who's visiting Mumbai. Both accepts reach the server. Without care, two trips point to Rahul, and one rider waits for a car that never comes.
+
+The fix: an atomic compare-and-set. Set the driver's status to ON_TRIP only if it's still AVAILABLE (SQL in the Code tab). The first accept succeeds; the second sees ON_TRIP, changes nothing, and that rider is offered the next driver.
+A short lease works too: dispatch locks the driver for the offer's 15 seconds, with an expiry, so a crash can't hold him forever (the distributed lock, module 10).
+Idempotent accepts: each carries the ride ID (e.g. accept · ride r81), so a retried accept for the same ride gets the same answer.
+Cancellations go through the trip's state machine. If Asha cancels while the offer is out, the offer is withdrawn and Rahul goes back to available.
+This part chooses consistency over availability (the CAP lesson): better to fail one request than to promise one car to two riders.
+Watch out
+"Check the status, then write it" is a race: both accepts see AVAILABLE. The check and the write must be one atomic step.
+
+Deep dive: ETA and routing
+The road network is a graph: intersections are nodes, road segments are edges weighted by travel time.
+Plain Dijkstra on a whole city is too slow for thousands of queries a second, so routing engines precompute shortcuts (techniques like contraction hierarchies) and answer in milliseconds.
+Weights come from live traffic: driver speeds flow through Kafka into a stream job (module 12) that updates each road's current speed.
+A machine learning model corrects the raw estimate using time of day, weather and past trips (module 21).
+Deep dive: Surge pricing
+Per hexagon, a stream job counts open requests and available drivers every minute.
+When demand outruns supply, say 40 requests and only 10 drivers, the multiplier rises, for example to × 1.8.
+Neighbouring hexagons are smoothed, so the price doesn't jump at an invisible line on the map, and nearby drivers drift toward the busy area.
+Busy hexagons are hot keys, the same problem as top-K trending (module 14).
+Asha sees the multiplier before she confirms, so the price is agreed up front.
+Deep dive: Live trip tracking
+Once matched, Rahul's updates are also relayed to Asha over her WebSocket: the fan-out from the live comments problem, with just one subscriber.
+A trip channel maps trip_id → Asha's connection, so each update reaches her within about 1 second.
+text
+Copy
+Rahul's app → Gateway → Location svc → Trip channel
+            → Gateway → Asha's app
+Tunnel drop: her phone reconnects and asks for the latest position. Old points don't matter, only the newest one.
+The app animates the car between updates, so it glides along the road instead of jumping every 4 seconds.
+The full path is stored with the trip, for the fare, the receipt and any dispute.
+Deep dive: Reliability
+A location server crashes and its memory is gone. Fine: every driver sends a fresh update within 4 seconds, so the index rebuilds itself.
+Matching keeps in-flight offers in a replicated store. If the leader fails, a standby takes over through leader election (module 10).
+Each city runs in more than one region, so a failed data center can hand its cities to another.
+Ending the trip is a saga (module 11): complete the trip → charge the rider → pay the driver, with a compensating step if one fails. The payment system itself is a design problem in module 19.
+Scaling and bottlenecks
+Bottleneck	Problem	Fix
+Hot cells	An airport, or a stadium after a concert, puts thousands of riders in one cell	Split into finer cells, spread the reads
+Peak events	New Year's Eve, at midnight	Scale up ahead of time; surge pricing balances demand
+Location writes	250,000 a second, and growing	Split by city, keep in memory, batch at the gateway
+WebSocket connections	A million long-lived connections	Dedicated gateways; clients reconnect with backoff
+City borders	A rider near the edge of two shards	Query both shards, or overlap the border cells
+Routing load	Several ETAs for every match	A fast approximation first, exact routing for the final few
+Trade-offs
+Decision	Choice	Why	Alternative
+Where the index lives	Redis cells, split by city	Simple and shared	In-memory service: fastest. A database: too slow for these writes
+Matching	Greedy or batched	Greedy: simple and instant	Batching waits a few seconds but cuts the total wait
+Updates to apps	WebSocket push	Real-time, cheap per update	HTTP polling: simpler, but wasted requests and delay
+Consistency	Strict for assigning a driver	One driver, one trip	Relaxed for the nearby-cars map: a few seconds stale is fine
+Follow-up questions
+How would you add ride pooling? Match riders whose routes overlap into one car, insert each pickup into the driver's route, and keep every detour under a limit.
+What about scheduled rides? Store them with a pickup time, and start matching shortly before it, from a delayed queue.
+How do driver incentives work? Track trips per driver with a stream job, and pay bonuses for targets or for driving in busy hexagons.
+What if a driver fakes their GPS? Flag impossible jumps in speed, compare with the phone's sensors and the road network, and review suspicious trips.
+How do ratings work? Both sides rate after the trip. Keep a running average per user, use it in matching, and to remove bad actors.

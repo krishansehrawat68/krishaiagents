@@ -1,0 +1,17 @@
+Key split: Seat is the physical chair and never changes; ShowSeat is that chair for one show, with the status, heldBy and holdExpiresAt. Status on Seat would block the chair for every show.
+Life cycles: seat AVAILABLE → HELD → BOOKED (expiry or cancel → AVAILABLE); booking PENDING → CONFIRMED, EXPIRED or CANCELLED. Enums are enough; each class guards its moves.
+All or nothing: lock every seat in sorted id order, check all, hold all. Sorting prevents the D5/D6 deadlock; finally unlocks exactly the locks taken. ReentrantLock per seat because synchronized can't be opened in a loop.
+Expiry in two places: the lazy isFree check (correctness) and a sweeper once a second (tidy seat map), both re-checking under the locks.
+Confirm: only if every seat is still held by this booking and in time; else EXPIRED, refund, HoldExpiredException. Notify listeners outside the locks; volatile status for the fast check.
+Numbers: 10-minute hold; ₹200 / ₹300 / ₹500; weekends 120%; 2 premium seats on Saturday = ₹720; partial refund ₹360.
+Patterns: State (enum), Strategy twice (pricing, payment), Factory (payment methods), Observer (BookingListener), Facade (BookingService); SeatLockManager created once and injected, not a singleton.
+Scale: JVM locks protect one process only. In production, a conditional UPDATE that must change exactly N rows, or Redis holds with a TTL.
+Note
+Follow-ups: many servers (database or Redis check-and-set), a waitlist listener, best-available blocks of 4, demand-based pricing locked in at hold time, partial cancellation (refund ₹360), and an idempotent confirm with the same idempotency key. Up next: design a logging framework.
+
+Interview questions
+Why separate Seat from ShowSeat? The chair is permanent, but whether it is free depends on the show (booked at 4 PM, held at 7 PM, available at 10 PM). The status on ShowSeat keeps shows apart and gives each lock a small scope: one seat, one show.
+How do you hold several seats without deadlock? Lock all requested seats in one global order (sorted by seat id), check they are all free, then hold them all. Two users asking for D5, D6 and D6, D5 both go for D5 first, so there is no cycle.
+How do holds expire, and why two mechanisms? isFree treats a hold past holdExpiresAt as free, so it never blocks anyone (correctness). A sweeper running once a second releases those seats and marks the booking EXPIRED, so the seat map stays tidy.
+What if the payment arrives after the hold expired? Confirm checks, under the seat locks, that every seat is still held by this booking and in time. If not, the booking becomes EXPIRED, the payment is refunded, and HoldExpiredException is thrown.
+Does this work with three booking servers? No: each JVM has its own locks, so two servers can both hold D5. Move the check-and-set into a conditional database UPDATE (exactly 2 rows for 2 seats, else roll back) or Redis holds with a TTL; the classes stay the same.

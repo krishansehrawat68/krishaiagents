@@ -1,0 +1,204 @@
+Design search autocomplete (typeahead) for allcsvideos.com: Asha types "s", "y", "s", and with every key a list of five suggestions (system design, system design interview, systems programming...) drops down in under 100 ms. The inverted index from the last lesson ranks courses for finished words; here you need the most popular searches that start with a prefix, ten times per search, for 10 million students. This problem closes module 9 and level 2.
+
+Key idea
+Precompute: a trie with the top 5 stored at every node answers any prefix in as many steps as the prefix has letters. Separate serving from learning: logs flow through Kafka into offline builds and immutable snapshots, plus a streaming overlay for trending searches. Cut the load, then split it: debouncing and caches (browser, CDN, server) absorb most keystrokes, and range shards with replicas handle the rest.
+
+Requirements
+Scope questions
+Question	Answer	What it tells you
+How many suggestions?	Five, as a list under the search box	a short, fixed list per prefix
+Ranked by what?	Popularity (how often it's searched), maybe recency so new interests rise	count what people search
+Personalized?	Not for now: same list for everyone for the same prefix (a follow-up)	same list for everyone → cacheable
+Which languages?	English first, others later	English: simple normalization
+Fix typos?	Not in version one (fuzzy matching is a follow-up)	exact prefix matches only
+How fresh?	Trending: within minutes, at most an hour. The rest: a daily rebuild	a daily build + a fast lane
+Scale?	10 million daily active users	a huge read load
+So the shape is: a read-heavy, latency-critical service, with popularity learned offline and a fast lane for trending searches.
+
+Functional
+Return the top k completions for a prefix (k = 5).
+Update popularity from what users actually search.
+Filter out offensive or unsafe suggestions.
+Non-functional
+Very low latency: people type a key every 100-200 ms, so < 100 ms end to end and only a few tens of ms on your servers.
+Highly available: without suggestions search still works, but the product feels broken.
+Eventual consistency is fine: a new popular query can lag, and two students may briefly see different lists.
+Scalable reads: every keystroke is a read; reads outnumber writes many times over.
+Out of scope for now: personalization, typo correction, languages beyond English.
+
+Estimation
+Assumptions: 10 million DAU, 10 searches each a day, ≈ 10 characters per search; 100 million unique queries of ≈ 20 bytes.
+
+Quantity	How	Result
+Searches / day	10 M × 10	100 M
+Requests / day	100 M × 10 keystrokes	1 B
+Average	1,000,000,000 ÷ 86,400	≈ 11,600 / s
+Peak	11,600 × 2-3	≈ 30,000 / s (before savings from debouncing and caching)
+Raw text	100 M × 20 bytes	≈ 2 GB
+Trie nodes	2 B characters, cut by shared prefixes	≈ 1 B nodes
+Trie memory	1 B nodes × 50 bytes (incl. its top 5 list)	≈ 50 GB: fits in memory across a few servers
+Query log	100 M searches × 100 bytes	10 GB / day
+API
+One main endpoint, and it's public: browsers call it directly.
+
+Method	Endpoint	Purpose
+GET	/v1/suggest?q=sys&limit=5	The suggestions for the prefix, in order. A small JSON object, a few hundred bytes
+Normalize first: lowercase and trim, so "Sys" and "sys " become sys and share one cache entry.
+Cacheable: everyone gets the same answer for a prefix, so send Cache-Control with max-age 300 s (5 minutes) and let browsers and the CDN keep it.
+The client's part:
+Debounce: wait until the user pauses for about 100-150 ms, then send.
+Cancel stale requests: if the answer for "sy" arrives after the answer for "sys", drop it, or the list jumps backwards.
+Prefetch on focus: load the popular searches when the box gets focus, so something shows before the first key.
+Full search on Enter is a separate API, the search service from lesson 3. It also logs the query, which feeds the popularity counts.
+Data model
+Three data shapes.
+
+Data	Contents	Where it lives
+Query log event	query text, timestamp, session ID (a hash). Anonymized, never a name. Submitted searches only, not keystrokes: half-typed prefixes aren't popularity	Kafka → object storage
+Frequency table	one row per query per time window, e.g. system design, yesterday, 48,000	a data warehouse
+Trie (the serving structure)	1 node = 1 character	in memory, with snapshots in object storage
+The trie
+Spelled T-R-I-E, from retrieval, said like "try". The path from the root to a node spells a prefix, and everything below a node starts with that prefix.
+Six queries and their counts:
+Query	Count
+system design	900
+system design interview	700
+sql joins	650
+sorting algorithms	500
+systems programming	400
+stack vs queue	300
+system design, system design interview and systems programming share the path s → y → s → t → e → m, then branch. sql joins, sorting algorithms and stack vs queue branch off right after the first s.
+Key idea: every node stores its own top 5 completions, already sorted. The s node holds system design (900) down to systems programming (400). Stack vs queue (300) is 6th and doesn't make the cut.
+High-level design
+Two paths: one answers keystrokes, one learns what's popular.
+
+text
+Copy
+Serving:  Browser → CDN edge → Load balancer → Suggestion service
+                                    (in-memory trie, top 5 per node)
+Data:     Search service → Kafka (query log) → Batch aggregator
+          → Trie builder → Object storage (snapshots) → load + swap
+Trending: Kafka → Stream processor → Trending list (mixed in)
+Serving path (every keystroke)
+
+1
+Asha's browser sends the prefix.
+2
+A CDN edge close to her answers the most common prefixes from its cache.
+3
+Misses go through a load balancer to the suggestion service.
+4
+Each suggestion server holds the trie in memory: it walks to the prefix node, takes the stored top 5, and replies in about a millisecond.
+Data path (learns what's popular)
+
+1
+When Asha submits a search, the search service logs it.
+2
+Logs flow into Kafka (module 8): durable, nothing lost, many consumers.
+3
+A batch aggregator counts the queries every day, with older days counting less.
+4
+The trie builder turns the counts into a fresh trie with the top 5 at every node and saves it as a snapshot in object storage.
+5
+Suggestion servers download the new snapshot, load it next to the old one, and switch in one step: a blue-green swap.
+6
+For freshness, a stream processor consumes the same Kafka topic, counts the last few minutes, and keeps a small trending list that the suggestion service mixes in.
+Trace: Asha types "sys". The CDN misses, so the request reaches a suggestion server: three steps down the trie, take the top 5, done. She picks system design and searches, and that search becomes one more count in tomorrow's trie.
+
+Deep dive: The trie and the top k
+Naive: walk to the prefix node, visit every node below it, collect every completion and sort by count. Fine for "sys", but below "s" there are millions of queries: far too slow on every keystroke.
+Fix: precompute. Store the top 5 at every node when you build the trie.
+A lookup is now just a walk: s → y → s, 3 steps, then take the list that's already there. That's O(prefix length), no matter how many queries sit below. For "sys": system design, system design interview, systems programming.
+The price is memory: every node carries a list. That's why the estimate jumped from ≈ 2 GB of text to ≈ 50 GB of trie.
+Store references to the queries, not string copies, so the lists stay small.
+Cap prefixes at 50 characters: nobody needs suggestions after that, and it limits the trie's depth.
+Deep dive: Building and updating
+Why not update on every search? Each search touches up to 20 nodes on its path and re-sorts their top 5 lists: 100 M writes a day into a structure read 30,000 times a second. The busiest nodes, like s, would be locked by almost every write. So separate writing from serving.
+
+1
+Aggregate offline: count each query per hour, then roll hours up into days.
+2
+Decay: halve the weight every 7 days.
+3
+Build a brand-new trie from the scores, filling each node's top 5 bottom-up.
+4
+Snapshot: write it as an immutable, versioned snapshot to object storage.
+5
+Load + swap: each server loads the new version next to the old one, then switches with one pointer swap.
+Search made	Weight
+today	× 1
+1 week ago	× ½
+2 weeks ago	× ¼
+3 weeks ago	× ⅛
+Old popularity fades: a topic hot last year slowly sinks even with a huge total, and new interests can rise.
+Lookups never wait and never see a half-built trie.
+Immutable snapshots are easy to copy to every replica and region, and a bad build can roll back to yesterday's version.
+Deep dive: Freshness
+At noon a new course launches, Gen AI for Beginners, and within minutes thousands of students search for it. The daily trie won't know until tomorrow: typing "gen" shows yesterday's list (general aptitude, generics in java, genetic algorithms).
+Add a streaming layer: a stream processor like Flink consumes the query log from Kafka and counts each query in short windows (say the last 15 minutes). Stream processing is module 12.
+A query is trending when its recent rate jumps far above its normal rate: 3,000 searches in 15 minutes, when it's normally 0.
+Trending queries go into a small overlay (a few thousand entries) in Redis, refreshed every minute.
+At query time, the suggestion server merges the baseline top 5 from the trie with any trending matches for the prefix, and boosts the trending ones. "gen" → gen ai for beginners, general aptitude, generics in java, genetic algorithms.
+Counting exactly per distinct query in real time takes a lot of memory. An approximate counter like a Count-Min Sketch uses small, fixed memory and is close enough (built in module 14, Design Top-K Trending).
+Result: trends show up within minutes, while the daily trie stays simple and cheap.
+
+Deep dive: Sharding
+50 GB of trie, plus room to load the next version, is too much for one machine.
+
+Obvious split: by first letter. A prefix always lives entirely on one shard. But letters aren't equal: far more English queries start with s than with x or z. The s shard is huge and hot; the x shard is nearly idle. That's skew, the hot partition problem (module 7).
+Fix: split by measured size and traffic, not the alphabet. Small letters share a shard (u-z); big ones are split (s-sm and sn-sz). Ranges: a-b, c-d, e-h, i-m, n-q, r, s-sm, sn-sz, t, u-z.
+A small shard map records which range lives where: range sharding (module 7, lesson 2). "sys" → the sn-sz shard: one lookup in the map, one hop.
+Each shard has several replicas, all loaded from the same snapshot. The load balancer spreads requests, and a hot shard gets more replicas.
+When sizes drift, the builder recomputes the ranges, and the next snapshot ships with a new shard map.
+Deep dive: Caching
+The fastest request is the one that never reaches you. Three layers (module 5).
+
+Layer 1: the browser. Asha types "syst", then deletes back to "sys". That answer is already cached: no network at all.
+
+Layer 2: the CDN edge. Short prefixes are a tiny set, but very hot.
+
+Prefix length	Prefixes
+1 letter	26
+2 letters	676
+3 letters	17,576
+Total	≈ 18,000
+The first 3 keystrokes of every search land on them: 3 of every 10 requests, ≈ 30%, nearly all answered at the edge.
+Popular longer prefixes like "system des" are cached too. Say the CDN answers 60% overall.
+Layer 3: in each server, or a shared Redis. Hot prefixes and merged trending results.
+
+Requests at peak	Rate
+Before caching	30,000 / s
+Reach your servers (40%)	12,000 / s
+Per server (30 servers = 10 shards × 3 replicas)	≈ 400 / s: easy for an in-memory lookup
+The catch: staleness. With max-age 5 minutes, a new trend can be up to 5 minutes late at the edge. That's within the freshness goal.
+
+Deep dive: Filtering and safety
+Suggestions put words in front of people, so you're responsible for them. Some popular queries are offensive, hateful or unsafe; others leak personal data, like a phone number someone typed many times.
+
+1
+Build-time filter: the builder checks every query against a blocklist; blocked queries never enter the trie.
+2
+Serve-time filter: a rebuild comes once a day, but bad content must be gone within minutes. A small blocklist in memory on every suggestion server, updated within minutes, checked on every response.
+3
+Purge the CDN cache for the affected prefixes, so the edge stops serving the old list.
+Legal takedowns (a court order) take the same path: on the blocklist now, gone from the next build.
+Require a minimum number of distinct users before a query can be suggested. One person searching their own name a thousand times can't push it to everyone.
+Scaling and bottlenecks
+#	Bottleneck	Problem	Fix
+1	Hot prefixes	Single letters get hammered	The CDN absorbs most; hot shards get extra replicas
+2	The rebuild	A 50 GB trie takes time and memory	Drop rare queries below a minimum count; build shards in parallel
+3	Deploying snapshots	Gigabytes per replica, two versions briefly in memory	Roll out a few servers at a time; keep the old version for rollback
+4	Regions	A student in India, a server in the US	Copy each snapshot to every region and serve locally
+5	Keystroke spikes	Exam results day	More replicas from the same snapshot, debouncing and the CDN; if still overloaded, return fewer suggestions, or none. Search keeps working
+Trade-offs
+Decision	Choice	Why	Alternative
+Precompute vs on demand	Stored top 5 lists	Fast lookups; costs memory, and count changes wait for a rebuild	Compute per request: less memory, but millions to scan for short prefixes
+Where prefix search runs	A dedicated trie	Fastest, full control; you build and run it	Database with an index and LIKE 'sys%': a prefix can use the B-tree (unlike a leading wildcard), fine for small sites, overloads at this scale. Search engine (Elasticsearch completion suggester, edge n-grams): ready-made, handles typos, but costs more per keystroke
+Freshness vs cost	Daily build + trending overlay	Trends within minutes; more systems to run	Daily build only: cheap and simple, but a day behind
+Exact vs approximate counts	Exact for the daily batch, approximate sketch for trending	A sketch uses small, fixed memory and is close enough	Exact everywhere: precise, but memory grows with every distinct query
+Follow-up questions
+How would you personalize suggestions? Keep each student's recent searches (a short list per user), blend them with the global top 5 at query time, and boost their own history.
+How do you handle typos like "sytem"? Fuzzy matching: also look up prefixes within one edit (edit distance). Or learn corrections from the logs: people who typed sytem then searched for system.
+What about other languages? Normalize Unicode text, build a trie per language or region, and don't assume spaces split words: some scripts don't use them.
+How would you rank with more signals? Blend click-through rate on each suggestion, recency and region into one score. Later, a learned ranking model (module 21).
+Can suggestions include courses, not just queries? Yes: keep a second trie of course titles and show them in their own section, with an icon, above the query suggestions.

@@ -1,0 +1,164 @@
+Exact answers to "have I seen this?", "how often?" and "how many unique?" are easy to write but expensive to run at scale. Probabilistic data structures give you tiny, fixed memory and answers that are almost always right, with an error you can tune. This lesson covers the three you need: the Bloom filter, the Count-Min Sketch and HyperLogLog.
+
+Key idea
+Trade a little accuracy for a huge saving in memory. A Bloom filter answers is it in the set? (definitely not, or probably yes; ≈ 10 bits per item for 1% false positives, no false negatives). A Count-Min Sketch answers how often? (a fixed grid, read the minimum; it over-counts, never under-counts). HyperLogLog answers how many distinct? (leading zeros across registers; 12 KB, under 1% error, merges with a max).
+
+The hook: three requests, three exact answers that don't scale
+Priya, a backend engineer at allcsvideos.com, gets three requests this week:
+
+Question	The exact way	Memory
+Seen it before? Has this user already seen this recommendation? (Same as: is this username taken? Has this URL been crawled?)	a set of 1 billion URLs × 100 bytes	≈ 100 GB
+How often? Views per course in the last hour	a hash map for 100 million search terms, growing with every new term	≈ 10 GB
+How many unique? Unique visitors per page today	a set of visitor IDs, for every page, every day: one page with 10 million visitors	80 MB, just for today
+What if being 99% right, with 1% of the memory, is good enough?
+
+Level 4, design case studies, starts here. From now on you mostly build full designs, and each module opens with the technique its designs share. Module 14: this lesson, then Design a Web Crawler, Design Top-K Trending and Design an Online Judge.
+
+Intuition: three pictures
+Picture	Behaviour	Structure
+A bouncer with a rough memory for faces	"I've definitely never seen you" or "I've probably seen you". Never wrong about a face he has seen, but a stranger may look familiar	Bloom filter
+A door clicker shared by a few people	may click for someone else: can over-count, but never misses anyone	Count-Min Sketch
+A lottery crowd where everyone draws a random ticket	if the rarest ticket comes up once in 1,000 draws, the crowd probably has ≈ 1,000 people	HyperLogLog
+The Bloom filter
+A Bloom filter is a bit array plus a few hash functions that tells you whether an item is definitely not in a set, or probably in it.
+
+Example: m = 16 bits, all 0, and 3 hash functions. To add an item, hash it 3 times and set those 3 bits to 1.
+
+Add	Hash positions	Bits on after
+alice	1, 6, 11	1, 6, 11
+bob	3, 9, 14	1, 3, 6, 9, 11, 14 (6 of 16)
+The names themselves are not stored. Just bits.
+
+Asking the filter
+To check an item, hash it the same 3 ways and look at those bits.
+
+Query	Positions	Bits	Answer
+dave	2, 6, 9	bit 2 is 0	definitely not in the set: no database call needed
+carol	1, 9, 14	all 1	probably in the set, but carol was never added: those bits were set by alice and bob. A false positive
+The rule: any 0 → definitely not. All 1s → probably yes, so go check the real data.
+No false negatives: bits only ever turn on, so an item you added always finds its bits set.
+Two limits
+You can't delete. Turning off bob's bits could also turn off a bit another item shares. A counting Bloom filter fixes this: each slot holds a small counter (delete = subtract 1 from each), at a few times the memory.
+You can't list what's inside. The names are gone; only bits remain.
+How big should it be?
+The false-positive rate depends on bits per item and the number of hash functions. With m bits, n items and k hash functions:
+
+False-positive rate: p ≈ (1 − e^(−kn/m))^k
+Best k = (m / n) × ln 2
+Target false-positive rate	Bits per item	Hash functions
+1%	≈ 10 (more exactly 9.6)	k = 7
+0.1%	≈ 14.4	-
+Every extra 4.8 bits per item cuts false positives 10 ×.
+
+Back to 1 billion URLs: 9.6 bits each = 9.6 billion bits ≈ 1.2 GB, vs 100 GB for the exact set. More than 80 × smaller, for a 1% chance of one wasted lookup.
+
+Where Bloom filters earn their keep
+Skipping disk reads: each SSTable in an LSM tree (module 6) has a Bloom filter, so a read skips every file that definitely doesn't hold the key (filter: no → skip it; maybe → read it). Cassandra, HBase, RocksDB and Bigtable do this, as did the key-value store in module 10; the cache in module 5 used one to stop lookups for keys that don't exist.
+Web crawler: have we already crawled this URL? Billions of URLs, one small filter (next video).
+Recommendations: has this user already seen this item? One small filter per user.
+Safe browsing: earlier versions of Chrome kept a Bloom filter of known malicious URLs on your computer, and only asked Google's servers when it said maybe.
+CDN caching: Akamai has described using a Bloom filter to cache an object only on its second request, so one-hit wonders never fill the disk.
+The Count-Min Sketch
+Exact counts need one counter per distinct item, and the number of items keeps growing. A Count-Min Sketch is a small grid of counters, d rows by w columns, with one hash function per row, that estimates how often each item appears. Its memory is fixed, set up front.
+
+Add(item, count): hash the item once per row, and add the count to that cell in every row. Example grid: 4 rows × 10 columns.
+
+Item	Count	Columns (rows 0-3)
+System Design	5	2, 7, 0, 5
+Kafka	2	6, 3, 8, 5
+Python	1	2, 1, 4, 9
+Collisions: in row 3, Kafka shares column 5 with System Design (5 + 2 = 7). In row 0, Python shares column 2 with System Design (5 + 1 = 6). The grid after all three:
+
+Row	c0	c1	c2	c3	c4	c5	c6	c7	c8	c9
+0	0	0	6	0	0	0	2	0	0	0
+1	0	1	0	2	0	0	0	5	0	0
+2	5	0	0	0	1	0	0	0	2	0
+3	0	0	0	0	0	7	0	0	0	1
+Reading a count
+Query(item): hash it the same way and look at its cell in every row.
+
+Query	Cells	Minimum	Truth
+Kafka	2, 2, 2, 7 (the 7 includes System Design's views)	2	2: correct
+Go (nobody watched)	6, 5, 2, 7	2	0: an over-count
+Collisions can only add to a cell, never subtract. So every cell is at least the true count, and the smallest is the best guess. That's the min in Count-Min.
+A Count-Min Sketch can over-count, but never under-counts.
+Sizing and error
+Width w sets the error size: ε ≈ e / w × the total count.
+Depth d sets the confidence: the chance of a bigger error is δ ≈ e^(−d).
+d = 5 rows, w = 2,000 counters → 40 KB: within about 0.14% of the total views, more than 99% of the time.
+The memory is fixed: a thousand courses or a billion search terms, the same 40 KB.
+Heavy hitters: sketch + heap
+A sketch gives counts but not which items are biggest: it doesn't store names. For the top K, pair it with a min-heap of size K (root = the smallest).
+
+Example: K = 3, heap holds System Design 12, Kafka 7, Python 4. For each view event:
+
+1
+Update the sketch.
+2
+Read that item's estimate.
+3
+Already in the heap → update its count. Heap not full → add it. Estimate beats the smallest in the heap → swap it in.
+Docker's estimate reaches 9. The smallest in the heap is Python at 4, so Docker goes in, Python goes out, and Kafka (7) is the new root.
+
+Memory: one sketch + the top K names. That's how you find heavy hitters, the most frequent items in a stream.
+Run it per window (the tumbling windows from module 12) and you get "trending right now": Top-K Trending, problem 2 of this module.
+Other uses: trending searches for typeahead (module 9), the heaviest talkers in network traffic, and roughly spotting abusive API keys for the rate limiter (module 11).
+HyperLogLog: counting distinct
+"How many unique visitors today?" is counting distinct items, also called cardinality.
+
+Hash each visitor's ID to a random-looking string of bits. The same visitor always gives the same string.
+How rare is it? Half of all hashes start with 1, a quarter with 01, and only 1 in 1,024 with 10 zeros.
+Remember one number: the longest run of leading zeros you've seen. If it's 10, you've probably seen about 2¹⁰ ≈ 1,000 distinct visitors.
+Duplicates don't matter: Asha visiting 50 times gives the same hash 50 times and changes nothing.
+But one number is noisy: one lucky hash with 20 zeros and you'd guess a million.
+Many registers
+HyperLogLog fixes the noise with buckets. The first bits of the hash pick a bucket, called a register; the rest give the leading zeros; each register keeps the maximum it has seen. Here, 2 bits pick one of 4 registers.
+
+Visitor	Hash	Register	Leading zeros	Registers after (0, 1, 2, 3)
+Asha	01 0010110101	1	2	0, 2, 0, 0
+Lukas	11 1011000110	3	0	0, 2, 0, 0
+Priya	01 0000110010	1	4 (beats 2)	0, 4, 0, 0
+Rahul	00 0001011100	0	3	3, 4, 0, 0
+Meera	10 0100101101	2	1	3, 4, 1, 0
+Asha again	01 0010110101	1	2 (< 4)	no change
+Estimate: combine all registers with a harmonic mean (it stops one lucky register from dominating), then scale up.
+Standard error ≈ 1.04 / √m, where m is the number of registers.
+Redis uses 16,384 registers: about 0.81% standard error, in at most 12 KB per key, for any number of visitors.
+Sketches merge
+To combine two HyperLogLogs, take the max of each register. The result is exactly the sketch you'd get from both streams together.
+
+r0	r1	r2	r3
+sketch A	3	4	1	0
+sketch B	2	5	1	2
+A ∪ B (max)	3	5	1	2
+Per hour → per day: keep one HyperLogLog per hour and merge 24 of them for the day's unique visitors. Nobody is counted twice.
+Per shard → global: keep one per shard (module 7) and merge them for a global count, without moving a single visitor ID.
+The catch: intersections (visitors who came on both days) aren't directly supported, and estimates for them are much less accurate.
+Uses: unique visitors per page per day, distinct search queries, unique IP addresses.
+Built in: Redis has PFADD and PFCOUNT (Code tab). BigQuery, Presto and many other databases offer approximate distinct counts.
+The three, side by side
+Bloom filter	Count-Min Sketch	HyperLogLog
+Question	is it in the set?	how often?	how many distinct?
+Error	false positives only	over-counts only	± about 1%
+Memory	≈ 10 bits per item	fixed grid of counters	fixed ≈ 12 KB
+Deletes	counting variant only	only by subtracting exactly what you added	no
+Merge	OR the bits	add the grids	max of each register
+Typical use	seen URLs, skip disk reads	heavy hitters, trending	unique visitors
+All three merge only if they share the same size and the same hash functions.
+
+When not to use them
+Money: a balance or a payment can't be "about right".
+Permissions: "probably allowed" is not allowed.
+Anything that needs an exact answer, like billing or stock levels.
+Small data: 10,000 usernames fit in a plain set in well under a megabyte. Keep it exact.
+The trade-off: a little accuracy for a lot of memory and speed. The error is tunable (more memory → less error), and you can't get the items back out: a sketch answers its one question, and nothing else.
+
+In the real world
+Where	What
+Cassandra, HBase, RocksDB, Bigtable	Bloom filters to skip disk reads
+Redis	HyperLogLog built in; Bloom filters and Count-Min Sketch in the RedisBloom module, part of Redis Stack
+Streaming systems	Count-Min Sketch for heavy hitters in traffic, clicks and searches
+Analytics	approximate distinct counts built on HyperLogLog in BigQuery, Presto and others
+Later in this module	the web crawler uses a Bloom filter; Top-K Trending uses a Count-Min Sketch
+Tip
+Say it like this: to check whether you've seen a URL among billions, use a Bloom filter at about 10 bits per URL for a 1% false-positive rate. To find trending courses, keep a Count-Min Sketch plus a top-K heap per window. For daily unique visitors, store a HyperLogLog per page: 12 KB each, about 1% error, mergeable across shards.

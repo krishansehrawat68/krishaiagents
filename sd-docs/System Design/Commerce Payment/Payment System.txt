@@ -1,0 +1,234 @@
+Design a payment system: the black box from BookMyShow, opened up. At 9 PM Asha buys a System Design course on allcsvideos.com for ₹499, approves it by UPI in her bank app, and seconds later she's enrolled with a receipt. Behind that tap, money moved between her bank, a payment provider and you. With the example 20% fee, ₹99.80 is yours and ₹399.20 belongs to Meera, the instructor, paid at month end. Now the network drops right after the charge and the app retries: did you charge her twice? Or the bank says yes but the message never arrives: is she enrolled?
+
+Key idea
+Modest traffic, zero tolerance for mistakes. Three ideas: idempotency everywhere (the same key gives the same result; after a timeout, ask the PSP, never blindly charge again). The ledger is the truth: double-entry, integer paise, immutable, refunds as new entries. Trust, but verify: signed, deduped webhooks, a strict state machine, and reconciliation every day.
+
+Requirements
+Scope questions
+Question	Answer	What it tells you
+Do you build card processing yourself?	No: integrate PSPs (payment service providers) like Stripe, Razorpay or Adyen. They talk to card networks, banks and UPI. No raw card numbers stored	integrate · don't build
+Which flows are in scope?	Pay-ins (card, UPI, wallet), refunds, monthly payouts to instructors minus the fee, receipts, and Lukas in Frankfurt pays in euros	five money flows
+What scale?	≈ 1 M payments / day, peaks ≈ 100 / s	modest load
+How consistent?	Never charge twice, never lose money, every rupee accounted for	correctness first
+How fast?	A few seconds is fine; some need an extra step like a one-time password	async is fine
+How do you know the books are right?	Reconcile with every provider, every day	daily reconciliation
+Functional
+Create a payment for a purchase, and charge it through a PSP (card, UPI, wallet).
+Handle the result, which often arrives later as a webhook.
+Refunds (full or partial) and monthly payouts to instructors.
+Ledger: record every movement of money. Reconcile every day. Receipts emailed to the buyer.
+Money flow	Direction	Amount
+Pay-in	Asha → you	₹499
+Refund	you → Asha	all or part
+Your fee	you keep	20%
+Payout	you → Meera	monthly
+Non-functional
+Correctness: exactly-once effects. For money, consistency over availability (CP, module 10).
+Durability: once you say paid, you never lose it: RPO ≈ 0 (module 11).
+Auditability: every change recorded and explainable, years later.
+Security and compliance: keep card data out of your systems to shrink your PCI DSS scope.
+Availability: degrade gracefully; if one provider is down, route to another.
+Idempotency everywhere: any call that moves money can be repeated safely.
+Estimation
+Quantity	How	Result
+Payments	1 M ÷ 86,400 s	≈ 12 / s
+Peak	≈ 12 × 10	≈ 120 / s, still small
+Ledger entries	1 M × ~5 per payment (with fees)	5 M / day
+Per year	5 M × 365	≈ 1.8 B rows
+Storage	5 M × 200 B	1 GB / day ≈ 365 GB / year
+Webhooks	1 M × 2 events	2 M / day, ≈ 230 / s at peak
+Payouts	100,000 instructors	monthly, all on one day
+This fits one well-run SQL cluster, partitioned by time. The hard part isn't scale: it's never getting a single number wrong.
+
+API
+Method	Endpoint	Purpose
+POST	/v1/payments	Checkout creates a payment: amount 49,900 (paise), currency INR, a purchase reference, plus an Idempotency-Key header. Returns a payment ID and status (requires action or processing)
+POST	/v1/webhooks/psp	The PSP calls you later, signed, so you know it's really them
+GET	/v1/payments/{id}	Current status: how Asha's app checks
+POST	/v1/refunds	{ paymentId, amount }, with its own idempotency key
+Same key → same payment. Send the key twice and you get the same payment back.
+Asha confirms on the PSP's hosted page or SDK. Her card number goes straight to the PSP and never touches your servers; you get back a token instead (tokenization, module 13).
+Payouts aren't a public endpoint. They run as an internal monthly batch job.
+Data model
+Money needs ACID transactions, so everything lives in one relational database.
+
+payments
+Column	Notes
+payment_id	key
+order_ref	the purchase
+amount_minor, currency	integer minor units + currency code
+status	the state machine
+psp, psp_reference	which provider, and its own reference
+idempotency_key	UNIQUE: a duplicate insert simply fails
+created_at	
+payment_events and ledger_entries
+Table	Columns	Notes
+payment_events	event_id, payment_id, from → to, psp_event_id	append-only: every state change and every webhook received
+ledger_entries	entry_id, txn_id, account_id, debit / credit, amount_minor, currency, timestamp	double-entry (lesson 1): insert only, debits = credits
+Accounts
+Account	Meaning
+PSP clearing	owed to you by the PSP
+Meera · payable	owed to her
+Platform revenue	your fee
+PSP fees	an expense
+Plus two more tables: payouts and reconciliation_reports. The rule: nothing is updated in place except a payment's status, and every status change is logged.
+
+High-level design
+Component	Role
+Checkout	the course purchase
+Payment svc + Payments DB	intents, states, payments and events
+Risk check	fraud rules, before every charge
+PSP router	adapters, failover between providers
+Webhooks handler	verify, dedupe
+Ledger svc + Ledger DB	double-entry; ACID with a sync replica
+Kafka (outbox relay) → Enrollment	access + receipt
+Payouts, Reconcile	monthly batch; daily vs the PSP
+text
+Copy
+Asha's app → Checkout → Payment svc ─┬→ Payments DB
+                                     └→ Risk check → PSP router
+PSP router → PSP ↔ Banks · cards · UPI
+PSP → Webhooks (verify, dedupe) → Payment svc → Ledger svc
+Ledger DB (entries + outbox) → Kafka → Enrollment (access, receipt)
+Payouts (monthly) · Reconcile (daily vs PSP)
+Asha's ₹499, end to end
+
+1
+Checkout sends POST /v1/payments. The payment service checks the idempotency key (7f3a…: new) and saves the payment as CREATED.
+2
+A risk check looks for fraud (low risk, approved). The PSP router picks a provider (PSP A).
+3
+The PSP talks to the card networks, banks and UPI: outside your system.
+4
+Asha approves in her bank app. Seconds later the PSP sends a webhook: payment.succeeded.
+5
+The webhook handler checks the signature, drops duplicates and passes it on. The payment service marks the payment SUCCEEDED.
+6
+The ledger service writes the entries in one ACID transaction: 49,900 paise in, split between Meera and you.
+7
+In the same transaction it writes an outbox row; a relay publishes it to Kafka (module 8).
+8
+Consumers give Asha access to the course and email her receipt.
+9
+Two batch jobs complete the picture: payouts pay Meera monthly; reconciliation checks the ledger against the PSP daily.
+Deep dive: The payment state machine
+text
+Copy
+CREATED → PROCESSING ─┬→ SUCCEEDED ─┬→ REFUNDED
+                      │             └→ PARTIALLY_REFUNDED
+                      ├→ FAILED
+                      └↔ REQUIRES_ACTION (3-D Secure · OTP)
+A payment starts CREATED, becomes PROCESSING when sent to the PSP, and ends SUCCEEDED or FAILED.
+If the bank wants more (3-D Secure, a one-time password), it waits in REQUIRES_ACTION until Asha completes it.
+After success, a refund moves it to REFUNDED or PARTIALLY_REFUNDED.
+Only these arrows are allowed. Each update is a conditional update (lesson 1): set SUCCEEDED only where it's still PROCESSING (SQL in the Code tab). 0 rows → not an allowed arrow.
+Why it matters: webhooks arrive out of order. ① succeeded arrives first, ② an older processing event arrives late. The late event would move the payment backwards, so you log it and ignore it.
+Every transition is appended to payment events, so you can rebuild the full history of any payment.
+Deep dive: Idempotency and exactly-once effects
+1
+Rahul taps Pay. His app generates an idempotency key once for this purchase (k_7f3a) and sends it.
+2
+The payment service inserts it under a UNIQUE constraint. The first insert wins.
+3
+His network is flaky, so the app sends the same request again with the same key.
+4
+This insert fails on the unique key, so you return the stored result (pay_82): the same payment, not a second one.
+5
+You pass your own key to the PSP too (Stripe, for example, accepts an Idempotency-Key header), so the provider charges only once.
+The nasty case: you call the PSP, the charge goes through, then your connection times out. You don't know the outcome. Retrying with a new key (k_99b0) could charge Rahul twice (the danger from module 11).
+
+Never blindly retry with a new key. Instead: retry with the same key, ask the PSP for the payment's status, or wait for its webhook.
+Delivery is at least once, but the effect happens exactly once: idempotency keys plus deduplication (module 8).
+Watch out
+A timeout on a charge means "unknown", not "failed". Treating it as failed and charging again with a fresh key is how customers get charged twice.
+
+Deep dive: Webhooks and asynchronous confirmation
+Many payments don't finish while Asha waits: a UPI or bank approval can take seconds or minutes, so the PSP tells you later.
+
+text
+Copy
+PSP → Handler (POST /v1/webhooks/psp) → Queue (durable)
+    → Workers (process later) → Payment svc (state machine)
+1
+Verify: the PSP signs each webhook with an HMAC using a shared secret. Recompute HMAC-SHA256(secret, raw body), compare it with the signature header, and reject a bad signature.
+2
+Dedupe: every event has an ID (evt_5Kq). Already seen? Skip it.
+3
+Acknowledge fast: store the event, put it on a queue, return 200 OK right away. Workers process it after. If you're slow, the PSP times out and sends it again (delivery is at least once).
+A webhook that never arrives: a poller asks the PSP about any payment stuck in PROCESSING for more than a few minutes.
+Webhooks first, polling as the safety net.
+Deep dive: The double-entry ledger in practice
+Asha's payment succeeds: one transaction, three entries, integer paise.
+
+Transaction	Account	Debit	Credit
+Payment	PSP clearing (the PSP owes you)	49,900	
+Meera's payable (her 80%)		39,920
+Platform revenue (your 20%)		9,980
+PSP fee (2%)	PSP fees	998	
+PSP clearing		998
+Refund (a week later)	Meera's payable	39,920	
+Platform revenue	9,980	
+PSP clearing		49,900
+It balances: debits 49,900; credits 39,920 + 9,980 = 49,900.
+The PSP actually sends you 49,900 − 998 = 48,902 paise. Remember that number.
+The refund never edits or deletes: it's a new transaction with the entries reversed.
+Balances are derived: the sum of an account's entries. Meera's payable is back to 0. Entries are immutable, so the history always explains the balance.
+Deep dive: Reconciliation
+Every day each PSP sends a settlement file: every payment, refund and fee it processed, and what it paid you. A nightly batch job (module 12) matches each line to your ledger by psp_reference and amount.
+
+PSP file	Your ledger	Result
+pi_81 · Asha · 49,900	pi_81 · 49,900	matched
+pi_82 · Rahul · 49,900	pi_82 · 49,900	matched
+pi_83 · 49,900	-	missing in your ledger (maybe a lost webhook)
+-	pi_84 · 49,900	missing at the PSP
+pi_85 · 49,900	pi_85 · 4,990	amount mismatch
+Every mismatch raises an alert and lands in a review queue. Priya, in finance, investigates and fixes it with new correcting entries, never edits.
+Reconciliation is how you prove the books are right, every single day.
+Deep dive: Paying the instructors
+On the 1st of each month, a batch job sums each instructor's payable entries. Meera sold 250 courses in October: 250 × 39,920 = 9,980,000 paise = ₹99,800.
+Before her first payout, Meera passes KYC: you verify who she is and her bank account.
+The payout service calls the PSP's payout API (or sends a direct bank transfer) with one idempotency key per instructor, per month (e.g. payout · meera · October).
+Ledger: debit Meera's payable, credit payout clearing, 9,980,000 each.
+Payouts can fail. A wrong account number bounces the money back: reverse the entries (owed to her again), hold her payouts, and ask her to fix her details.
+100,000 payouts on one day? Spread them over hours and respect the provider's rate limits.
+Deep dive: More than one currency
+Lukas in Frankfurt buys a course priced at €6.00.
+
+Every amount is stored with its currency: { amount: 600, currency: "EUR" }. Never just a number.
+Convert once, at charge time, and record the rate: say 90.00 INR per EUR, so 600 cents becomes 54,000 paise.
+Never add euros and rupees in one sum. Balances are kept per currency.
+Minor units differ:
+Currency	Decimals	Example	Stored as
+INR · rupee	2	₹499.00	49,900
+EUR · euro	2	€6.00	600
+JPY · Japanese yen	0	¥500	500
+Look up each currency's exponent. Never assume 100.
+
+Deep dive: Reliability, security and compliance
+Failover: if PSP A (e.g. Stripe) starts failing or timing out, a circuit breaker opens (module 11) and the router sends new payments to PSP B (e.g. Razorpay).
+A payment already sent to PSP A stays with A. Never send the same payment to two providers.
+Ledger durability: one primary (ACID, one writer) with synchronous replication. A committed entry is already on two machines, so RPO ≈ 0.
+Card data goes straight to the PSP through hosted fields; your servers see tokens only. That keeps most of your system out of PCI DSS scope.
+Encryption at rest and in transit, with keys in a KMS (module 13).
+Audit log of every action, and least privilege: each service gets only the access it needs.
+Fraud checks before every charge: velocity rules first (like too many cards from one device); ML models come in module 21.
+Scaling and bottlenecks
+Bottleneck	Problem	Fix
+PSP latency and outages	A slow or failing provider	Timeouts, same-key retries, failover to a second provider
+Hot accounts	Every payment hits platform revenue: one balance row updated a million times a day becomes a queue	Derive the balance from entries, or split into sub-accounts and add them up
+Ledger growth	Rows pile up, year after year	Partition entries by month, archive old partitions
+Reconciliation volume	Millions of lines a day	Split the job by provider and day, run in parallel
+Payout day	Every instructor, the same day	Spread over hours, respect rate limits
+Webhook storms	Thousands resent after an outage	The queue absorbs them; workers drain it
+Trade-offs
+Decision	Choice	Why	Alternative
+Wait for the result or confirm later?	Both: wait a few seconds, then rely on webhooks	UPI and bank approvals finish later	Wait only: simple for the user, but misses slow methods. Webhooks only: more moving parts
+One PSP or several?	Several	Failover and better rates	One: simpler, but a single point of failure
+Store balances or derive them?	A cached balance, updated in the same transaction, checked against entries	Fast reads that can't silently drift	Stored only: fast but can drift. Derived only: always right, slower to read
+Marketplace payouts: build or buy?	Depends on control needed	Building gives full control, but more work	Buy (Stripe Connect, Razorpay Route): less to build, less control, lock-in
+Follow-up questions
+How would you add subscriptions? Save a payment method token, run a renewal job, and retry failed renewals a few times. Each renewal is a new payment with its own key.
+What about chargebacks? The buyer disputes a charge with their bank; a webhook opens a dispute. Submit evidence, and record any loss as new ledger entries.
+Wallets or store credit? Just another ledger account per user, spent with the same double-entry rules.
+Tax and GST invoices? Compute the tax at purchase time, store it with the payment, and issue an invoice with a sequential number.
+Smarter fraud detection? Rules first, then ML scores using device, location and history (module 21).

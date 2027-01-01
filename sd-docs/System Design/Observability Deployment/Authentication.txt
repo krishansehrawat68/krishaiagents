@@ -1,0 +1,17 @@
+Authentication = who you are; authorization = what you may do. 401 means unauthenticated, 403 means known but not allowed.
+Passwords: never plain text, never MD5 or SHA-256. Use bcrypt or Argon2: salted per user, ≈ 100 ms per guess. Add MFA (TOTP every 30 s, or passkeys via WebAuthn) and rate-limit logins per account and per IP.
+Sessions: random ID in Redis, sent in an HttpOnly, Secure, SameSite cookie (plus a CSRF token). Instant revocation, but a lookup per request.
+JWT: header.payload.signature, base64url, signed not encrypted. Verified locally with the public key; keep it small, no secrets inside.
+Revocation fix: 15-minute access token + 30-day refresh token in Redis, rotated on every use; reuse of an old one revokes the family. Deny-list for emergencies. Keep tokens out of localStorage.
+RBAC can't say whose course it is; ABAC checks course.owner_id == user.id (7 ≠ 12 → 403); ReBAC follows relationships (Google Zanzibar).
+Enforce on the server, every request, at the resource level (BOLA is #1 on the OWASP API Security Top 10). Gateway: coarse; service: fine-grained; policy engines like Open Policy Agent.
+OAuth 2.0 = delegated authorization: code flow + PKCE, narrow scopes (read:progress); client credentials for services; implicit flow is deprecated. OIDC adds the ID token. SSO (SAML or OIDC) gives central deprovisioning.
+Note
+Up next: security - encryption, secrets, and protection against DDoS attacks.
+
+Interview questions
+How do you log someone out everywhere? Delete their refresh tokens (and sessions) in Redis, as you do when Asha changes her password; access tokens die within 15 minutes. For an urgent case, add the token IDs to the gateway's deny-list until they expire.
+Why can't you just use one long-lived JWT? Nothing is looked up, so there is nothing to delete: a stolen 30-day JWT works for 30 days. Use a 15-minute access token and a revocable, rotating 30-day refresh token instead.
+What does PKCE protect against? A stolen authorization code. The app sends the hash of a secret (the code challenge) at the start, and must present the secret (the code verifier) to exchange the code, so a code alone is useless.
+Is OAuth 2.0 authentication? No. OAuth is delegated authorization: the access token says what the app may do. OpenID Connect adds an ID token, a JWT saying who logged in, which is what Sign in with Google uses.
+Rahul changed 41 to 42 in the URL and edited Meera's course. What went wrong and how do you fix it? Broken object level authorization: the server checked his login and role but never the owner. Check on the server, on every request, that course.owner_id == user.id, and return 403 when it doesn't match.

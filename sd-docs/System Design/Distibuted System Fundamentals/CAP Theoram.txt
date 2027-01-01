@@ -1,0 +1,132 @@
+The CAP theorem says that when the network between your copies breaks, you must choose: answer from a copy that may be stale, or refuse until the copies can agree. PACELC extends it to the normal case, where keeping copies in sync costs latency. This lesson opens Level 3, Distributed Systems: Level 2 gave you the building blocks, and now you study what happens when the machines running them disagree.
+
+Key idea
+During a network partition, a distributed system must choose consistency or availability. Partitions aren't optional, so the real choice is CP or AP, and you make it per piece of data, not for the whole system. PACELC adds: else, in normal operation, choose latency or consistency.
+
+The hook: the last seat
+allcsvideos.com runs in two regions, Mumbai and Frankfurt, each with its own copy of the data (the replication lesson). A round trip between them takes about 150 ms, and every change replicates across.
+The October cohort of the system design class has 1 seat left. Both copies say 1.
+A ship's anchor cuts the undersea cable. Both data centers and both servers are fine; they just can't hear each other.
+In Mumbai, Asha buys the last seat. Mumbai's copy now says 0.
+A second later in Frankfurt, Lukas asks: is there a seat left? Frankfurt's copy still says 1, and it can't ask Mumbai.
+Frankfurt can answer with what it has (maybe stale, maybe selling the seat twice) or refuse to answer until it can talk to Mumbai. There is no third option. That choice is the CAP theorem.
+
+Intuition: two bank branches
+Step	What happens
+Setup	Two branches in two towns share one ledger, synced over a phone line. Your family account holds ₹1,000
+Partition	The phone line goes dead
+Write	You withdraw ₹1,000 at branch one. It writes it down but can't tell branch two
+Read	Your brother asks branch two for ₹1,000 from the same account
+Option 1: keep serving	It pays out. The bank has paid ₹2,000 from a ₹1,000 account
+Option 2: close the counter	"Sorry, we can't check your balance until the line is fixed"
+Keep serving and risk wrong balances, or stay correct and turn customers away: exactly Frankfurt's choice.
+
+The three properties
+The everyday meanings mislead, so define them carefully.
+
+C: Consistency
+Every read sees the most recent write, as if there were only a single copy of the data. The formal name is linearizability.
+Example: once Asha's purchase succeeds, nobody anywhere can still see 1 seat left.
+Not the C in ACID. ACID consistency (module 6) means a transaction keeps data valid, like no negative balances. CAP consistency is about copies agreeing. Same letter, different idea.
+A: Availability
+Every request to a node that hasn't failed gets a non-error response. Not a timeout, not an error page: a real answer, even if it isn't the latest one.
+Not uptime from module 2. Four nines (99.99%) is a percentage over a year; CAP availability is yes or no, for every request during a partition.
+P: Partition tolerance
+The system keeps working even when messages between nodes are lost or delayed.
+A partition is any break in communication: a cut cable, a failed switch, a bad firewall rule, or a delay so long the other side gives up.
+The theorem
+Eric Brewer proposed it in 2000; Seth Gilbert and Nancy Lynch proved it in 2002.
+
+When a network partition happens, a distributed system must choose between consistency and availability.
+
+Why: the cable is cut, and Lukas's request arrives in Frankfurt.
+
+Frankfurt answers from its own copy (1 seat left) → available, not consistent.
+Frankfurt checks with Mumbai first → it can't, so it waits or returns an error → consistent, not available.
+Every possible behavior falls into one of those two boxes. That's the heart of the proof.
+
+Why "pick any 2 of 3" is misleading
+Can you just avoid partitions? Not in a real network: cables get cut, switches fail, machines pause. Given enough time, partitions will happen.
+So you don't get to drop P. The real choice is what to do during a partition: CP or AP.
+A "CA system" only exists if the network never splits, which in practice means a single machine. With two machines and a network, P isn't optional.
+Both choices, played out
+A normal day: Asha's purchase goes to Mumbai and replicates to Frankfurt. Both copies say 0. Now rewind to 1 seat and cut the cable.
+
+CP: refuse rather than be wrong
+1
+The seat count has a single leader, in Mumbai. Asha reached the leader, so her purchase works.
+2
+Lukas asks Frankfurt. It can't reach the leader, so it refuses: error, try again later.
+3
+No stale answer, no double sale. The cost: Frankfurt users see errors, or wait, until the cable is repaired.
+AP: answer from your own copy
+1
+Each region keeps answering from its own copy. Lukas sees 1 seat left and buys it in Frankfurt.
+2
+Both purchases succeed. Both students are happy, for now.
+3
+When the cable is fixed, the regions swap changes and find a conflict: 2 enrollments for 1 seat.
+4
+Someone resolves it: last write wins, a merge rule, or a person (the conflict handling from the replication lesson).
+For a seat, that may mean an apology and a refund. For a like count, merging is easy: add both likes.
+
+Who leans where
+These labels describe default behavior, not absolute rules.
+
+Leaning CP	Why	Leaning AP	Why
+ZooKeeper, etcd	consensus: a node that can't reach a majority stops accepting writes	Cassandra	leaderless, by default: any replica accepts a write, reconcile later
+HBase	single server per region of data	DynamoDB-style stores	leaderless, by default
+Relational DB	single leader with synchronous failover	DNS	cached answers
+Caches and CDNs	serve a maybe-old copy instead of failing
+Tunable systems let you choose per request:
+
+Cassandra: pick a consistency level per query, like ONE or QUORUM.
+DynamoDB: reads are eventually consistent by default, but you can ask for a strongly consistent read.
+How those knobs work is lesson 3 of this module: quorums.
+Choosing per piece of data
+Ask one question: for this data, what's worse - a wrong answer, or no answer?
+
+CP (a wrong answer is worse)	Why	AP (no answer is worse)	Why
+Seat inventory	overselling is worse than a short error	View counts and likes	a little behind hurts nobody
+Payments and wallet balances	money is never spent twice	Home feed and recommendations	stale beats an error page
+Unique usernames	one name, one student	Shopping cart adds	always accept, merge carts later (Amazon's Dynamo paper)
+Distributed locks	two holders is a bug	Who's online	presence can be a few seconds off
+One app, both choices. The choice belongs to each piece of data, not to the whole system.
+
+PACELC
+CAP only talks about partitions, but most of the time the network is fine. Daniel Abadi proposed the extension in 2010. Read it like a sentence:
+
+If Partition (P), choose Availability (A) or Consistency (C).
+Else (E), in normal operation, choose Latency (L) or Consistency (C).
+Why a choice when nothing is broken? Keeping copies in sync takes time.
+
+If Asha's purchase must reach Frankfurt before Mumbai replies, every purchase pays a round trip: ≈ 150 ms. That's synchronous replication: consistent, but slow.
+Reply first and replicate later: fast, but Frankfurt can be briefly stale.
+So even with no partition, you trade latency against consistency.
+
+The PACELC grid
+Systems as they're often classified:
+
+Else: Latency (EL)	Else: Consistency (EC)
+Partition: Availability (PA)	PA/EL: Cassandra, DynamoDB by default. Available during a partition, fast the rest of the time	PA/EC: MongoDB is often described this way, though it depends a lot on configuration
+Partition: Consistency (PC)	PC/EL: rare. Yahoo's PNUTS is the classic example	PC/EC: a traditional relational DB with synchronous replication; ZooKeeper, etcd. Always consistent, and they pay in latency
+Tunable systems move around the grid, request by request.
+
+Five misconceptions
+Myth	Reality
+CAP means pick any two	Partitions aren't optional. You choose C or A, and only while a partition lasts
+My system is CA	Only one machine never partitions. Two regions over a network can't be CA
+AP means no consistency, ever	AP systems are usually eventually consistent: copies converge once the partition heals
+CAP is about the whole system	It's a choice per operation and per piece of data: seats CP, likes AP
+CAP consistency = ACID consistency	ACID's C keeps data valid inside one database. CAP's C keeps copies agreeing
+Trade-offs: CP vs AP
+User experience: with CP, users see errors and spinners during a partition. With AP, they see answers that may be stale.
+Business cost: what does one anomaly cost? An oversold seat costs a refund and an apology; a stale like count costs nothing.
+Complexity: AP pushes work into conflict resolution (versions, merge rules, repair). CP pushes it into failover and leader election.
+Latency: strong consistency across regions (sync) adds a round trip, ≈ 150 ms, to every write; async is fast but briefly stale. Many apps can't afford that on every click.
+In the real world
+Banks and payments: CP for balances. They'd rather decline a payment than allow an overdraft they can't see.
+Feeds and counters: AP for likes and views. They converge seconds later, and nobody notices.
+Google Spanner: strong consistency worldwide, kept fast with tightly synchronized clocks backed by GPS and atomic clocks. During a partition it still chooses consistency: it's CP, just very rarely partitioned.
+DynamoDB global tables: by default, AP: asynchronous replication across regions, conflicts settled with last writer wins.
+Your platform: seat inventory lives in one leader region (CP); likes, views and recommendations are AP, served from every region.

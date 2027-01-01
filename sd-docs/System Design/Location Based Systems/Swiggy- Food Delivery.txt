@@ -1,0 +1,232 @@
+Design food delivery like Swiggy or Zomato (Uber Eats and DoorDash worldwide). At 8 PM in Mumbai, Asha orders a chicken biryani from Meera's Kitchen, 3 km away, pays ₹250 and is promised it in 35 minutes. Meera accepts with a 15-minute prep time, Rahul (a partner on a motorbike 2 km away) reaches the counter just as it's packed, and the doorbell rings 32 minutes after she paid. Three sides, one food order, and at dinner the whole city does it at once. This problem uses all of module 18: geohash cells, Yelp's nearby search and Uber's dispatch.
+
+Key idea
+A food order is a state machine across three sides (customer, restaurant, partner): each side moves only its own steps, and every transition is an event sent through the outbox. Place it with a saga: idempotency key → authorize → wait for the accept → capture, compensating with a void or a refund. Dispatch around the kitchen: partners near the restaurant, timed to the prep, batched when it's cheap, and claimed atomically.
+
+Requirements
+Scope questions
+Question	Answer	What it tells you
+Which features?	Browse, menu, cart, pay, track, rate. The restaurant accepts and cooks; a partner picks up and delivers	customer · restaurant · partner
+What scale?	~3 M food orders / day, one country; peaks ≈ 5 × average	a dinner rush to plan for
+How far do you deliver?	≈ 5-7 km from the restaurant	a delivery zone per restaurant
+What arrival time do you promise?	30-40 min	arrival = prep + travel
+How many delivery partners?	≈ 300,000 active at the dinner peak	partners · the scarce resource
+Cancellations and refunds?	Yes: restaurants can reject, customers cancel early, refunds are automatic	a saga with compensations
+Several restaurants per order?	No, one restaurant per order	one pickup per food order
+So: three sides to coordinate, a dinner rush, and money that must never be wrong.
+
+Functional
+Discovery and search: restaurants that can deliver to you, and dishes by name.
+Menus with prices and live stock; a cart and checkout with payment.
+Order lifecycle: the restaurant accepts and prepares; every step sends a notification.
+Partner assignment (near the restaurant), live tracking, and ratings (food and delivery).
+Non-functional
+Fast browsing: restaurant lists and menus < 200 ms.
+Highly available, above all at dinner: exactly when you can't go down.
+Correct where money and state are involved: never charge twice, never lose a food order.
+Real-time tracking: the partner's position within a few seconds.
+Scales by city, through the dinner rush.
+Estimation
+Quantity	How	Result
+Average orders	3 M ÷ 86,400 s	≈ 35 / s
+Dinner hour	20% × 3 M = 600,000 in 1 h	≈ 170 / s
+Peak ÷ average	170 ÷ 35	≈ 5 ×, as assumed
+Browse	170 × 50 browses per order	≈ 8,500 req / s at peak
+Partner locations	300,000 ÷ 4 s	75,000 / s (like Uber, smaller)
+Menus	500,000 restaurants × 100 items × 1 KB	≈ 50 GB, cacheable in memory
+Order records	3 M × 2 KB	6 GB / day ≈ 2.2 TB / year
+Order writes are few but must be exact. The volume is in browsing and location updates.
+
+API
+Three apps, three groups of endpoints.
+
+App	Method	Endpoint	Purpose
+Asha	GET	/v1/restaurants?lat=…&lng=…	Only restaurants that can deliver to her
+Asha	GET	/v1/restaurants/{id}/menu	The menu, with what's in stock now
+Asha	POST	/v1/carts/{id}/items	Add items to the cart
+Asha	POST	/v1/orders	{ cartId, addressId, paymentMethod, idempotencyKey } → 201 Created with an order ID, status placed
+Asha	WebSocket	/v1/orders/{id}/live	Status changes + the partner's live position
+Meera	POST	/v1/orders/{id}/accept	{ prepTimeMins } (or …/reject)
+Meera	POST	/v1/orders/{id}/ready	The food is packed
+Rahul	POST	/v1/partner/location	Stream the partner's location
+Rahul	POST	/v1/assignments/{id}/accept	Accept an assignment, then …/picked-up, …/delivered
+Sent twice → the same order record: the idempotency key (module 3, lesson 5).
+
+Data model
+restaurants
+Column	Notes
+restaurant_id	key
+name, lat, lng, geohash	location
+delivery_zone	a radius or a polygon
+hours, rating	
+menu_items
+item_id, restaurant_id, name, price, and in_stock, a flag the restaurant can flip at any moment.
+
+orders - relational, ACID (Postgres or MySQL)
+Column	Notes
+order_id	key
+customer_id, restaurant_id	who
+items [ ], amount, status	what
+placed_at, accepted_at, picked_up_at, delivered_at	a timestamp for every step
+ACID transactions, because money and order state must never be wrong.
+
+order_events - append-only
+order_id, seq, state: every state change, in order. It doubles as the outbox (module 8, lesson 4).
+
+Partners, assignments, payments
+Partners (Redis): partner_id, latest location in Redis cells exactly like Uber's drivers, and a status: available, assigned, delivering.
+Assignments link an order to a partner.
+Payments get their own service and ledger (module 19).
+High-level design
+Component	Role
+Gateway	auth · rate limits
+Discovery + geo index	deliver-to-me search over restaurant cells
+Menu svc + menu cache	items · stock · hot menus
+Order svc + Orders DB	state machine · ACID + outbox
+Kafka	order events
+Payment	authorize · capture
+Restaurant svc	accept · prep time (Meera's tablet)
+Dispatch + ETA + partner cells	prep-aware assignment, prep + travel, Redis · live
+Tracking + Notify	WebSocket · push
+text
+Copy
+Asha → Gateway → Discovery → Geo index
+              → Menu svc → Menu cache
+              → Order svc → Orders DB (state + outbox)
+                          → Payment (authorize)
+Orders DB → Relay → Kafka → Restaurant svc → Meera's tablet
+                          → Dispatch → ETA, Partner cells → Rahul
+                          → Notify, Tracking → Asha
+Following Asha's biryani
+
+1
+Her app talks to the gateway (authentication, rate limits).
+2
+Discovery asks the geo index which restaurants deliver to her cell, and filters them.
+3
+The menu service serves Meera's Kitchen from the menu cache.
+4
+At checkout the order service creates the order record in state placed and calls payment to authorize.
+5
+In the same transaction it writes an outbox event, which a relay publishes to Kafka.
+6
+The restaurant service picks it up; Meera's tablet rings. She accepts with a prep time of 15 minutes.
+7
+Dispatch sees the accepted event, asks the ETA service, and searches partner locations in Redis cells around the restaurant.
+8
+At the right moment it offers the delivery to Rahul. He accepts, and his app keeps streaming its location.
+9
+Every event also reaches the notification service, and tracking pushes Rahul's position to Asha's WebSocket.
+Three sides, one event stream. Each service owns its step, and Kafka ties them together.
+
+Deep dive: The food order as a state machine
+State	Moved by
+PLACED	the customer
+PAYMENT_CONFIRMED	payment service
+ACCEPTED_BY_RESTAURANT	the restaurant
+PREPARING	the restaurant
+PARTNER_ASSIGNED	dispatch
+PICKED_UP	the partner
+DELIVERED	the partner
+CANCELLED	reject · no answer · customer
+REFUNDED	payment service
+Each side moves only its own steps, and only legal moves are allowed: nobody can pick up food that no restaurant accepted.
+Two exits: the restaurant rejects or never answers → CANCELLED → the money goes back: REFUNDED.
+Every transition is appended to order_events with a timestamp: the full history, for support and disputes.
+Each update is conditional: set PICKED_UP only if the status is still PARTNER_ASSIGNED (SQL in the Code tab). A late or duplicate update can't move it backwards.
+Deep dive: Placing the order with a saga
+Step	Action	Detail
+1	Create the order	with Asha's idempotency key: a retry after a timeout gets the same order, not a second one
+2	Authorize ₹250	not captured yet
+3	Restaurant accepts	wait up to 60 s
+4	Capture + plan delivery	dispatch starts
+Failure path: a busy kitchen doesn't answer within 60 seconds, so the order is cancelled automatically. The compensations run in reverse: void the authorization (Asha is never charged) and notify her right away. If it's cancelled later, after capture, the compensation is a refund.
+
+Outbox: each step's state change and its event are written in one transaction, then relayed to Kafka. Nothing is lost if a service fails in between.
+Idempotent consumers, keyed by order ID: an event delivered twice changes nothing.
+Deep dive: Which restaurants can deliver to Asha?
+Yelp asked "what's near me?". This asks something stricter: who will deliver to me, right now?
+
+1
+Geo query from problem 1: Asha's 5-character geohash cell (≈ 4.9 km) + its 8 neighbours.
+2
+Delivery zone: each restaurant has its own, a 5-7 km radius or a polygon that follows the roads. Asha's address must be inside it.
+3
+Flip the index: store each restaurant in every cell its zone covers. Then Asha's lookup is a single cell.
+4
+Live filters: open now, taking food orders, not overloaded. A swamped kitchen is hidden, or shown with a longer arrival time.
+5
+Rank by distance, rating and arrival time.
+Cache per cell: everyone in a cell gets the same candidate list, so cache it for 1-2 minutes (module 5). Only the live filters run per request.
+Text search ("biryani") uses an inverted index of dishes and restaurants (module 9); trending dishes come from the top-K design (module 14).
+Deep dive: Prep-aware dispatch
+Uber assigns a driver the moment you tap. Here that would be a mistake. Meera needs 15 minutes; if Rahul (5 minutes away) is assigned now, he waits 10 minutes at the counter, earning nothing, while other orders need him.
+
+Time it: assign when a partner's travel time to the restaurant ≈ the prep time left. At minute 10, with 5 minutes of cooking left, look for a partner about 5 minutes away. He arrives just as the food is packed.
+Search near the restaurant, not near Asha: the same Redis cells as Uber, around Meera's Kitchen.
+Rank by arrival time and offer to the best, Priya, with a 15-second timeout. She declines; the offer moves to Rahul, who accepts.
+Never double-assign: claim the partner with a compare-and-set from available to assigned, exactly like Uber, or with a lease (the distributed lock problem).
+Kitchen running late: Meera taps "needs 5 more minutes", and the plan shifts.
+Deep dive: Batching
+Two minutes after Asha, Lukas (visiting Mumbai) orders from Meera's Kitchen too. His hotel is 1 km past Asha, on the same road.
+
+Separate	Batched
+Partners	2 partners · 2 trips	1 partner · 2 bags
+Route	two separate rides	pick up both → Asha → Lukas's hotel
+Effect	more partners needed	fewer partners at the peak, lower cost per delivery
+The cost: Lukas waits about 4 minutes longer, and Asha's food may wait for his to be ready.
+Limits: at most 2-3 bags, at most 5 extra minutes for any customer, only food that travels well together.
+Batching also works across nearby restaurants when the drops go the same way.
+Like Uber's batch matching, dispatch collects ready-soon orders for a few seconds, then assigns them together.
+Deep dive: The arrival time
+Arrival = prep + partner → restaurant + restaurant → Asha.
+
+Part	Asha's order
+Prep (Rahul arrives as it's packed)	15 min
+Pickup and handover	5 min
+Riding to Asha	12 min
+Expected	≈ 32 min
+Promised	35 min (a small buffer)
+Each part is predicted by an ML model trained on past deliveries: this kitchen's real prep times at this hour, traffic, weather, even parking at Asha's building (module 21).
+It's live: when Meera marks the food ready early, or Rahul hits traffic, the arrival time is recomputed and pushed to Asha.
+Promise too little and customers pick another restaurant; promise too much and they're disappointed. So track how often the promise is kept.
+Deep dive: The dinner rush
+Around 8 PM traffic runs at 5 × average for an hour or two.
+
+Autoscale ahead of the daily curve (module 13): discovery, menus and the order service are stateless, and you know dinner is coming.
+Cache: menus and restaurant lists come from the cache, so databases see a fraction of the traffic.
+Shed non-critical work first under real overload: recommendations, reviews and banners can wait; placing and tracking a food order never can (load shedding, module 11).
+Rate-limit bots and abusive clients at the gateway with token buckets (the rate limiter design).
+Kafka buffers order events, so a slow consumer falls a few seconds behind instead of failing.
+A small surge fee (like Uber's surge) when demand outruns partners: slows demand and brings more partners online.
+Deep dive: Live tracking and notifications
+text
+Copy
+Rahul (every 4 s) → Location svc (cells + Kafka)
+  → Partner cells (Redis)
+  → Tracking (partner → order → Asha) → Asha's WebSocket
+The tracking service finds who is waiting for that partner (Asha) and pushes the position to her open WebSocket: a tiny fan-out with one subscriber, as in the live comments problem.
+Between updates the app animates the bike along the road, so it glides instead of jumping.
+Each state change triggers a push notification: accepted, picked up, arriving, delivered (the notification system, module 8).
+If the app is closed, the notification still reaches her. When she reopens it, it fetches the latest state, not every old event.
+Scaling and bottlenecks
+Bottleneck	Problem	Fix
+Hot restaurants	A famous biryani place gets thousands of menu views at dinner	Cache the menu, cap the queue; when the kitchen is full, show a longer arrival time
+Partner shortage	The peak outruns partners	Batch more, incentives, widen the search a little
+Location updates	75,000 a second	In memory, Redis cells, like Uber
+Split by city	Every food order is local	Shard partners, dispatch and order records by city: Mumbai never waits on Delhi
+Menu availability	Dishes sell out mid-dinner	The restaurant flips in_stock; update the cache right away
+Payment latency	Slow providers at the peak	Authorize with a timeout, retry with the same idempotency key, fail over to a second provider
+Trade-offs
+Decision	Choice	Why	Alternative
+When to assign the partner	Late, timed to the prep, with a safety margin	Partners used better	Early, at order time: simple, but partners wait at the counter. Late risks nobody being free
+Batch or direct	Batch, within strict delay limits	Lower cost per delivery, fewer partners	Direct: fastest, but more partners needed
+Pay first or on delivery	Pay first (authorize) by default; cash on delivery also supported	Authorizing stops fake food orders	Cash on delivery: popular in India, needs fraud limits
+One service or many	Microservices, at this size (module 12)	Discovery, dispatch and payments scale and fail on their own	One order service: simpler at first, but scales and fails as one
+Radius or polygon zones	Radius first filter, polygon final check	A radius is cheap; a polygon follows rivers and roads	Polygon only: a costlier check on every candidate
+Follow-up questions
+How would you deliver groceries in 10 minutes? Quick commerce (Swiggy Instamart, Zepto, Blinkit) uses dark stores, small warehouses in every neighbourhood. Stock is reserved at checkout, packing takes ~2 minutes, and the radius shrinks to 2-3 km.
+What if Asha schedules her food for later? Store it with a delivery time, and start the saga from a delayed queue, about prep + travel time before it's due.
+What about a group order for the whole office? A shared cart that several people edit, with one host who checks out and pays. Still one restaurant and one order record.
+How do you fight fraud? Fake food orders, promo abuse with many accounts, false "never arrived" claims. Use device fingerprints, limits per card and address, and a risk score before any refund.
+Ratings and reviews? Rate the food and the delivery separately, so a late partner doesn't hurt Meera's rating. Keep running averages, like Yelp.

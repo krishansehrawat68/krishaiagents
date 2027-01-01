@@ -1,0 +1,140 @@
+How do big apps accept gigabytes from users without their app servers ever touching the bytes? This lesson builds it in three steps: presigned URLs (upload straight to object storage), multipart upload (split into parts, retry only what fails) and resumable uploads (pick up where you left off), then what happens after the bytes land.
+
+Key idea
+The app server checks and signs; the client uploads straight to object storage. Split big files into parts uploaded in parallel and completed with their ETags, save the upload session so you can resume, and let an object-created event start processing. Your servers never touch the bytes.
+
+The hook: a 2 GB lecture over home Wi-Fi
+An instructor uploads a 2 GB lecture from home Wi-Fi at 20 Mbps. 2 GB = 16,000 megabits ÷ 20 Mbps = 800 seconds ≈ 13 min 20 s.
+The naive way (last lesson): the browser sends the whole file to the app server, which writes it to object storage. The app server passes every byte.
+Twelve minutes in, at 95%, her Wi-Fi blips for one second. The request fails and the upload starts again from zero: another 13 minutes.
+50 instructors at once: every upload holds an app server connection, a thread and memory buffers for 13 minutes, and your servers' bandwidth is eaten by bytes they only pass along.
+The load balancer has limits too: a timeout (say 60 s) and a maximum request body size. A 13-minute, 2 GB request breaks both.
+Intuition: moving house
+Moving house	Upload technique
+You don't carry the whole house through the storage company's front office: it jams, and one dropped load means starting over	the naive upload through the app server
+The office checks who you are and hands you a signed permission slip: unit 42, today only. You drive straight to the unit; the office never touches the boxes	presigned URL
+The boxes are numbered 1 to 20	multipart upload
+The truck breaks down after box 17: you bring just 18 to 20	resumable upload
+Presigned URLs
+1
+The client asks the app server: "I want to upload lesson-3.mp4, 2 GB, type video/mp4."
+2
+The app server checks who's asking: logged in? Owns course 42? Under her storage quota?
+- It picks the object key itself, e.g. videos/course-42/lesson-3.mp4. The client never chooses the key.
+- It signs a URL with its own storage credentials. The signature covers one key, one method (PUT), and an expiry (say 15 minutes). It can also pin the content type and size.
+- Signing is a local calculation: no bytes have moved yet, and the response is tiny.
+3
+The client uploads directly to object storage with a PUT to that URL. Storage checks the signature and expiry, and accepts the bytes.
+4
+Storage emits an object-created event, or the client calls your API to say it's done. The app writes the metadata row with status uploaded.
+Your servers handled two tiny requests. The 2 GB went straight from her laptop into storage.
+
+text
+Copy
+Client → App server       1. upload lesson-3.mp4, 2 GB?
+App server → Client       2. presigned URL (tiny)
+Client → Object storage   3. PUT 2 GB, straight to storage
+Object storage → App      4. object created → write the row
+Treat it like a key
+A presigned URL is a bearer token: anyone who holds it can use it until it expires.
+
+Short expiry: minutes, not days.
+HTTPS only: never plain HTTP.
+One key, one method: PUT to this key only.
+Validate afterwards: your servers never touched the bytes, so check the file's type and size and scan it for malware.
+Downloads too: a private video gets a presigned GET URL valid for a few minutes, or, at scale, a signed CDN URL so it's still served from the edge.
+
+Multipart upload
+The presigned URL took the app server out of the path, but one 2 GB PUT is still one fragile request. A blip at 95% and it starts over.
+
+The fix is chunking (S3 calls it multipart upload): split the file into parts of, say, 100 MB. 2 GB → 20 parts.
+
+S3 rule	Value
+Part size	5 MB to 5 GB per part
+Last part	may be smaller (whatever is left over)
+Max parts	10,000 in one upload
+Step by step
+1
+Initiate: the app server starts a multipart upload for the key and gets back an upload ID.
+2
+Presign parts: it hands the client one presigned link per part number, 1 to 20.
+3
+Upload: the client uploads parts in parallel, say 4 at a time, straight to storage. Each part that succeeds returns an ETag, a fingerprint of that part.
+- Part 7 fails halfway? Send just that part again: 100 MB, not 2 GB.
+4
+Complete: the client sends the list of part numbers with their ETags, and storage stitches the parts, in order, into one object.
+Until complete, nothing exists under the key. The finished video appears all at once.
+
+Three wins: parallel parts keep the connection busy (faster), a failure costs one part instead of the whole file, and no single request is huge.
+
+Abandoned uploads
+A multipart upload that is started but never completed leaves its parts behind. They're invisible (no object under the key yet), but you still pay for every uploaded part.
+Fix: a lifecycle rule that aborts incomplete multipart uploads after, say, 7 days, deleting the leftover parts for you (see the Code tab).
+Resumable uploads
+The instructor closes her laptop to catch a train: 16 parts done, part 17 halfway. An hour later she opens it on a different network.
+
+1
+Ask which parts are done: list the parts for the upload ID in storage, or read your own database if you track them.
+2
+The answer is parts 1 to 16, so send only 17 to 20: 4 parts, about 400 MB instead of the whole 2 GB.
+Save the session so it survives: the upload ID, the key, and the parts done. On the client in local storage, and on the server in an uploads table.
+Links expired? The client just asks for fresh ones. The upload ID is still valid.
+Standard protocols
+You don't have to invent the protocol. Both work the same way: ask the server how much it already has, then continue from that point.
+
+tus: an open protocol for resumable uploads over HTTP. POST creates the upload, HEAD asks "how many bytes so far?", PATCH sends from that offset.
+Google Cloud Storage resumable uploads: get a session to upload into, ask how many bytes it has, send from the next byte.
+Integrity
+Each part can carry a checksum (MD5 or CRC), so storage rejects a corrupted part.
+A final checksum confirms the whole file.
+After the upload
+1
+Object storage emits an object-created event onto a queue (the event-driven style from the previous module).
+2
+Workers pick it up: a virus scan first, then thumbnails, then transcoding into smaller formats (720p...) for streaming. The full transcoding pipeline is part of Design YouTube in module 17.
+3
+The metadata row moves through statuses: uploading → processing → ready. Her dashboard just shows that status.
+Idempotent workers: queues deliver at least once, so the same event can arrive twice. If the thumbnail for this key already exists, skip it. A duplicate event changes nothing.
+Big downloads: range requests
+When students watch, the big file travels the other way: Video player → CDN (edge) → Object storage (origin), using range requests.
+
+The player asks for one slice with a Range header: bytes=0-999999, the first megabyte. The answer is 206 Partial Content with just that slice.
+Jump to minute 40, and it asks for a range in the middle. Lose the connection, and it resumes from the last byte it has.
+The CDN serves those ranges from the edge.
+Four ways to upload
+Through app server	Presigned PUT	Multipart	Resumable multipart
+Speed	slowest, extra hop	direct	fastest, parallel	fastest, parallel
+Resilience	restart from zero	restart from zero	send one part again	survives a closed laptop
+Server load	every byte	signatures only	signatures only	signatures only
+Complexity	simple	simple	track the parts	plus saved sessions
+Max size	what proxies allow	S3: 5 GB	10,000 parts, TBs	10,000 parts, TBs
+Rule of thumb:
+
+Small files like avatars → one presigned PUT.
+Above about 100 MB → multipart.
+Huge files on shaky networks → resumable.
+Trade-offs
+Simpler servers, smarter clients. Every cost has a known fix.
+
+Cost	Problem	Fix
+Client complexity	the client now splits files, uploads in parallel, retries and saves sessions	use a well-tested library instead of writing your own
+Abandoned uploads	incomplete multipart uploads keep using storage: a hidden storage bill	a lifecycle rule cleans them up
+Content you never touched	users can upload anything at all	validate after the upload; keep files private until the scan passes
+Leaked links	a presigned URL works for anyone who has it	short expiry, one key, never write full links into your logs
+In the real world
+Platform	Permission to upload	Big files
+Amazon S3	presigned URLs	multipart upload
+Google Cloud Storage	signed URLs	resumable uploads
+Azure Blob Storage	SAS tokens (shared access signatures)	uploads in blocks
+tus protocol	open standard	resumable, client and server libraries
+Video platforms and file-sharing apps typically upload in chunks, straight to storage, and resume after a dropped connection.
+File sync and deduplication come later in Design Dropbox (module 17).
+Tip
+The interview answer in one sentence: the client asks your API for a multipart upload, gets presigned URLs for each 100 MB part, uploads them in parallel straight to object storage with retries, and on completion an object-created event triggers scanning and transcoding; your servers never touch the bytes. Follow-ups: abandoned upload → lifecycle rule; leaked link → short expiry; is the file safe → validate and scan.
+
+Common mistakes
+Streaming uploads through the app server: ties up connections, threads and bandwidth, and breaks load balancer timeouts and body limits.
+Letting the client choose the object key: the server must pick it after checking ownership and quota.
+Long-lived or broad presigned URLs: they are bearer tokens. Scope to one key and method, minutes not days, HTTPS only.
+Trusting the uploaded bytes: validate type and size and scan for malware before making the file public.
+No cleanup rule: abandoned multipart parts are invisible but billed.

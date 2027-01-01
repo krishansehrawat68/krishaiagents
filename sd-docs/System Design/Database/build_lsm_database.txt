@@ -1,0 +1,105 @@
+What to build
+Each put and delete goes to the "wal" log first, then the memtable. A delete stores a tombstone (None).
+flush() writes the memtable as one new sorted table and clears the log. Tables never change.
+get checks the memtable, then tables newest to oldest. A tombstone means deleted.
+Opening on a used disk loads the tables and rebuilds the memtable from the log.
+scan(start, end) returns live keys sorted, newest value each.
+compact merges the newest tables. Drop tombstones only when the oldest table is included.
+
+__init__ lists tables and replays the log: that is crash recovery. 2. _write appends to the log, then the memtable, then flushes when full. 3. get walks tables newest first with bisect. 4. compact merges oldest first and keeps tombstones unless the oldest table is included.
+
+put: O(1) plus a sequential flush every `memtable_limit` writes. get: O(t log n) for t tables, which compaction brings back to O(log n)
+lsm.py
+Python
+Copy
+"""A tiny LSM tree: write-ahead log, memtable, immutable sorted tables, compaction."""
+import bisect
+ 
+from disk import FakeDisk, Record
+ 
+WAL = "wal"
+TOMBSTONE = None
+ 
+ 
+def table_name(number: int) -> str:
+    return f"sst-{number:06d}"  # zero padded, so name order is age order
+ 
+ 
+class LSMStore:
+    def __init__(self, disk: FakeDisk, memtable_limit: int = 4) -> None:
+        self.disk = disk
+        self.memtable_limit = memtable_limit
+        self.tables = disk.list_files()  # oldest first
+        self.next_number = int(self.tables[-1].split("-")[1]) + 1 if self.tables else 1
+        self.memtable: dict[str, str | None] = {}
+        for key, value in disk.read_log(WAL):  # crash recovery: replay what was acknowledged
+            self.memtable[key] = value
+ 
+    # ---- writes ----------------------------------------------------------
+    def put(self, key: str, value: str) -> None:
+        self._write(key, value)
+ 
+    def delete(self, key: str) -> None:
+        self._write(key, TOMBSTONE)
+ 
+    def _write(self, key: str, value: str | None) -> None:
+        self.disk.append(WAL, (key, value))  # durable first
+        self.memtable[key] = value
+        if len(self.memtable) >= self.memtable_limit:
+            self.flush()
+ 
+    def flush(self) -> None:
+        if not self.memtable:
+            return
+        name = table_name(self.next_number)
+        self.next_number += 1
+        self.disk.write_file(name, sorted(self.memtable.items()))
+        self.tables.append(name)
+        self.memtable = {}
+        self.disk.clear_log(WAL)  # everything in it is now in a table
+ 
+    # ---- reads -----------------------------------------------------------
+    def get(self, key: str) -> str | None:
+        if key in self.memtable:
+            return self.memtable[key]
+        for name in reversed(self.tables):  # newest first; the first match wins
+            records = self.disk.read_file(name)
+            i = bisect.bisect_left(records, key, key=lambda r: r[0])
+            if i < len(records) and records[i][0] == key:
+                return records[i][1]
+        return None
+ 
+    def scan(self, start: str, end: str) -> list[tuple[str, str]]:
+        """Live keys with start <= key < end, sorted, newest value of each."""
+        merged: dict[str, str | None] = {}
+        for name in self.tables:  # oldest first, so newer tables overwrite
+            for key, value in self.disk.read_file(name):
+                if start <= key < end:
+                    merged[key] = value
+        for key, value in self.memtable.items():
+            if start <= key < end:
+                merged[key] = value
+        return [(k, v) for k, v in sorted(merged.items()) if v is not TOMBSTONE]
+ 
+    # ---- compaction ------------------------------------------------------
+    def compact(self, newest: int | None = None) -> None:
+        """Merge the `newest` most recent tables (all of them if None) into one new table.
+        Tombstones are dropped only when the merge includes the oldest table."""
+        newest = len(self.tables) if newest is None else min(newest, len(self.tables))
+        if newest < 2:
+            return
+        picked = self.tables[-newest:]
+        includes_oldest = picked[0] == self.tables[0]
+        merged: dict[str, str | None] = {}
+        for name in picked:  # oldest first
+            merged.update(self.disk.read_file(name))
+        records: list[Record] = [
+            (k, v) for k, v in sorted(merged.items())
+            if not (v is TOMBSTONE and includes_oldest)  # an older table may still hold the key
+        ]
+        name = table_name(self.next_number)
+        self.next_number += 1
+        self.disk.write_file(name, records)
+        for old in picked:
+            self.disk.delete_file(old)
+        self.tables = self.tables[:-newest] + [name]

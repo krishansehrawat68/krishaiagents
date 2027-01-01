@@ -1,0 +1,17 @@
+Calls: a hall call = floor + direction (HallRequest), a car call = floor only (CarRequest), both Request command objects in a queue. Passengers and floors are just ints.
+Elevator: two TreeSets (upStops, downStops); floor, dir, state are volatile; addStop and step are synchronized (enterMaintenance comes from another thread).
+LOOK: keep going while stops lie ahead, else reverse, else idle. From 4 with stops 6, 8, 2: LOOK 10 floors vs SCAN 14. Nothing starves: one sweep up and one down.
+States: IDLE, MOVING_UP, MOVING_DOWN, DOORS_OPEN, MAINTENANCE; an enum + switch is enough. Closing is guarded by [not overweight].
+Dispatch cost: idle or on the way = distance; away or wrong way = distance + 10. Demo: Lukas ▲3 → A (2 vs 13, 16); Meera ▼7 → C (2 vs 6, 11).
+Concurrency: producer-consumer, one LinkedBlockingQueue and one thread per car. submit returns at once; an idle car blocks on take() (no CPU); a tick is 1 s.
+Patterns: State (enum), Strategy (dispatch), Observer (displays), Command (requests), producer-consumer. Singleton skipped: inject the controller.
+Maintenance: enterMaintenance() returns pending stops for the controller to resubmit to other cars.
+Note
+Follow-ups: destination dispatch (new strategy + request), morning up-peak zoning, a VIP or service-only car (a flag), energy-saving parking, fault tolerance through enterMaintenance(), and a tick-based simulation to compare strategies. Next up: design Splitwise.
+
+Interview questions
+Why separate hall calls from car calls? A hall call has a floor and a direction and must be dispatched to the best car; a car call has only a floor and goes straight into that car's queue. Both implement Request, so they travel through the same queue.
+What is the LOOK algorithm, and why not SCAN? The car keeps going while stops lie ahead and reverses at the last request. SCAN always runs to the end of the building first (14 floors vs 10 in the example), wasting an empty trip.
+How does the controller pick a car? A SchedulingStrategy scores every car in service: distance if it's idle or on the way in the right direction, distance + 10 (the building's height) if it's moving away or the wrong way, and the lowest cost wins.
+How do you keep it correct when many buttons are pressed at once? Each car has its own BlockingQueue and thread (producer-consumer); submit just enqueues and returns. addStop and step are synchronized, and floor, dir and state are volatile so the strategy reads fresh values without a lock.
+What happens when a car goes into maintenance? enterMaintenance() sets the state, clears both stop sets and returns the pending stops, and the controller submits them again to the other cars.

@@ -1,0 +1,251 @@
+Design a unique ID generator for allcsvideos.com: its database is split across 16 shards, and every enrollment, payment, message and upload needs an ID. At peak that's hundreds of thousands of new IDs per second, made by hundreds of app servers in several regions. It sounds small, but one duplicate ID can attach a payment to the wrong student, and one slow ID call stalls every write on the site.
+
+Key idea
+Requirements set the shape: 64 bits, roughly sorted, 200,000 / s, 3 regions → Snowflake-style IDs, made in process with no network call. Throughput is easy (≈ 8,000 × headroom). Uniqueness rests on two promises: a worker ID nobody else holds (leases + self-fencing) and a clock that never goes back (wait or refuse). Tune the bits to your numbers, and send IDs to JavaScript as strings.
+
+The design follows the same ten-part plan as the distributed cache (module 5): scope, requirements, estimation, API, data model, high-level design, five deep dives (worker IDs, clock, bursts, regions, ordering), bottlenecks, trade-offs, and follow-ups.
+
+Requirements
+Scope questions
+Ask before drawing anything. Each answer rules options in or out.
+
+Question	Answer	What it tells you
+What do the IDs look like?	numbers: 64-bit integers, fit a BIGINT column, keep indexes small	128-bit UUIDs are out
+Sortable by time?	roughly, yes: newer → bigger, so latest-first queries just sort by ID	time goes in the high bits
+Strictly increasing everywhere?	no: a few ms of disorder between servers is OK	no central sequencer needed
+How many per second?	≈ 50,000 / s on average, 200,000 / s at peak, across the fleet	no network call per ID
+One data center, or several?	3 regions today, maybe more; each makes IDs on its own	regions must never clash
+Must IDs be unguessable?	not required: public links get a separate ID (handled at the end)	a readable bit layout is fine
+The shape: a 64-bit ID, roughly time-ordered, made locally in every region, at high speed.
+
+Functional
+nextId() → a unique 64-bit ID on request.
+Time order: IDs are roughly ordered by creation time. Newer → bigger number.
+nextIds(n) → a batch of IDs in one call (optional).
+parse(id) → the ID's parts: when it was made (time), and which machine made it (region, worker), plus the sequence.
+Non-functional
+Uniqueness, always: never a duplicate, not even during a failover or a restart. Non-negotiable.
+Low latency: < 1 ms, ideally generated in process, with no network call.
+High availability: no single point of failure. If one machine dies, the others keep generating.
+Scale: 200,000 IDs / s today, with room to grow 10 ×.
+Multi-region: works across 3 regions, with no cross-region call per ID.
+Clocks: tolerates drift and jumps. A clock problem must never cause a duplicate.
+Out of scope: strict global ordering, gap-free numbering, and secret, unguessable IDs.
+
+Estimation
+For an ID generator, the real question is: is capacity ever the problem?
+
+Assumptions: 50,000 IDs / s on average, peak = 4 × average, 400 app servers across 3 regions, 8 bytes per ID.
+
+Quantity	How	Result
+Per day	50,000 × 86,400 s	≈ 4.3 billion
+Peak	50,000 × 4	200,000 / s
+Bytes per day	4.3 billion × 8 B	≈ 35 GB of new IDs, in every table and index that stores them (a 128-bit UUID: 70 GB)
+Per machine	200,000 ÷ 400	500 / s
+Machine max	4,096 / ms × 1,000	≈ 4 million / s
+Headroom	4 million ÷ 500	≈ 8,000 ×
+Machine IDs	2¹⁰	1,024: 400 servers, up to 800 during a rolling deploy (old and new side by side). Fits, but tight
+Lifetime	2⁴¹ ms	≈ 69 years: epoch in 2026 → safe until ≈ 2095
+Throughput is easy. The hard parts are uniqueness, clocks and machine IDs, so that's where the deep dives go.
+
+API
+Two ways to offer it:
+
+Option 1: a library (in process)	Option 2: a network service
+Call	long nextId() → a 64-bit ID; long[] nextIds(n) → a batch; Parts parse(id) → time, region, worker, seq	GET /ids?count=100 → 100 IDs in JSON, as strings (why: bottlenecks step)
+Time per ID	≈ 1 µs, no network hop	≈ 500 µs per call inside a data center: hundreds of times slower, so clients always fetch in batches
+When it helps	the default	many teams in many languages, nobody wants to maintain a library for each; central control: one place to change the layout or watch the clocks
+Pick: the embedded library. No extra hop, and no extra service to keep alive. A thin service can come later, for the languages that need it.
+
+Data model
+The surprise: the generator stores almost nothing. Its real schema is the ID itself, 64 bits split into parts (bit 63 on the left, bit 0 on the right):
+
+Bits	Field	Meaning
+1	sign	always 0, so the number stays positive
+41	time	milliseconds since the custom epoch
+10	machine ID	5 data center + 5 worker (revisited in deep dive 4)
+12	sequence	a counter within one millisecond
+One real ID: 102336823296200709, a single 64-bit number, 18 digits, made from these parts.
+
+In memory, per generator
+Value	Example
+workerId	17
+lastTimestamp	1,000 ms
+sequence	3
+Three numbers, that's all. No database on the hot path.
+
+Worker registry (in the coordinator)
+The only shared state: it maps each worker ID to a host, with a lease that expires.
+
+Worker	Region	Host	Lease ends
+17	mumbai	app-42	in 30 s
+18	mumbai	app-07	in 22 s
+4	frankfurt	app-91	in 27 s
+Worker 17 in Mumbai belongs to host app-42, and its lease expires in 30 seconds unless renewed. It's tiny (≤ 1,024 rows), lives in a coordinator, not the sharded database, and nothing touches it on the hot path.
+
+High-level design
+Which approach?
+Last lesson's options, scored against the requirements:
+
+Approach	64 bits	Sorted by time	No call per ID	No SPOF	Multi-region
+Database auto-increment	yes	yes	no	no	no
+UUID v4	no	no	yes	yes	yes
+UUID v7	no	yes	yes	yes	yes
+Ticket server + ranges	yes	partly	partly	partly	partly
+Snowflake	yes	yes	yes	yes	yes
+Auto-increment: 64 bits and sorted, but every ID is a trip to one database, a single point of failure.
+UUID v4: no coordination, but 128 bits and random, so not sorted.
+UUID v7: sorted, no coordination, but still 128 bits, and you asked for 64.
+Ticket server with ranges: 64 bits and fast thanks to blocks, but a central service, and blocks aren't in time order.
+Pick: Snowflake-style. It ticks every box.
+Components
+text
+Copy
+enroll / pay / post → App server (ID generator inside)
+                         ├→ Sharded database (records keyed by ID)
+                         ├→ ZooKeeper / etcd (leased worker IDs)
+                         └→ NTP servers (clock sync)
+App fleet (400 servers): each embeds the ID generator as a library.
+Coordinator (ZooKeeper or etcd): leases worker IDs at startup.
+NTP time servers: keep every clock in sync, because the timestamp is the biggest part of the ID.
+Startup path
+
+1
+The server leases a worker ID from the coordinator.
+2
+After that it only sends a cheap renewal every few seconds.
+Write path (enroll a student)
+
+1
+The request arrives at an app server.
+2
+The app calls nextId() and gets a fresh ID locally, without calling anyone.
+3
+It writes the new record to its shard.
+Every app server does this on its own, thousands of times a second. That's the whole design: local IDs, leased worker IDs, good clocks. The deep dives make each piece safe.
+
+Deep dive: Worker IDs
+Uniqueness rests on one promise: no two live machines ever share a worker ID. Break it, and two machines can make the very same ID in the same millisecond.
+
+Option 1: static config. Each host reads its worker ID from a config file. Simple, and fine for a small, fixed fleet. But this fleet changes every day: servers autoscale, containers restart, and a cloned machine image can carry a copy of another host's ID. One copy-paste mistake → silent duplicates.
+
+Option 2: lease from a coordinator.
+
+1
+At startup, the server asks for a free ID, say 17, with a TTL of 30 s.
+2
+The coordinator records the lease. While server A holds it, nobody else can take 17.
+3
+Server A renews every 10 s, like a heartbeat.
+4
+If A dies, renewals stop. 30 s later the lease expires, and 17 goes back into the pool for a new container.
+The dangerous case: a long GC pause
+Time	What happens
+0 s	server A freezes in a garbage collection pause of 40 s
+30 s	A's lease expires; server B takes worker ID 17
+40 s	A wakes up, still believing it owns 17. A and B both issue as worker 17 → duplicates
+The fix: self-fencing.
+
+Before every ID, A checks its own lease deadline, and that deadline is set early: 20 s, not 30.
+When A wakes at 41 s, it's past its deadline. It stops, and leases a fresh worker ID, say 23. A never overlaps B.
+The 10-second gap also absorbs clock drift between A and the coordinator.
+One more guard: when a lease ends, save its last timestamp in the registry. The next owner of 17 only starts after that time, so even a skewed clock can't repeat an old ID.
+Deep dive: The clock
+The IDs trust the clock, and clocks misbehave. NTP keeps server clocks in sync, usually with a gentle nudge. But when a clock is far off, NTP can step it, and the step can go backwards.
+
+The generator's last ID used timestamp 1,000. NTP steps the clock back 5 ms, to 995.
+If the generator trusted the clock, timestamps 995 … 1,000 come round again, the sequence restarts at 0, and it repeats IDs it already issued.
+So it checks every time: if (now < last) → the clock went back.
+Case	Handling
+Small step (≤ a few ms, like 5 ms)	wait it out: sleep until the clock passes 1,000 again. A few callers pay 5 ms, once
+Big step (say 1 s)	waiting is too long: refuse to issue IDs, raise an alert, and fail the health check so the load balancer takes the server out of rotation
+Logical clock (a third option)	ignore the step and keep using the last timestamp; when the sequence runs out, borrow the next ms. The ID clock runs a little ahead until the real clock catches up
+Better still, prevent it:
+
+Configure NTP to slew: speed the clock up or slow it down gradually, never step it back.
+Leap seconds used to cause the same trouble. Today most clouds smear the extra second across many hours, so the clock never repeats a second.
+Restarts wipe the last timestamp from memory. At startup, read the last timestamp saved in the registry, and wait until the clock is past it.
+Clocks and time get covered in depth in module 10.
+
+Deep dive: Bursts and threads
+Bursts
+Each machine gets 4,096 sequence numbers per millisecond. A bulk import asks one server for 10,000 IDs at once.
+
+1
+In ms 1,000, the sequence climbs from 0 to 4,095. Then it's full.
+2
+The generator must not wrap to 0 in the same millisecond (that would repeat an ID). It spins until the clock ticks to 1,001 and starts again from 0.
+3
+10,000 IDs take 3 ms: 4,096 + 4,096 + 1,808.
+Bursts slow down a little, but they never break uniqueness.
+
+Threads
+An app server handles many requests in parallel. Two threads call nextId() in the same millisecond: both see seq 7, both add one, both return 8. Same time + worker + seq = a duplicate, from a single machine.
+
+The check, the update and the write must happen as one atomic step:
+
+A lock (synchronized): the simplest. Uncontended, it costs tens of nanoseconds.
+Lock-free: pack the timestamp and sequence into one 64-bit word and update it with an atomic compare-and-swap. Lost the race? Retry.
+The whole generator, in Java, is in the Code tab.
+
+Deep dive: Multiple regions
+Three regions: Mumbai (dc 0), Frankfurt (dc 1), Virginia (dc 2). IDs made in different regions must never clash.
+
+The classic layout splits the 10 machine bits into 5 data center + 5 worker: 32 data centers × 32 workers each.
+Each region gets a fixed data center ID in config. Worker IDs are leased inside the region, so regions never need to talk to each other.
+Check the numbers: 400 servers ÷ 3 regions ≈ 135 per region, up to 270 during a deploy. 32 workers per region doesn't come close.
+Tune the split. Every bit you move doubles one part and halves another.
+
+Layout (time · region · worker · sequence)	Regions	Workers / region	IDs / ms / machine	Verdict
+41 · 5 · 5 · 12	32	32	4,096	far short of 270
+41 · 2 · 8 · 12	4	256	4,096	still short of 270
+41 · 2 · 10 · 10	4	1,024	1,024	plenty of room
+Borrowing 2 bits from the sequence (12 → 10) leaves 1,024 IDs per ms, about a million per second per machine: still 2,000 × the 500 you need.
+The timestamp keeps its 41 bits, so you keep the 69 years.
+Tip
+The rule: time bits buy lifetime, machine bits buy fleet size, sequence bits buy speed per machine. Size them from your estimates and write the layout down. Changing it later is very hard, because old IDs must stay unique and sortable.
+
+Deep dive: Ordering guarantees
+What exactly do you promise?
+
+On one machine: strictly increasing. The timestamp never goes back, and within a millisecond the sequence climbs: (1,002 · 0) < (1,002 · 1) < (1,003 · 0) < (1,003 · 1).
+
+Across machines: only rough. Server A's clock runs 3 ms ahead of server B's.
+
+Event	Real time	Server	ID time
+a student's question	1,000	A	1,003
+a reply, 2 ms later	1,002	B	1,002
+The newer reply gets the smaller ID, so a latest-first query by ID shows the question first, then the reply.
+Within the same millisecond, IDs sort by machine ID, not by who came first.
+Events more than a few ms apart come out in the right order; closer ones may swap. In a feed, nobody notices.
+When exact order matters, like messages in one chat, don't rely on the ID's time: give each conversation its own counter with a single writer, or use the database's commit order.
+The promise: unique always, strictly increasing per machine, roughly ordered across the fleet within the clock skew. Say exactly that in the interview.
+
+Scaling and bottlenecks
+The hot path has no network calls at all. Where can it still hurt?
+
+#	Weak spot	Problem	Fix
+1	The coordinator	used at startup and for renewals, never per ID. But if it's down, leases can't renew, and fenced servers stop issuing	run it as a 3- or 5-node cluster that survives one or two failures (ZooKeeper and etcd are built that way)
+2	NTP and clocks	every ID trusts the clock; a drifting server is a risk	monitor each server's clock offset, pull any server more than, say, 50 ms off
+3	The epoch	2⁴¹ ms ≈ 69 years from the epoch you pick. From 1970 (the Unix epoch) → runs out in 2039. From 2026 → 2095	a recent custom epoch, and never change it
+4	JavaScript numbers	a JS number is a 64-bit float, exact only up to 2⁵³ ≈ 9 quadrillion. The time is shifted left by 22 bits, so IDs pass that just 25 days after the epoch. A browser parsing one as a number silently rounds it: …200709 → JSON.parse → …200704	send IDs as strings in JSON. Twitter's API does exactly this, with a string version of every ID
+Trade-offs
+Decision	Choice	Why	Alternative
+Approach	Snowflake-style	64 bits, roughly sorted, no call per ID, no single point of failure, multi-region	UUID v7 (128 bits) or a ticket server (central service, blocks out of order)
+Where it runs	embedded library	≈ 1 µs, no extra hop, no extra service to keep alive	a network service (≈ 500 µs a call): many languages, central control
+Worker IDs	leased from a coordinator, self-fenced at 20 s	the fleet autoscales and restarts daily	static config: fine only for a small, fixed fleet
+Clock going back	wait (small step), refuse (big step), NTP slew	a clock problem must never cause a duplicate	a logical clock that borrows the next ms
+Bit layout	41 time · 2 region · 10 worker · 10 sequence	270 workers per region at deploy; 1,024 IDs / ms is still 2,000 × the need	41 · 5 · 5 · 12 (only 32 workers per region)
+IDs in JSON	strings	JavaScript rounds numbers above 2⁵³	numbers: silently corrupted IDs
+The alternatives: when you'd pick each
+UUID version 7	Snowflake (the pick)	Ticket server + ranges
+Gains	no coordination, no worker IDs, no registry; any machine, even an offline phone, can make one	64 bits, roughly sorted, very fast, in process	the simplest; small, dense numbers
+Costs	128 bits: 2 × every index and foreign key	you manage worker IDs and watch the clocks	a central service to run; gaps when a server dies holding a block; blocks out of time order
+Pick it when	simplicity beats size, or clients create the IDs themselves	high volume, compact keys matter	smaller scale, or you already have a reliable database to lean on
+This case: 64 bits, time order, 200,000 / s, 3 regions → Snowflake.
+
+Follow-up questions
+Can we show these IDs in public links? Carefully. A Snowflake ID leaks when it was made, and the numbers hint at your volume, so a competitor could count your enrollments. Use a separate random public ID stored next to the internal one, or encrypt the 64-bit ID with a secret key: reversible for you, opaque to everyone else.
+What if we need strictly ordered IDs? Then every ID must pass through one central sequencer: a single counter or a consensus log. That's a throughput limit and a single point of failure, so keep strict order only where it's needed, like one counter per conversation.
+What if a lease expires during a long GC pause? Self-fencing (deep dive 1): check the local lease deadline before every ID, and set it well before the coordinator's expiry. After the pause, stop and lease a fresh worker ID. Never issue on an expired lease.
+Could the database generate the IDs instead? Yes. Instagram did this inside Postgres: a function on each logical shard combines the time, the shard ID and a per-shard sequence. No extra service, but ID generation is now tied to the database, and the app can't know an ID before the insert.

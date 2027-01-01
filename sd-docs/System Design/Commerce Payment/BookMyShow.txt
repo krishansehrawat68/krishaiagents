@@ -1,0 +1,194 @@
+Design BookMyShow, a ticket booking system (Ticketmaster is the same problem worldwide: concerts, sports, even live classes). On release Friday, Asha picks the 9 AM show at a cinema in Bandra and taps seats F7 and F8; the app holds both for 10 minutes while she pays. At that same second Rahul taps F7, and a million people are hitting Book for this movie. Only one person can get each seat.
+
+Key idea
+Browsing is a huge, easy, read-heavy problem; booking is a small, hard, contention problem. Hold seats with one atomic conditional update: all requested seats go from available to held, or none do, so you never double book. Holds expire (10 minutes, a lazy check plus a sweeper), a saga with refunds handles payments that arrive too late, and a virtual waiting room keeps the release spike fair.
+
+Requirements
+Scope questions
+Question	Answer	What it tells you
+Core features?	Browse by city, theatres and showtimes, seat map, pick and hold seats, pay, e-ticket; cancellations and refunds	browse + book + cancel
+What scale?	For this design: 50 M monthly users, 5,000 theatres × 4 screens × 5 shows	100,000 shows / day
+What does the peak look like?	A blockbuster opens: ~1 M users hit Book in the first few minutes	spiky · design for the peak
+General admission or specific seats?	Specific seats: Asha picks F7 + F8	seat-level inventory
+How long is a hold?	10 minutes to pay, then released	holds expire
+Can a seat ever sell twice?	Never: two angry people, one seat	strong consistency for seats
+How do payments work?	A separate payment service, a black box today (problem 2)	payments · a black box
+Functional
+1
+Browse and search movies and events by city, with theatres and showtimes.
+2
+Seat map for a show, every seat with live availability.
+3
+Hold the selected seats for a few minutes, all or nothing.
+4
+Pay and confirm through the payment service.
+5
+E-ticket in the app, by email and by SMS.
+6
+Cancel and refund, by the cancellation rules.
+Non-functional
+No double booking, ever: seats need strong consistency. In CAP terms the booking path is CP.
+Highly available browsing: a movie list a few seconds stale is fine.
+Low latency: the seat map loads in < 500 ms.
+Survives spikes of both reads and writes when a big release opens.
+Fair under load: people get in roughly in the order they arrived.
+Estimation
+Quantity	How	Result
+Shows	5,000 × 4 × 5	100,000 / day
+Seats on sale	100,000 × 200	20 M / day
+Average bookings	2 M tickets ÷ 86,400 s	≈ 23 / s
+Peak attempts (release)	1 M ÷ 600 s	≈ 1,700 / s
+Hot seats	Mumbai first-day: 300 shows × 200 = 60,000 seats	≈ 17 people / seat: contention
+Seat map reads	1,700 × 20	≈ 34,000 / s
+Storage	20 M seat rows × 100 B	2 GB / day, tiny
+The data is tiny. The hard part is correctness and fairness under a sudden spike: many people, the same few rows, at the same moment.
+
+API
+Method	Endpoint	Purpose
+GET	/v1/cities/{city}/movies	What's showing in the city
+GET	/v1/movies/{id}/shows?date=…	Theatres and showtimes
+GET	/v1/shows/{id}/seats	The seat map: every seat with status and price
+POST	/v1/shows/{id}/holds	The important one. Body: seat IDs + idempotency key. Returns { holdId, expiresAt }, or 409 Conflict if a seat is taken
+POST	/v1/bookings	Body: { holdId, paymentToken }. Pays and confirms
+DELETE	/v1/holds/{id}	Release the seats early (Asha changed her mind)
+POST	/v1/bookings/{id}/cancel	Cancel and refund by the rules
+Notice the split: browsing is cacheable GETs. Only holds and bookings change seats.
+
+Data model
+Seats and money need transactions: a relational, ACID database, split into shards by show_id (module 7), so all the seats of one show live together.
+
+show_seats - the heart
+Column	Notes
+show_id, seat_id	one row per seat, per show
+status	AVAILABLE, HELD or BOOKED (expired hold → available)
+hold_id, hold_expires_at	the current hold
+booking_id	once booked
+version	for optimistic checks
+Catalog, holds and bookings
+Table	Columns	Notes
+Catalog	movies, theatres, screens, shows (screen · movie · start_time · price tiers)	a show is one screening; read-heavy, cached everywhere
+holds	hold_id, user_id, show_id, seat_ids, expires_at, status	who holds what, until when
+bookings	booking_id, user_id, show_id, seat_ids, amount, status, payment_id	the payment itself lives in the payment service; you keep only a pointer
+High-level design
+CDN: posters and images. Gateway: login checks and rate limits.
+Catalog service: browsing and search, on a cache and a search index.
+Seat map service: cached seat maps, live changes over a WebSocket.
+Booking service: conditional updates on the show's database shard.
+Payment service (black box), ticket service (e-tickets), expiry worker (returns unpaid seats).
+text
+Copy
+Client → CDN (static)
+Client → Gateway ─┬→ Catalog svc → Cache + Search index
+                  ├→ Seat map svc → Cache, WebSocket ← Pub-sub
+                  └→ Booking svc → Seats DB (shard by show_id)
+                                 → Payment svc
+                                 → Ticket svc (app, email, SMS)
+Expiry worker → Seats DB (unpaid seats → available)
+Booking path (Asha)
+
+1
+Her app loads posters from the CDN; API calls go through the gateway.
+2
+The catalog service answers browsing; the seat map service returns her show's seats from a cache.
+3
+She taps F7 and F8. The booking service runs one conditional update on the show's shard: both seats go available → held.
+4
+Rahul's request for F7 arrives a moment later. The seat is already held, his update changes nothing, and he gets 409 Conflict. He picks G7 instead.
+5
+Asha pays through the payment service. Once authorized, the booking service flips her seats held → booked.
+6
+The ticket service sends her e-ticket in the app, by email and by SMS.
+7
+If she never pays, the expiry worker returns F7 and F8 to the pool after 10 minutes.
+Two very different paths: browsing is wide, cached and eventually consistent; booking is narrow, transactional and strongly consistent.
+
+Deep dive: Holding seats without double booking
+Lesson 1's tool: one atomic conditional update for all the seats, in one transaction (SQL in the Code tab).
+
+1
+Set status = held, with Asha's hold ID and an expiry 10 minutes from now...
+2
+...only where the show matches, the seat is F7 or F8, and the status is still available.
+3
+Count the rows changed. It must be exactly 2. Fewer means someone got there first, so roll back: all or nothing.
+The race: Asha's and Rahul's updates reach the shard at the same moment. The database applies them one at a time on those rows. Asha's goes first: F7 and F8 become held. Rahul's finds F7 not available: zero rows change, he gets a 409, and nobody holds a seat twice.
+
+Option	How	Verdict
+Conditional update	one statement	simple, correct; our pick
+SELECT … FOR UPDATE	lock → check → update	also correct, but row locking lasts longer and queues build on hot shows
+Redis SET NX + TTL	per seat	fastest, but two sources of truth, and you still write the result to the DB
+The conditional update is fast enough because a show has only a few hundred seats.
+
+Deep dive: When a hold runs out
+Asha held F7 and F8 at 8:00, so they expire at 8:10.
+
+Way 1: a lazy check. A seat that is held but past its expiry counts as available: the conditional update also matches held-but-expired seats. Correctness never waits for a background job.
+Way 2: a sweeper job every few seconds finds expired holds, sets their seats back to available, marks the hold expired, and publishes a seat change so every open seat map shows F7 and F8 as free again.
+Some systems also keep a Redis key per hold with a 10-minute TTL as a fast path. The database stays the source of truth.
+Pick: both. The lazy check for correctness, the sweeper for a tidy, up-to-date seat map.
+Deep dive: Confirming the booking (a saga)
+Step	Action	Undo
+1	Hold seats	release seats
+2	Authorize payment	refund
+3	Confirm: HELD → BOOKED, only if the hold is still valid and still Asha's	
+4	Issue exactly one ticket, and send it	
+The failure case: Meera's payment is slow. It succeeds at 10 minutes 5 seconds, after her hold expired and someone else took her seats. The confirm fails, so you compensate: refund Meera's payment and tell her clearly what happened.
+Idempotency keys everywhere (module 8): if Asha's app sends the booking request twice, the second call returns the same booking. One payment, one ticket, never two.
+The hold must outlast a slow payment to make late payments rare. That's why it's 10 minutes.
+Deep dive: The seat map at scale
+Reads peak at ≈ 34,000/s, so cache each show's seat map with a short TTL of 2 seconds.
+Live updates: the booking service publishes every seat change for a show to a pub-sub channel. Seat map servers subscribe to the shows their users are watching and push changes over WebSocket or server-sent events (like live comments, module 16).
+Simpler option: the app polls every few seconds. Cheaper to build, a little more delay.
+Slightly stale is fine. The hold is the source of truth: if a seat was just taken, the 409 tells Asha and the map refreshes.
+Deep dive: The blockbuster spike and a virtual waiting room
+A million people arrive within minutes. Letting them all hit the booking service at once would melt it.
+
+1
+Each user joins a queue and gets a queue token, and sees their place: number 412, about 3 minutes to go.
+2
+The waiting room lets people in in batches, say 5,000 a minute, at the rate the booking path can handle.
+3
+It's first in, first out, so it's fair: Asha came early, so she gets in early (like the submission queue in the online judge problem).
+Behind it: rate limits per user and load shedding for less important traffic, like recommendations (module 11).
+You know when tickets open, so scale up beforehand (module 13) and serve everything static from the CDN.
+Deep dive: Sharding and hot shows
+Shard by show ID: every seat of a show lives together, so a hold is a single-shard transaction.
+A blockbuster show is hot: all its traffic lands on one shard (e.g. Bandra · 9 AM, while Andheri, Thane and Pune shards stay quiet).
+That's actually OK. A show has only a few hundred seats, so the data is tiny; the problem is the request rate. The waiting room caps it, and conditional updates keep each attempt short, with no long row locking.
+Stadium concerts are different: 50,000 seats for one show. Split the show by section, so each section is its own unit of inventory. When Lukas books a concert in Frankfurt on Ticketmaster, his hold hits one section's shard.
+Deep dive: Cancellations and refunds
+Meera cancels two days before the show.
+
+Cancellation rules decide the refund: say a full refund up to 24 hours before, then 50%, and nothing once the show starts.
+In one transaction: the booking becomes cancelled, and its seats go back to available.
+The payment service refunds ₹600, moved as double-entry ledger lines (lesson 1): a debit and a credit that always balance.
+The refund call carries an idempotency key, so a retry can never refund twice.
+The freed seats light up on the live seat map, ready for someone else.
+Deep dive: Working with theatre systems
+Many theatres run their own POS (point of sale) for the box office: Priya sells tickets at the counter in Bandra. The same seat can't be sold at the counter and online.
+
+Option	How	Catch
+1 · A block of seats	the theatre gives the platform a block to sell; simple	some seats go unsold
+2 · Sync via their API	every few seconds; loosely coupled	small risk of conflict
+3 · Real-time hold	call the theatre system and hold on its side too, as part of your hold; most accurate	their uptime = your uptime
+Details vary by partner. In an interview, name the options and the trade-off.
+
+Scaling and bottlenecks
+Bottleneck	Problem	Fix
+Release spikes	Traffic jumps ~70 × in a minute	Waiting room, scale up early, CDN
+Hot shows	One shard takes the heat	Tiny transactions, cap admission, split big venues by section
+Payment latency	A slow provider can outlast the hold	Timeouts; hold longer than payments take
+Bots and scalpers	They grab seats to resell them	Captcha, per-user limits, max 10 tickets per booking (module 13)
+Many cities	Users all over the country	Deploy per region; each show lives in one region
+Trade-offs
+Decision	Choice	Why	Alternative
+How to hold seats	Conditional update in the DB	Simple and correct	SELECT … FOR UPDATE: correct, but row locking can queue up. Redis holds: fastest, but a second source of truth
+Hold length	10 minutes	Fewer payment timeouts	Shorter holds free seats faster
+Live seat map	Push for hot shows, polling for the rest	Push is instant	Polling: simple, a few seconds of delay; push costs open connections
+Spikes	Virtual waiting room	A little friction, but fairness	Open floodgates: simple, but crash under load and reward bots
+Follow-up questions
+How would you add dynamic pricing? Prices per show and tier, set by demand. Lock the price into the hold, so it can't change while Asha pays.
+How do you suggest seats for a group? A best-available search: find 4 seats together in the best rows, then hold them with the same all-or-nothing update.
+What about general admission events? No seat numbers, just a count: decrement a counter atomically. That's the flash sale (problem 3).
+Food and drink add-ons? Extra line items on the same booking, paid together, each with its own stock.
+Can users join a waitlist? Yes: when a seat is released, offer it to the next person in line, with a short hold.

@@ -1,0 +1,16 @@
+State: 4 events × 5 states = 20 switch cases → one class per state behind EnrollmentState; each event returns the next state, invalid events throw. Enrollment delegates: state = state.pay(this).
+State machine first: initial dot → PendingPayment; pay / charge → Active; complete → Completed; cancel from Pending or Active → Cancelled; refund [within 7 days] / return money → Refunded. Completed, Cancelled, Refunded are final.
+Demo: Asha pays → Active; refund 3 days later → Refunded, ₹499 back; a second refund throws. New state Paused = one class + its transitions. Small machine? An enum + transition table.
+Template method: ReportExporter.export() is final (load → filter → format → write); format is abstract, includeRow is a hook defaulting to true. The test-account fix lives in one place. "Don't call us, we'll call you."
+Template vs strategy: both vary one step; template uses inheritance (fixed at compile time), strategy uses composition (swappable at runtime).
+Chain: SupportHandler holds next; handle is final: handle, pass on, or escalate to a manager. Bot (FAQ) → agent (account) → senior agent (refunds ≤ ₹5,000) → manager fallback (₹40,000). Middleware flavour: validate → authenticate (401) → rate limit (429) → handler; servlet Filter.
+Costs: State = many small classes; template = fragile base class; chain = hard to trace, needs a fallback. Use them when the variation is real.
+Note
+Up next: Lesson 5, concurrency basics - threads, locks, race conditions and deadlock. The vending machine and elevator in Module 24 reuse the State pattern.
+
+Interview questions
+How does the State pattern remove repeated switch statements? Each state is a class implementing one method per event that returns the next state; invalid events throw. The context holds the current state and delegates, so the transition rules live in the state classes, not in switches copied across services.
+When would you use an enum and a transition table instead? For a small machine with little logic per state: a Map<Status, Map<Event, Status>> lookup that throws when there's no entry is easier to read than 5 classes in 5 files.
+What makes a method a template method, and what is a hook? A final base-class method that fixes the order of steps and calls abstract steps (like format) that subclasses must provide. A hook (like includeRow) has a default that subclasses may override, or not.
+Template method or strategy for varying the export format? Both vary one step. Template method uses inheritance and is fixed at compile time; strategy holds a formatter object you can swap at runtime, which is composition over inheritance and avoids the fragile base class.
+What's the main risk with a chain of responsibility, and how do you handle it? A request can fall off the end unhandled, and it's hard to see who handled what. End the chain with a fallback (escalate to a manager), and log each hop.

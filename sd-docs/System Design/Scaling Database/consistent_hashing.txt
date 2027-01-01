@@ -1,0 +1,17 @@
+Why: hash mod N remaps most keys when N changes (4 → 5 servers: 16 of 20 keys move, hit rate 95% → ≈ 19%).
+The ring: 32-bit hash space 0 to 2³² − 1 (≈ 4.3 billion) bent into a circle. Hash servers and keys onto it; a key belongs to the first server clockwise.
+Adding/removing a server moves only ≈ 1/N of the keys (2 of 12 in the example; ≈ 20% with 5 servers vs ≈ 80%).
+Lookup: binary search over sorted positions, O(log N); wrap past the end to the first server. 4,000 points ≈ 12 comparisons.
+Uneven arcs (50 / 15 / 10 / 25%) and one neighbour absorbing a dead server's whole arc (15% → 65%) can cascade. Virtual nodes fix both: 150 per server → 25 / 23 / 24 / 28%. Use 100-200; weight bigger machines with more (64 GB → 100, 128 GB → 200).
+Replicas: walk clockwise and take the next distinct physical servers (skip repeats); that's the preference list.
+Limits: balances keys, not traffic (one hot key → 70% of requests); salt it or cache it locally. All clients must agree on membership (gossip or ZooKeeper).
+Alternatives: rendezvous hashing (O(N) lookup), jump consistent hash (numbered buckets, change only at the end), fixed partitions (a map to store and share).
+Note
+Next up: read scaling, with replicas, denormalization and CQRS. Gossip and coordinators for ring membership come in module 10.
+
+Interview questions
+Why does hash mod N break when you add a server? Changing N changes almost every key's remainder: going from 4 to 5 servers moves 16 of 20 keys. For a cache, every moved key is a miss, so the hit rate collapses (95% → ≈ 19%) and the database gets hammered.
+How does consistent hashing work? Servers and keys are hashed onto the same ring, and each key belongs to the first server clockwise. Adding a server only takes keys from the arc before it, and removing one hands its keys to the next server, so only about 1/N of keys move.
+Why do you need virtual nodes? With one point per server, arcs are uneven (one server could own 50%), and a failed server dumps its whole arc on one neighbour, which can cascade. Hashing each server 100-200 times evens out the shares and spreads a lost server's keys over many servers; it also lets bigger machines take more points.
+How do you place replicas with consistent hashing? Walk clockwise from the key: the first server is home, and the next distinct physical servers hold the other copies, skipping repeat virtual nodes. That list is the preference list; if one dies, the next distinct server clockwise takes over.
+Does consistent hashing solve hot keys? No. It balances keys, not traffic, and a single key always lives on one server, so virtual nodes don't help. Salt the hot key into several keys or keep a local cache of it on each app server.

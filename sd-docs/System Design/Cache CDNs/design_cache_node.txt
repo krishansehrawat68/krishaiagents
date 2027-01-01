@@ -1,0 +1,160 @@
+entry_size is key bytes, value length and OVERHEAD (50). used_bytes never exceeds max_bytes.
+get makes a hit most recently used. An expired entry is removed on get.
+set evicts least recently used entries until it fits. A too-big entry raises ValueError.
+sweep(rng, sample=20) removes expired keys and repeats while over a quarter were expired.
+CacheAside.get: only one caller per key runs the loader. A None result is cached briefly as MISSING.
+Stored TTLs have jitter. invalidate(key) deletes the key.
+
+
+1. LRUCache uses an OrderedDict, an Entry per key and one RLock. 2. set evicts from the front until the size fits. 3. sweep samples keys with a TTL and repeats while over a quarter were expired. 4. CacheAside joins the running Future or becomes the leader, which loads outside the lock.
+
+get, set and delete are O(1) on average (plus O(k) for k evictions); one database call per key per TTL, however many readers
+cache.py
+Python
+Copy
+"""One cache node (hash map + LRU order + TTL + byte limit) and a cache-aside
+reader that protects the database from stampedes and missing keys."""
+import random
+import threading
+from collections import OrderedDict
+from concurrent.futures import Future
+from dataclasses import dataclass
+from typing import Callable
+ 
+OVERHEAD = 50  # bytes of bookkeeping we count for every entry
+ 
+ 
+@dataclass
+class Entry:
+    value: bytes
+    expires_at: float | None
+    size: int
+ 
+ 
+def entry_size(key: str, value: bytes) -> int:
+    return len(key.encode()) + len(value) + OVERHEAD
+ 
+ 
+class LRUCache:
+    def __init__(self, max_bytes: int, clock: Callable[[], float]) -> None:
+        self.max_bytes = max_bytes
+        self.clock = clock
+        self.used_bytes = 0
+        self._data: OrderedDict[str, Entry] = OrderedDict()  # first = least recently used
+        self._lock = threading.RLock()
+        self.evictions = 0
+ 
+    def __len__(self) -> int:
+        return len(self._data)
+ 
+    def _expired(self, entry: Entry) -> bool:
+        return entry.expires_at is not None and self.clock() >= entry.expires_at
+ 
+    def get(self, key: str) -> bytes | None:
+        with self._lock:
+            entry = self._data.get(key)
+            if entry is None:
+                return None
+            if self._expired(entry):  # lazy expiry
+                self._remove(key)
+                return None
+            self._data.move_to_end(key)  # now the most recently used
+            return entry.value
+ 
+    def set(self, key: str, value: bytes, ttl: float | None = None) -> None:
+        size = entry_size(key, value)
+        if size > self.max_bytes:
+            raise ValueError(f"{key} needs {size} bytes, the cache holds {self.max_bytes}")
+        with self._lock:
+            if key in self._data:
+                self._remove(key)
+            while self.used_bytes + size > self.max_bytes:
+                oldest = next(iter(self._data))
+                self._remove(oldest)
+                self.evictions += 1
+            expires = None if ttl is None else self.clock() + ttl
+            self._data[key] = Entry(value, expires, size)
+            self.used_bytes += size
+ 
+    def delete(self, key: str) -> bool:
+        with self._lock:
+            if key not in self._data:
+                return False
+            self._remove(key)
+            return True
+ 
+    def expires_at(self, key: str) -> float | None:
+        with self._lock:
+            entry = self._data.get(key)
+            return entry.expires_at if entry else None
+ 
+    def _remove(self, key: str) -> None:
+        self.used_bytes -= self._data.pop(key).size
+ 
+    def sweep(self, rng: random.Random, sample: int = 20) -> int:
+        """Active expiry: sample keys that have a TTL, drop the expired ones, and go again
+        while more than a quarter of the sample was expired. Returns how many were removed."""
+        removed = 0
+        with self._lock:
+            while True:
+                with_ttl = [k for k, e in self._data.items() if e.expires_at is not None]
+                if not with_ttl:
+                    return removed
+                picked = rng.sample(with_ttl, min(sample, len(with_ttl)))
+                dead = [k for k in picked if self._expired(self._data[k])]
+                for k in dead:
+                    self._remove(k)
+                removed += len(dead)
+                if len(dead) <= len(picked) / 4:
+                    return removed
+ 
+ 
+MISSING = b"\x00missing"  # stored for keys the database does not have
+ 
+ 
+class CacheAside:
+    """get(key): cache first; on a miss, exactly one caller per key asks the database."""
+ 
+    def __init__(self, cache: LRUCache, loader: Callable[[str], bytes | None], ttl: float,
+                 rng: random.Random, jitter: float = 0.1, negative_ttl: float = 30) -> None:
+        self.cache, self.loader, self.ttl = cache, loader, ttl
+        self.rng, self.jitter, self.negative_ttl = rng, jitter, negative_ttl
+        self._inflight: dict[str, Future] = {}
+        self._lock = threading.Lock()
+ 
+    def get(self, key: str) -> bytes | None:
+        value = self.cache.get(key)
+        if value is not None:
+            return None if value == MISSING else value
+        with self._lock:
+            value = self.cache.get(key)  # someone may have filled it while we waited
+            if value is not None:
+                return None if value == MISSING else value
+            future = self._inflight.get(key)
+            leader = future is None
+            if leader:
+                future = self._inflight[key] = Future()
+        if not leader:
+            return future.result()  # wait for the one load already running
+        try:
+            value = self.loader(key)
+            if value is None:
+                self.cache.set(key, MISSING, self.negative_ttl)
+            else:
+                self.cache.set(key, value, self._ttl())
+            future.set_result(value)
+        except BaseException as exc:
+            future.set_exception(exc)  # every waiter sees the error; nothing is cached
+            raise
+        finally:
+            with self._lock:
+                del self._inflight[key]
+        return value
+ 
+    def _ttl(self) -> float:
+        with self._lock:
+            return self.ttl * (1 + self.rng.uniform(-self.jitter, self.jitter))
+ 
+    def invalidate(self, key: str) -> None:
+        """Call after the database row changed."""
+        self.cache.delete(key)
